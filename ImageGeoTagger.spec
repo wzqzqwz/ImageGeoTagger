@@ -13,8 +13,6 @@ locale_dir = os.path.join(app_dir, 'locales')
 icon_dir = os.path.join(app_dir, 'icons')
 exiftool_dir = os.path.join(app_dir, 'exiftool')
 
-# 平台相关设置：Windows 用 .ico，macOS 用 .icns，Linux 用 .png；
-# UPX 仅在系统存在时启用（macOS/Linux 默认未安装，显式关闭避免告警噪音）
 _system = _platform.system()
 _icon_path = None
 if _system == 'Windows':
@@ -34,13 +32,14 @@ else:
             break
 _upx = shutil.which('upx') is not None
 
-# Generate datas list for exiftool directory recursively
+# exiftool 数据（脚本 + perl 库）
 exiftool_datas = []
-for root, dirs, files in os.walk(exiftool_dir):
-    rel_root = os.path.relpath(root, app_dir)
-    for f in files:
-        src = os.path.join(root, f)
-        exiftool_datas.append((src, rel_root))
+if os.path.isdir(exiftool_dir):
+    for root, dirs, files in os.walk(exiftool_dir):
+        rel_root = os.path.relpath(root, app_dir)
+        for f in files:
+            src = os.path.join(root, f)
+            exiftool_datas.append((src, rel_root))
 
 a = Analysis(
     [entry_point],
@@ -58,6 +57,9 @@ a = Analysis(
         'piexif',
         'PIL',
         'PIL._tkinter_finder',
+        'objc',
+        'Foundation',
+        'AppKit',
     ],
     hookspath=[],
     hooksconfig={},
@@ -68,6 +70,7 @@ a = Analysis(
 )
 pyz = PYZ(a.pure)
 
+# 单文件模式：所有内容（含 ExifTool 的 19MB perl 库）被打进 PKG 存档并 zlib 压缩
 exe = EXE(
     pyz,
     a.scripts,

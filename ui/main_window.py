@@ -2,6 +2,7 @@
 
 import json
 import os
+import platform
 import queue
 import tkinter as tk
 from tkinter import ttk
@@ -164,6 +165,15 @@ class MainWindow:
     def _create_menu(self):
         menubar = tk.Menu(self.root)
         self.root.config(menu=menubar)
+
+        # macOS（Aqua）会把菜单栏第一个菜单强制当作「应用菜单」，其标题
+        # 被系统替换为应用程序名。若唯一的 Language 菜单成为应用菜单，
+        # 用户将看不到「Language」标题、语言选项看似消失。因此 macOS 下
+        # 先添加一个应用菜单占位，Language 作为后续菜单即可正常显示。
+        if platform.system() == 'Darwin':
+            app_menu = tk.Menu(menubar, tearoff=0, name='apple')
+            menubar.add_cascade(label="ImageGeoTagger", menu=app_menu)
+
         lang_menu = tk.Menu(menubar, tearoff=0)
         langs = get_supported_languages()
         self._lang_vars = {}

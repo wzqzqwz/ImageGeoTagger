@@ -10,6 +10,10 @@ _CURRENT_LANG = 'zh'
 
 _LANG_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'locales')
 
+# 用户手动选择的语言偏好持久化文件（与日志同目录）
+_LANG_CONFIG_DIR = os.path.join(os.path.expanduser('~'), '.imagegeotagger')
+_LANG_CONFIG_FILE = os.path.join(_LANG_CONFIG_DIR, 'lang.json')
+
 _SUPPORTED = {
     'zh': '中文',
     'en': 'English',
@@ -73,11 +77,34 @@ def _detect_system_lang():
         pass
     return 'en'
 
+def _load_saved_lang():
+    """读取用户保存的语言偏好，无偏好/损坏时返回 None"""
+    try:
+        with open(_LANG_CONFIG_FILE, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+            code = data.get('lang')
+            if code in _SUPPORTED:
+                return code
+    except Exception:
+        pass
+    return None
+
+
+def _save_lang(lang_code):
+    """持久化用户选择的语言"""
+    try:
+        os.makedirs(_LANG_CONFIG_DIR, exist_ok=True)
+        with open(_LANG_CONFIG_FILE, 'w', encoding='utf-8') as f:
+            json.dump({'lang': lang_code}, f)
+    except Exception:
+        pass
+
+
 def load_lang(lang_code=None):
-    """加载指定语言包，None 则自动检测"""
+    """加载指定语言包，None 则优先读用户偏好、再自动检测系统语言"""
     global _TRANSLATIONS, _CURRENT_LANG
     if lang_code is None:
-        lang_code = _detect_system_lang()
+        lang_code = _load_saved_lang() or _detect_system_lang()
     if lang_code not in _SUPPORTED:
         lang_code = 'zh'
     _CURRENT_LANG = lang_code
@@ -93,8 +120,9 @@ def load_lang(lang_code=None):
             _TRANSLATIONS = {}
 
 def set_language(lang_code):
-    """手动切换语言"""
+    """手动切换语言并持久化"""
     load_lang(lang_code)
+    _save_lang(_CURRENT_LANG)
 
 def get_language():
     """返回当前语言代码"""

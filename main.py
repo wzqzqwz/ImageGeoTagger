@@ -22,6 +22,35 @@ from utils.i18n import _, load_lang
 from utils.logging_utils import setup_logging, log_exc
 
 
+def _apply_macos_system_dialog_language():
+    """让 macOS 系统对话框（NSOpenPanel/NSAlert 等）跟随程序语言
+
+    macOS 系统对话框（如 ui.native_dialog 通过 PyObjC 调用的 NSOpenPanel）
+    的按钮与侧边栏文字由「应用的 AppleLanguages 偏好」决定，与程序界面语言
+    无关。当系统语言与程序语言不一致时（如英文系统 + 中文界面），需在
+    NSApplication 初始化（首次创建 Tk 窗口）之前写入该偏好才能生效，
+    故必须在 tk.Tk() 之前调用。仅在 macOS 上执行。
+    """
+    if platform.system() != 'Darwin':
+        return
+    try:
+        load_lang()
+        from utils.i18n import get_language
+        lang = get_language()
+        apple_lang = {
+            'zh': 'zh-Hans', 'en': 'en', 'fr': 'fr',
+            'ru': 'ru', 'es': 'es', 'ar': 'ar',
+        }.get(lang, 'en')
+        import subprocess
+        # 打包版 .app 的 bundle id 与 ImageGeoTagger.spec 中 bundle_identifier 一致
+        subprocess.run(
+            ['defaults', 'write', 'com.imagegeotagger.app',
+             'AppleLanguages', '-array', apple_lang],
+            check=False, timeout=5)
+    except Exception:
+        log_exc()
+
+
 def main():
     """应用程序主入口函数"""
     # 隐藏 Windows 控制台窗口（对于打包后的 exe 程序）
@@ -31,6 +60,9 @@ def main():
 
     root = None
     try:
+        # 让 macOS 系统对话框跟随程序语言（须在创建 Tk 根窗口前执行）
+        _apply_macos_system_dialog_language()
+
         # 创建支持拖拽的 Tk 根窗口（先隐藏避免闪现）
         if _HAS_DND:
             root = TkinterDnD.Tk()

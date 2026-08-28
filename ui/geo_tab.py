@@ -188,7 +188,10 @@ class GeoTab:
         self.result_text.config(state='disabled')
 
     def browse_folder(self):
-        folder = filedialog.askdirectory()
+        from ui.native_dialog import askdirectory
+        folder = askdirectory(parent=self.app.root,
+                              initialdir=self.geo_selected_directory.get() or None,
+                              title=_("选择文件夹"))
         if folder:
             self.geo_selected_directory.set(folder)
 

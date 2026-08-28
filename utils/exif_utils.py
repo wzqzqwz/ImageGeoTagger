@@ -1183,16 +1183,25 @@ def update_video_gps(file_path, location_info):
 
         # 高度独立补写：只有 XMP 组（及标准 GPS 组）支持 GPSAltitude，
         # 覆盖 Keys/QuickTime/UserData 容器。高度写入失败不回滚已成功的 lat/lon。
-        if success and alt is not None:
+        # 注意：此处不能复用上面那份「写入前原始备份」——它指向不含 lat/lon 的
+        # 原始文件，若高度写入失败触发恢复，会把已成功写入的 lat/lon 一并回滚。
+        # 不传 external_backup，让 _run_exiftool 自行备份当前（已含 lat/lon 的）
+        # 中间态，失败恢复最多回滚到该中间态，保留经纬度。
+        # alt 为空时清除旧高度标签，与图像/RAW 路径（_build_gps_exiftool_args）
+        # 的 alt=None 清除行为保持一致，避免清空高度后重新扫描时高度「复活」。
+        if success:
             try:
-                alt_method = [
-                    f'-XMP:GPSAltitude={abs(alt)}',
-                    f'-XMP:GPSAltitudeRef={"0" if alt >= 0 else "1"}',
-                    f'-GPSAltitude={abs(alt)}',
-                    f'-GPSAltitudeRef={"0" if alt >= 0 else "1"}',
-                ]
-                _run_exiftool(alt_method, file_path, strict=True,
-                              external_backup=backup_path)
+                if alt is not None:
+                    alt_method = [
+                        f'-XMP:GPSAltitude={abs(alt)}',
+                        f'-XMP:GPSAltitudeRef={"0" if alt >= 0 else "1"}',
+                        f'-GPSAltitude={abs(alt)}',
+                        f'-GPSAltitudeRef={"0" if alt >= 0 else "1"}',
+                    ]
+                else:
+                    alt_method = ['-XMP:GPSAltitude=', '-XMP:GPSAltitudeRef=',
+                                  '-GPSAltitude=', '-GPSAltitudeRef=']
+                _run_exiftool(alt_method, file_path, strict=True)
             except Exception:
                 log_exc()
 
@@ -1246,12 +1255,18 @@ def update_audio_gps(file_path, location_info):
                 continue
 
         # 高度独立补写（音频同视频：XMP 组支持 GPSAltitude）
-        if success and alt is not None:
+        # 同 update_video_gps：不传 external_backup，失败恢复只回滚到
+        # 已含 lat/lon 的中间态，避免连带回滚经纬度；alt 为空时清除旧高度。
+        if success:
             try:
-                _run_exiftool([
-                    f'-XMP:GPSAltitude={abs(alt)}',
-                    f'-XMP:GPSAltitudeRef={"0" if alt >= 0 else "1"}',
-                ], file_path, strict=True, external_backup=backup_path)
+                if alt is not None:
+                    alt_method = [
+                        f'-XMP:GPSAltitude={abs(alt)}',
+                        f'-XMP:GPSAltitudeRef={"0" if alt >= 0 else "1"}',
+                    ]
+                else:
+                    alt_method = ['-XMP:GPSAltitude=', '-XMP:GPSAltitudeRef=']
+                _run_exiftool(alt_method, file_path, strict=True)
             except Exception:
                 log_exc()
 
