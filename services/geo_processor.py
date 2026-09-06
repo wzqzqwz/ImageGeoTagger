@@ -34,17 +34,15 @@ def _get_dt(obj):
     return getattr(obj, 'dt', getattr(obj, 'timestamp', None))
 
 
-def _to_utc_naive(dt):
+def _to_local_naive(dt):
     """将任意 datetime 转为本地无时区 datetime，确保比较基准一致
 
     照片 EXIF 日期、GPX 时间等在数据引入时均已按"本地时间"存储，
     因此这里统一把带时区的值先转成本地时间再剥离 tzinfo，
     保证带偏移值（如视频 +08:00）与本地 naive 值在同一条时间线上比较。
 
-    注意：名称中的 "utc" 仅表示"统一基准"（unified），语义是转本地
-    时间（astimezone() 使用本机时区），并非转 UTC。在"相机时区 == 本机
-    时区"的假设下自洽；跨时区拍摄、回国后处理的场景会系统性偏移，
-    需要 UI 层提供时区修正选项（当前未实现）。
+    在"相机时区 == 本机时区"的假设下自洽；跨时区拍摄、回国后处理的
+    场景会系统性偏移，需要 UI 层提供时区修正选项（当前未实现）。
 
     若 dt 已是 naive datetime，直接返回。
 
@@ -96,7 +94,7 @@ def process_location_info(a_list, b_list, gps_data,
         all_reference = list(a_list) + list(gps_data)
     sorted_ref = sorted(
         [x for x in all_reference if _get_dt(x) is not None],
-        key=lambda x: _to_utc_naive(_get_dt(x)) or datetime.min
+        key=lambda x: _to_local_naive(_get_dt(x)) or datetime.min
     )
 
     iteration = 0
@@ -229,7 +227,7 @@ def process_location_info(a_list, b_list, gps_data,
                 all_reference = list(a_list) + list(gps_data)
             sorted_ref = sorted(
                 [x for x in all_reference if _get_dt(x) is not None],
-                key=lambda x: _to_utc_naive(_get_dt(x)) or datetime.min
+                key=lambda x: _to_local_naive(_get_dt(x)) or datetime.min
             )
     finally:
         # wait=True 确保所有已提交的写文件任务完成后再返回，
@@ -242,8 +240,8 @@ def process_location_info(a_list, b_list, gps_data,
 
     # 最终按时间排序两个列表（统一时区后再排序）
     with lock:
-        a_list.sort(key=lambda x: _to_utc_naive(x.dt) if x.dt else datetime.min)
-        b_list.sort(key=lambda x: _to_utc_naive(x.dt) if x.dt else datetime.min)
+        a_list.sort(key=lambda x: _to_local_naive(x.dt) if x.dt else datetime.min)
+        b_list.sort(key=lambda x: _to_local_naive(x.dt) if x.dt else datetime.min)
 
     return updated_count, a_list, b_list
 
@@ -308,8 +306,8 @@ def _find_closest_by_time(target_time, sorted_ref, threshold_minutes):
     best_diff = dt
     best_idx = -1
 
-    # 统一转为 UTC naive 再比较，避免时区感知 datetime 与 naive datetime 比较出错
-    target_time = _to_utc_naive(target_time)
+    # 统一转为本地 naive 再比较，避免时区感知 datetime 与 naive datetime 比较出错
+    target_time = _to_local_naive(target_time)
 
     # 二分查找：找到时间最接近 target_time 的参考点
     while left <= right:
@@ -318,7 +316,7 @@ def _find_closest_by_time(target_time, sorted_ref, threshold_minutes):
         if ref_dt is None:
             left = mid + 1
             continue
-        ref_dt = _to_utc_naive(ref_dt)
+        ref_dt = _to_local_naive(ref_dt)
         diff = abs(ref_dt - target_time)
 
         # 用 <= 确保时间差恰好等于阈值的点也能被匹配（边界情况）
@@ -332,7 +330,9 @@ def _find_closest_by_time(target_time, sorted_ref, threshold_minutes):
         else:
             right = mid - 1
 
-    if best is None or best_diff > dt:
+    # best 为 None 表示二分查找路径上没有任何时间差在阈值内的参考点
+    # （best_diff 初始即阈值 dt，仅在 diff <= dt 时更新，故无需再判 best_diff > dt）
+    if best is None:
         return None
 
     # 从最佳匹配点向左右两边扩展搜索
@@ -343,7 +343,7 @@ def _find_closest_by_time(target_time, sorted_ref, threshold_minutes):
         if ref_dt is None:
             l -= 1
             continue
-        ref_dt = _to_utc_naive(ref_dt)
+        ref_dt = _to_local_naive(ref_dt)
         diff = abs(ref_dt - target_time)
         if diff <= best_diff:
             best_diff = diff
@@ -357,7 +357,7 @@ def _find_closest_by_time(target_time, sorted_ref, threshold_minutes):
         if ref_dt is None:
             r += 1
             continue
-        ref_dt = _to_utc_naive(ref_dt)
+        ref_dt = _to_local_naive(ref_dt)
         diff = abs(ref_dt - target_time)
         if diff <= best_diff:
             best_diff = diff

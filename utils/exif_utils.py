@@ -536,6 +536,11 @@ def read_quicktime_datetime(file_path):
                         atom_size = file_size - pos
                     if atom_type == b'moov':
                         return pos, atom_size
+                    # 损坏防护：atom_size 在 2~7 之间是非法值（atom 头至少 8 字节，
+                    # 0=延伸至文件尾、1=64 位扩展已在上方处理）。若不拦截，
+                    # 每次 pos 仅前进几个字节，大文件会被逐字节 seek/read 拖慢
+                    if atom_size < ATOM_HEADER_SIZE:
+                        break
                     pos += atom_size
                 return None, None
 

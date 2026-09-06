@@ -153,33 +153,3 @@ class MediaFileInfo:
             'altitude': self.altitude,
             'file_size': self.file_size,
         }
-
-
-class FileRecord:
-    def __init__(self, path, filename=None, dt=None, latitude=None, longitude=None,
-                 altitude=None, file_size=None, status=None):
-        self.path = path
-        self.filename = filename or os.path.basename(path)
-        self.dt = dt
-        self.latitude = latitude
-        self.longitude = longitude
-        self.altitude = altitude
-        self.file_size = file_size
-        self.status = status
-
-    def get(self, key, default=None):
-        mapping = {
-            'path': self.path,
-            'filename': self.filename,
-            'datetime': self.dt,
-            'dt': self.dt,
-            'latitude': self.latitude,
-            'longitude': self.longitude,
-            'altitude': self.altitude,
-            'file_size': self.file_size,
-            'status': self.status,
-        }
-        return mapping.get(key, default)
-
-    def __contains__(self, key):
-        return key in ('path', 'filename', 'datetime', 'dt', 'latitude', 'longitude', 'altitude', 'file_size', 'status')

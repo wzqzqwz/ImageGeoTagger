@@ -91,4 +91,5 @@ exe = EXE(
     codesign_identity=None,
     entitlements_file=None,
     icon=_icon_path,
+    bundle_identifier='com.imagegeotagger.app',
 )

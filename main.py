@@ -19,7 +19,11 @@ except ImportError:
 from ui.main_window import MainWindow
 from utils.platform_utils import hide_console_window, get_app_dir
 from utils.i18n import _, load_lang
-from utils.logging_utils import setup_logging, log_exc
+from utils.logging_utils import setup_logging, log_exc, log_warning
+
+# macOS 打包版 .app 的 bundle identifier，须与 ImageGeoTagger.spec 中
+# EXE(bundle_identifier=...) 保持一致；不一致时系统对话框语言跟随失效。
+_MACOS_BUNDLE_ID = 'com.imagegeotagger.app'
 
 
 def _apply_macos_system_dialog_language():
@@ -42,11 +46,17 @@ def _apply_macos_system_dialog_language():
             'ru': 'ru', 'es': 'es', 'ar': 'ar',
         }.get(lang, 'en')
         import subprocess
-        # 打包版 .app 的 bundle id 与 ImageGeoTagger.spec 中 bundle_identifier 一致
-        subprocess.run(
-            ['defaults', 'write', 'com.imagegeotagger.app',
+        result = subprocess.run(
+            ['defaults', 'write', _MACOS_BUNDLE_ID,
              'AppleLanguages', '-array', apple_lang],
-            check=False, timeout=5)
+            check=False, timeout=5,
+            capture_output=True, text=True, errors='replace')
+        if result.returncode != 0:
+            # 写入失败（如 bundle id 不匹配）时系统对话框仍会按系统语言显示，
+            # 记录日志便于排查，但不阻断启动
+            log_warning(
+                f"macOS 系统对话框语言偏好写入失败(退出码 {result.returncode}): "
+                + (result.stderr or '').strip())
     except Exception:
         log_exc()
 
