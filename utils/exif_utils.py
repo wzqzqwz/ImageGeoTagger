@@ -425,8 +425,127 @@ def _system_codepage():
 
 
 def _get_stat(file_path):
+    """读取文件的访问/修改/创建时间戳
+
+    创建时间（crtime）的获取与 media_utils.get_file_creation_datetime 一致：
+      - macOS/BSD: st_birthtime（真正的创建时间）
+      - Windows: st_ctime（文件创建时间）
+      - Linux: 无可移植 API，返回 None（恢复时跳过创建时间）
+    """
     s = os.stat(file_path)
-    return s.st_atime, s.st_mtime
+    crtime = None
+    if hasattr(s, 'st_birthtime') and s.st_birthtime and s.st_birthtime > 0:
+        crtime = s.st_birthtime
+    elif platform.system() == 'Windows':
+        crtime = s.st_ctime
+    return s.st_atime, s.st_mtime, crtime
+
+
+def _set_creation_time_macos(path, ts):
+    """macOS: 通过 setattrlist(2) 设置文件创建时间（st_birthtime）"""
+    import ctypes
+    import ctypes.util
+
+    ATTR_BIT_MAP_COUNT = 5
+    ATTR_CMN_CRTIME = 0x00000200
+
+    class _AttrList(ctypes.Structure):
+        _fields_ = [
+            ("bitmapcount", ctypes.c_ushort),
+            ("reserved", ctypes.c_ushort),
+            ("commonattr", ctypes.c_uint32),
+            ("volattr", ctypes.c_uint32),
+            ("dirattr", ctypes.c_uint32),
+            ("fileattr", ctypes.c_uint32),
+            ("forkattr", ctypes.c_uint32),
+        ]
+
+    class _TimeSpec(ctypes.Structure):
+        _fields_ = [("tv_sec", ctypes.c_long), ("tv_nsec", ctypes.c_long)]
+
+    libc_name = ctypes.util.find_library("c") or "/usr/lib/libc.dylib"
+    libc = ctypes.CDLL(libc_name, use_errno=True)
+    attrlist = _AttrList()
+    attrlist.bitmapcount = ATTR_BIT_MAP_COUNT
+    attrlist.commonattr = ATTR_CMN_CRTIME
+    sec = int(ts)
+    buf = _TimeSpec(sec, int((ts - sec) * 1e9))
+    ret = libc.setattrlist(os.fsencode(os.fspath(path)),
+                           ctypes.byref(attrlist), ctypes.byref(buf),
+                           ctypes.sizeof(buf), 0)
+    if ret != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), os.fspath(path))
+
+
+def _set_creation_time_windows(path, ts):
+    """Windows: 通过 SetFileTime 设置文件创建时间"""
+    import ctypes
+    from ctypes import wintypes
+
+    GENERIC_WRITE = 0x40000000
+    FILE_SHARE_READ = 0x00000001
+    FILE_SHARE_WRITE = 0x00000002
+    OPEN_EXISTING = 3
+    FILE_ATTRIBUTE_NORMAL = 0x00000080
+    INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
+    # Unix 时间戳 → FILETIME（1601-01-01 起的 100 纳秒计数）
+    EPOCH_DIFF_100NS = 116444736000000000
+
+    class _FileTime(ctypes.Structure):
+        _fields_ = [("dwLowDateTime", wintypes.DWORD),
+                    ("dwHighDateTime", wintypes.DWORD)]
+
+    kernel32 = ctypes.windll.kernel32
+    # 必须声明 restype/argtypes：默认 restype=c_int 会把 64 位句柄
+    # 截断为 32 位，导致 INVALID_HANDLE_VALUE 比较与 CloseHandle 出错
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+        ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    kernel32.SetFileTime.restype = wintypes.BOOL
+    kernel32.SetFileTime.argtypes = [
+        wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    handle = kernel32.CreateFileW(
+        os.fspath(path), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        None, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, None)
+    if handle == INVALID_HANDLE_VALUE or handle is None:
+        raise ctypes.WinError()
+    try:
+        ft_value = int(ts * 10_000_000) + EPOCH_DIFF_100NS
+        ctime = _FileTime(ft_value & 0xFFFFFFFF, (ft_value >> 32) & 0xFFFFFFFF)
+        # 只传 lpCreationTime，访问/修改时间传 None 表示不改动
+        if not kernel32.SetFileTime(handle, ctypes.byref(ctime), None, None):
+            raise ctypes.WinError()
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _set_creation_time(file_path, crtime):
+    """设置文件创建时间（macOS/Windows），不支持的平台静默跳过
+
+    恢复时间戳失败不应让已成功的元数据写入被判定失败，
+    因此异常只记录不上抛。
+    """
+    if crtime is None:
+        return
+    try:
+        system = platform.system()
+        if system == 'Darwin':
+            _set_creation_time_macos(file_path, crtime)
+        elif system == 'Windows':
+            _set_creation_time_windows(file_path, crtime)
+        # Linux: 无可移植的创建时间修改 API，跳过
+    except Exception:
+        log_exc()
+
+
+def _restore_times(file_path, atime, mtime, crtime):
+    """恢复文件的访问/修改/创建时间（写文件后调用）"""
+    os.utime(file_path, (atime, mtime))
+    _set_creation_time(file_path, crtime)
 
 
 def _now_str():
@@ -855,7 +974,7 @@ def update_image_gps(file_path, location_info):
         location_info: 包含 latitude, longitude, altitude 的字典
     """
     lat, lon, alt = _validate_location(location_info)
-    orig_atime, orig_mtime = _get_stat(file_path)
+    orig_atime, orig_mtime, orig_crtime = _get_stat(file_path)
     ext = os.path.splitext(file_path)[1].lower()
 
     # 同目录临时副本 + os.replace 原子替换；同目录不可写时抛错，
@@ -892,10 +1011,10 @@ def update_image_gps(file_path, location_info):
         except Exception:
             raise Exception(_("写入结果EXIF结构无效"))
         os.replace(temp_path, file_path)
-        os.utime(file_path, (orig_atime, orig_mtime))
+        _restore_times(file_path, orig_atime, orig_mtime, orig_crtime)
     except Exception:
         log_exc()
-        _write_gps_with_exiftool(file_path, location_info, orig_atime, orig_mtime)
+        _write_gps_with_exiftool(file_path, location_info, orig_atime, orig_mtime, orig_crtime)
     finally:
         if os.path.exists(temp_path):
             try:
@@ -953,16 +1072,44 @@ def _run_exiftool(args, file_path, strict=False, external_backup=None):
             pass
 
     restore_ok = False
+    # 记录原始创建时间：失败用备份恢复时 copy2 只带 mtime/atime，
+    # macOS/Windows 的创建时间会丢失，需手动补回
+    orig_crtime = _get_stat(file_path)[2] if os.path.isfile(file_path) else None
+    # 记录原始大小：恢复前校验备份完整性，避免用截断备份覆盖原文件
+    orig_size = os.path.getsize(file_path) if os.path.isfile(file_path) else None
     try:
         stdout_text, stderr_text = _execute_exiftool(tool_path, args, file_path)
         _validate_exiftool_result(stdout_text, stderr_text, strict, file_path, tool_path, args)
         restore_ok = True  # 写入成功，稍后清理备份
-    except Exception:
+    except Exception as write_err:
+        # rename 被拦截的环境（沙箱/安全软件/FSKit 卷）：ExifTool 报
+        # "Error renaming temporary file"，此时 <file>_exiftool_tmp 已包含
+        # 完整新内容，仅最后一步重命名失败。原文件可能还在（rename 直接
+        # 失败）或已被 ExifTool 删除（unlink 成功后第二次 rename 仍失败），
+        # 两种情形统一用内容覆写把新数据落盘，完成最后一步。
+        # 注意：进入本函数前已删除上次残留的 tmp，此处 tmp 必为本次产物。
+        tmp_path = file_path + '_exiftool_tmp'
+        if 'renaming temporary' in str(write_err) and os.path.isfile(tmp_path):
+            try:
+                if os.path.getsize(tmp_path) == 0:
+                    raise IOError(_("ExifTool 临时文件为空"))
+                shutil.copy2(tmp_path, file_path)
+                os.remove(tmp_path)
+                restore_ok = True  # 挽救成功，走成功路径清理备份
+                return
+            except Exception:
+                log_exc()
         # 任何失败路径：用备份恢复原文件，然后重新抛出
         restore_ok = False
         if backup_path and os.path.exists(backup_path):
             try:
+                # 0 字节/截断的备份（如复制被中断）覆盖回去会毁掉当前文件；
+                # 此时 ExifTool 写入通常未生效，原文件多半仍完好，跳过恢复更安全
+                if orig_size is not None and \
+                        os.path.getsize(backup_path) != orig_size:
+                    raise IOError(_("备份文件不完整，跳过恢复以保护当前文件"))
                 shutil.copy2(backup_path, file_path)
+                _set_creation_time(file_path, orig_crtime)
                 restore_ok = True
             except Exception:
                 log_exc()
@@ -991,9 +1138,14 @@ def _run_exiftool(args, file_path, strict=False, external_backup=None):
 
 
 def _make_backup(file_path):
-    """写前备份：优先原文件同目录（同盘复制快），目录不可写时回退系统临时目录"""
+    """写前备份：优先原文件同目录（同盘复制快），目录不可写时回退系统临时目录
+
+    复制完成后校验备份大小与源文件一致——进程被杀/磁盘满/权限拦截
+    可能留下 0 字节或截断的备份，用它恢复会毁掉原文件。
+    """
     ext = os.path.splitext(file_path)[1] or '.bin'
     base_dir = os.path.dirname(os.path.abspath(file_path))
+    src_size = os.path.getsize(file_path)
     tried = []
     for d in (base_dir, None):  # None = 系统临时目录
         backup_path = None
@@ -1001,6 +1153,8 @@ def _make_backup(file_path):
             fd, backup_path = tempfile.mkstemp(prefix='.igt_bak_', suffix=ext, dir=d)
             os.close(fd)
             shutil.copy2(file_path, backup_path)
+            if os.path.getsize(backup_path) != src_size:
+                raise IOError(_("备份文件大小与源文件不一致"))
             return backup_path
         except Exception:
             if backup_path:
@@ -1045,11 +1199,14 @@ def _execute_exiftool(tool_path, args, file_path):
                                text=True, timeout=timeout, startupinfo=get_startupinfo(),
                                errors='replace')
             # 非 0 返回码视为执行层故障（崩溃/被强杀），由调用方回退/抛错，
-            # 避免文本校验把"进程异常退出"误判为写入成功
+            # 避免文本校验把"进程异常退出"误判为写入成功。
+            # 注意同时带上 stdout：ExifTool 的 Warn 类错误（如
+            # "Error renaming temporary file"）输出在 stdout，只带
+            # stderr 会让 _run_exiftool 的 tmp 挽救匹配不到关键字。
             if r.returncode != 0:
                 raise _PoolExecutionError(
                     _("ExifTool 执行失败（退出码 ") + str(r.returncode) + "): "
-                    + (r.stderr or "").strip()[:200])
+                    + ((r.stderr or "") + (r.stdout or "")).strip()[:400])
             return r.stdout, r.stderr
 
     pool = None
@@ -1119,19 +1276,19 @@ def _validate_exiftool_result(stdout_text, stderr_text, strict, file_path, tool_
                 raise Exception(_("ExifTool 未成功写入: ") + stderr.strip()[:200])
 
 
-def _write_gps_with_exiftool(file_path, location_info, orig_atime, orig_mtime):
+def _write_gps_with_exiftool(file_path, location_info, orig_atime, orig_mtime, orig_crtime):
     """使用 ExifTool 写入 GPS 坐标的内部函数（piexif 失败时的后备方案）"""
     gpscmd = _build_gps_exiftool_args(location_info)
     _run_exiftool(gpscmd, file_path, strict=True)
-    os.utime(file_path, (orig_atime, orig_mtime))
+    _restore_times(file_path, orig_atime, orig_mtime, orig_crtime)
 
 
 @_synchronized_file
 def update_raw_gps(file_path, location_info):
-    orig_atime, orig_mtime = _get_stat(file_path)
+    orig_atime, orig_mtime, orig_crtime = _get_stat(file_path)
     gpscmd = _build_gps_exiftool_args(location_info)
     _run_exiftool(gpscmd, file_path, strict=True)
-    os.utime(file_path, (orig_atime, orig_mtime))
+    _restore_times(file_path, orig_atime, orig_mtime, orig_crtime)
 
 
 @_synchronized_file
@@ -1146,7 +1303,7 @@ def update_video_gps(file_path, location_info):
         location_info: 包含 latitude, longitude, altitude 的字典
     """
     lat, lon, alt = _validate_location(location_info)
-    orig_atime, orig_mtime = _get_stat(file_path)
+    orig_atime, orig_mtime, orig_crtime = _get_stat(file_path)
 
     # 尝试五种不同的写入方法，支持不同视频格式的元数据容器。
     # 只有 lat/lon 参与容器探测；高度单独用 XMP 组补写（见下），
@@ -1211,7 +1368,7 @@ def update_video_gps(file_path, location_info):
                 log_exc()
 
         if success:
-            os.utime(file_path, (orig_atime, orig_mtime))
+            _restore_times(file_path, orig_atime, orig_mtime, orig_crtime)
         else:
             raise Exception(_("所有GPS写入方法均失败，不支持的视频文件格式"))
     finally:
@@ -1233,7 +1390,7 @@ def update_audio_gps(file_path, location_info):
         location_info: 包含 latitude, longitude, altitude 的字典
     """
     lat, lon, alt = _validate_location(location_info)
-    orig_atime, orig_mtime = _get_stat(file_path)
+    orig_atime, orig_mtime, orig_crtime = _get_stat(file_path)
     methods = [
         [f'-XMP:GPSLatitude={lat}',
          f'-XMP:GPSLongitude={lon}',
@@ -1276,7 +1433,7 @@ def update_audio_gps(file_path, location_info):
                 log_exc()
 
         if success:
-            os.utime(file_path, (orig_atime, orig_mtime))
+            _restore_times(file_path, orig_atime, orig_mtime, orig_crtime)
         else:
             raise Exception(_("所有GPS写入方法均失败，不支持的音频文件格式"))
     finally:
@@ -1299,7 +1456,7 @@ def remove_gps_info(file_path):
     Args:
         file_path: 文件路径
     """
-    orig_atime, orig_mtime = _get_stat(file_path)
+    orig_atime, orig_mtime, orig_crtime = _get_stat(file_path)
     ext = os.path.splitext(file_path)[1].lower()
 
     if ext in RAW_EXTENSIONS or ext in VIDEO_EXTENSIONS or ext in AUDIO_EXTENSIONS:
@@ -1310,7 +1467,7 @@ def remove_gps_info(file_path):
         except Exception:
             log_exc()
             _run_exiftool(['-GPS*=', '-XMP:GPS*='], file_path)
-            os.utime(file_path, (orig_atime, orig_mtime))
+            _restore_times(file_path, orig_atime, orig_mtime, orig_crtime)
             return
         try:
             shutil.copy2(file_path, temp_path)
@@ -1335,7 +1492,7 @@ def remove_gps_info(file_path):
         except Exception:
             log_exc()
 
-    os.utime(file_path, (orig_atime, orig_mtime))
+    _restore_times(file_path, orig_atime, orig_mtime, orig_crtime)
 
 
 @_synchronized_file
@@ -1349,7 +1506,7 @@ def update_image_date(file_path, new_datetime):
         file_path: 图像文件路径
         new_datetime: 新的日期时间值
     """
-    orig_atime, orig_mtime = _get_stat(file_path)
+    orig_atime, orig_mtime, orig_crtime = _get_stat(file_path)
     ext = os.path.splitext(file_path)[1].lower()
 
     # 同目录临时副本 + os.replace 原子替换（见 update_image_gps 说明）
@@ -1369,10 +1526,10 @@ def update_image_date(file_path, new_datetime):
         if os.path.getsize(temp_path) == 0:
             raise Exception(_("写入结果为空文件"))
         os.replace(temp_path, file_path)
-        os.utime(file_path, (orig_atime, orig_mtime))
+        _restore_times(file_path, orig_atime, orig_mtime, orig_crtime)
     except Exception:
         log_exc()
-        _write_date_with_exiftool(file_path, new_datetime, orig_atime, orig_mtime)
+        _write_date_with_exiftool(file_path, new_datetime, orig_atime, orig_mtime, orig_crtime)
     finally:
         if os.path.exists(temp_path):
             try:
@@ -1381,30 +1538,30 @@ def update_image_date(file_path, new_datetime):
                 pass
 
 
-def _write_date_with_exiftool(file_path, new_datetime, orig_atime, orig_mtime):
+def _write_date_with_exiftool(file_path, new_datetime, orig_atime, orig_mtime, orig_crtime):
     """使用 ExifTool 写入日期的内部函数（piexif 失败时的后备方案）"""
     date_str = new_datetime.strftime('%Y:%m:%d %H:%M:%S')
     args = [f'-DateTimeOriginal={date_str}',
             f'-DateTime={date_str}',
             f'-DateTimeDigitized={date_str}']
     _run_exiftool(args, file_path, strict=True)
-    os.utime(file_path, (orig_atime, orig_mtime))
+    _restore_times(file_path, orig_atime, orig_mtime, orig_crtime)
 
 
 @_synchronized_file
 def update_raw_date(file_path, new_datetime):
     """使用 ExifTool 将日期写入 RAW 文件"""
-    orig_atime, orig_mtime = _get_stat(file_path)
+    orig_atime, orig_mtime, orig_crtime = _get_stat(file_path)
     d = new_datetime.strftime("%Y:%m:%d %H:%M:%S")
     args = [f'-DateTimeOriginal={d}', f'-DateTime={d}', f'-CreateDate={d}']
     _run_exiftool(args, file_path, strict=True)
-    os.utime(file_path, (orig_atime, orig_mtime))
+    _restore_times(file_path, orig_atime, orig_mtime, orig_crtime)
 
 
 @_synchronized_file
 def update_video_date(file_path, new_datetime):
     """使用 ExifTool 将日期写入视频文件（尝试多种标签路径）"""
-    orig_atime, orig_mtime = _get_stat(file_path)
+    orig_atime, orig_mtime, orig_crtime = _get_stat(file_path)
     d = new_datetime.strftime("%Y:%m:%d %H:%M:%S")
 
     methods = [
@@ -1430,7 +1587,7 @@ def update_video_date(file_path, new_datetime):
                 continue
 
         if success:
-            os.utime(file_path, (orig_atime, orig_mtime))
+            _restore_times(file_path, orig_atime, orig_mtime, orig_crtime)
         else:
             raise Exception(_("所有日期写入方法均失败，不支持的视频文件格式"))
     finally:
@@ -1444,7 +1601,7 @@ def update_video_date(file_path, new_datetime):
 @_synchronized_file
 def update_audio_date(file_path, new_datetime):
     """使用 ExifTool 将日期写入音频文件（通过 XMP 标签）"""
-    orig_atime, orig_mtime = _get_stat(file_path)
+    orig_atime, orig_mtime, orig_crtime = _get_stat(file_path)
     d = new_datetime.strftime("%Y:%m:%d %H:%M:%S")
 
     methods = [
@@ -1469,7 +1626,7 @@ def update_audio_date(file_path, new_datetime):
                 continue
 
         if success:
-            os.utime(file_path, (orig_atime, orig_mtime))
+            _restore_times(file_path, orig_atime, orig_mtime, orig_crtime)
         else:
             raise Exception(_("所有日期写入方法均失败，不支持的音频文件格式"))
     finally:
@@ -1483,9 +1640,9 @@ def update_audio_date(file_path, new_datetime):
 @_synchronized_file
 def clear_audio_date(file_path):
     """清除音频文件中的所有日期标签"""
-    orig_atime, orig_mtime = _get_stat(file_path)
+    orig_atime, orig_mtime, orig_crtime = _get_stat(file_path)
     _run_exiftool(['-time:all='], file_path)
-    os.utime(file_path, (orig_atime, orig_mtime))
+    _restore_times(file_path, orig_atime, orig_mtime, orig_crtime)
 
 
 @_synchronized_file
@@ -1495,19 +1652,19 @@ def blank_exif_dates(file_path):
     将 ALLDates 设置为 0001:01:01 00:00:00，
     而非删除标签，以保持 EXIF 结构完整。
     """
-    orig_atime, orig_mtime = _get_stat(file_path)
+    orig_atime, orig_mtime, orig_crtime = _get_stat(file_path)
 
     _run_exiftool(['-AllDates=0001:01:01 00:00:00'], file_path)
 
-    os.utime(file_path, (orig_atime, orig_mtime))
+    _restore_times(file_path, orig_atime, orig_mtime, orig_crtime)
 
 
 @_synchronized_file
 def clear_video_date(file_path):
     """清除视频文件中的所有日期标签"""
-    orig_atime, orig_mtime = _get_stat(file_path)
+    orig_atime, orig_mtime, orig_crtime = _get_stat(file_path)
     _run_exiftool(['-time:all='], file_path)
-    os.utime(file_path, (orig_atime, orig_mtime))
+    _restore_times(file_path, orig_atime, orig_mtime, orig_crtime)
 
 
 def _gps_from_tags(tags):

@@ -350,6 +350,10 @@ class DateTab:
                 p = p[8:]
             elif p.startswith('file:'):
                 p = p[5:]
+            # file:// URI 中的空格/非 ASCII 是 percent 编码的（Linux/xdnd），
+            # 不解码会让合法路径被判为不存在而被静默忽略
+            import urllib.parse
+            p = urllib.parse.unquote(p)
             if os.path.isdir(p):
                 self.selected_directory.set(p)
                 return
@@ -895,6 +899,10 @@ class DateTab:
                 pass
             for r, _dirs, fs in os.walk(folder, onerror=_on_walk_error):
                 for f in fs:
+                    # 跳过隐藏文件（.igt_bak_*/.igt_tmp_* 备份临时文件、
+                    # macOS AppleDouble ._* 等），避免被当作新照片处理
+                    if f.startswith('.'):
+                        continue
                     ext = os.path.splitext(f)[1].lower()
                     if ext not in ALL_MEDIA_EXTENSIONS:
                         continue

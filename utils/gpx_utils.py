@@ -207,8 +207,11 @@ def parse_gpx_file(gpx_file_path):
                 ele = ele_elem.text if ele_elem is not None else None
 
                 # 时间（必需：无时间的轨迹点无法用于匹配）
+                # strip：部分生成器输出的时间带首尾空白/换行，不剥掉会
+                # 使 parse_gpx_time 全部格式尝试失败、轨迹点被静默跳过
                 time_elem = pt.find(time_path, ns)
-                time_str = time_elem.text if time_elem is not None else None
+                time_str = time_elem.text.strip() if (
+                    time_elem is not None and time_elem.text) else None
                 if time_str is None:
                     continue
 
@@ -327,20 +330,14 @@ def create_gpx_element(points, name="Image Geo Data"):
     time_elem = ET.SubElement(metadata, "time")
     time_elem.text = _local_to_utc_str(datetime.now())
 
-    # 过滤有效数据点并按时间排序
-    # 只保留时间在 mktime 支持范围内的点，避免 OverflowError
-    # 注意：边界要留余量——在 UTC+x 时区，本地 1970-01-01 00:00 可能对应
-    # UTC 1969-12-31（负时间戳），Windows mktime 不支持，故用 1971-2037 保险
-    def _valid_dt(dt_val):
-        return (dt_val is not None
-                and 1971 <= dt_val.year <= 2037)
-
+    # 只过滤无坐标的点。时间超出 mktime 支持范围（如被"清除拍摄日期"
+    # 置为 0001-01-01）时仍导出坐标、仅省略 <time> 标签
+    # （_local_to_utc_str 对超范围日期返回 None），避免整点静默丢失
     sorted_items = sorted(
         [dict(p, datetime=to_local_naive(p.get('datetime'))) for p in points
-         if _valid_dt(p.get('datetime'))
-         and p.get('latitude') is not None
+         if p.get('latitude') is not None
          and p.get('longitude') is not None],
-        key=lambda x: x['datetime']
+        key=lambda x: x['datetime'] or datetime.min
     )
 
     # 生成轨迹段（trkseg）
@@ -358,8 +355,10 @@ def create_gpx_element(points, name="Image Geo Data"):
             if item.get('altitude') is not None:
                 ele = ET.SubElement(trkpt, "ele")
                 ele.text = f"{item['altitude']:.2f}"
-            t = ET.SubElement(trkpt, "time")
-            t.text = _local_to_utc_str(item['datetime'])
+            time_str = _local_to_utc_str(item['datetime'])
+            if time_str is not None:
+                t = ET.SubElement(trkpt, "time")
+                t.text = time_str
 
     # 生成航点（wpt），包含文件名
     for item in sorted_items:
@@ -370,9 +369,10 @@ def create_gpx_element(points, name="Image Geo Data"):
             ele = ET.SubElement(wpt, "ele")
             ele.text = f"{item['altitude']:.2f}"
         n = ET.SubElement(wpt, "name")
-        n.text = item.get('filename', "Point")
-        if item.get('datetime'):
+        n.text = item.get('filename') or "Point"
+        time_str = _local_to_utc_str(item.get('datetime'))
+        if time_str is not None:
             t = ET.SubElement(wpt, "time")
-            t.text = _local_to_utc_str(item['datetime'])
+            t.text = time_str
 
     return root

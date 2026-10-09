@@ -113,11 +113,21 @@ def load_lang(lang_code=None):
         with open(filepath, 'r', encoding='utf-8') as f:
             _TRANSLATIONS = json.load(f)
     except Exception:
-        import sys
-        print(f"Warning: Failed to load language file: {filepath}", file=sys.stderr)
+        # PyInstaller windowed 打包（console=False）下 sys.stderr 为 None，
+        # print 会抛 AttributeError 打穿降级路径，必须防护
+        try:
+            print(f"Warning: Failed to load language file: {filepath}", file=sys.stderr)
+        except Exception:
+            pass
         # 加载失败时保留上一份可用翻译（若存在），避免界面退化为显示原文键
-        if not _TRANSLATIONS:
-            _TRANSLATIONS = {}
+        if not _TRANSLATIONS and lang_code != 'zh':
+            # 一份翻译都没有（如首次启动即遇到损坏的语言包）：回退中文包，
+            # 比空翻译（界面全显示原文键）更可用
+            try:
+                with open(os.path.join(_LANG_DIR, 'zh.json'), 'r', encoding='utf-8') as f:
+                    _TRANSLATIONS = json.load(f)
+            except Exception:
+                _TRANSLATIONS = {}
 
 def set_language(lang_code):
     """手动切换语言并持久化"""

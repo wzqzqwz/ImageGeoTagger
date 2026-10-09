@@ -102,7 +102,10 @@ def main():
         root.mainloop()
 
     except Exception as e:
-        # 如果启动失败，显示错误信息
+        # 如果启动失败，先落日志再显示错误信息
+        # （打包版隐藏控制台，日志是唯一的排查途径；
+        # 原来只在 messagebox 自身失败时才记日志，且记的是弹窗异常而非根因）
+        log_exc()
         try:
             load_lang()
             messagebox.showerror(_("启动错误"), _("应用程序启动失败:\n") + str(e), parent=root)

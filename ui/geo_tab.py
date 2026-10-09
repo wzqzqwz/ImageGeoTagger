@@ -211,6 +211,9 @@ class GeoTab:
                 p = p[8:]
             elif p.startswith('file:'):
                 p = p[5:]
+            # file:// URI 中的空格/非 ASCII 是 percent 编码的（Linux/xdnd），
+            # 不解码会让合法路径被判为不存在而被静默忽略
+            p = urllib.parse.unquote(p)
             if os.path.isdir(p):
                 self.geo_selected_directory.set(p)
                 return

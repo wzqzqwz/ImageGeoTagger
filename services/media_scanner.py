@@ -80,6 +80,11 @@ def scan_folder(folder_path, progress_callback=None, only_process_with_date=Fals
             return [], [], [], 0, 0
         for r, _dirs, fs in os.walk(folder_path, onerror=_on_walk_error):
             for f in fs:
+                # 跳过隐藏文件：本程序的写前备份（.igt_bak_*）与临时副本
+                # （.igt_tmp_*）保留媒体扩展名，不跳过会被当作新照片重复
+                # 处理；macOS AppleDouble（._*）等系统隐藏文件同理
+                if f.startswith('.'):
+                    continue
                 ext = os.path.splitext(f)[1].lower()
                 if ext == '.gpx':
                     gpx_path = os.path.join(r, f)
