@@ -189,7 +189,7 @@ class TestExiftoolTmpSalvage:
     """rename 被拦截的环境：用 ExifTool 遗留的 tmp 内容覆写完成写入"""
 
     def _fake_exec_raise_rename(self, tmp_name, new_content):
-        def fake(tool_path, args, file_path):
+        def fake(tool_path, args, file_path, overwrite_in_place=False):
             with open(file_path + '_exiftool_tmp', 'wb') as fh:
                 fh.write(new_content)
             raise Exception('Error renaming temporary file to ' + file_path)
@@ -214,7 +214,7 @@ class TestExiftoolTmpSalvage:
         f = tmp_path / 'b.NEF'
         f.write_bytes(b'original-content')
 
-        def fake(tool_path, args, file_path):
+        def fake(tool_path, args, file_path, overwrite_in_place=False):
             with open(file_path + '_exiftool_tmp', 'wb') as fh:
                 fh.write(b'new-content')
             os.remove(file_path)  # 模拟 ExifTool 的 unlink 成功
@@ -231,7 +231,7 @@ class TestExiftoolTmpSalvage:
         f = tmp_path / 'c.NEF'
         f.write_bytes(b'original-content')
 
-        def fake(tool_path, args, file_path):
+        def fake(tool_path, args, file_path, overwrite_in_place=False):
             raise Exception('some other exiftool error')
 
         monkeypatch.setattr(eu, 'get_exiftool_cached', lambda: (True, '/fake/exiftool'))

@@ -7,9 +7,10 @@ import os
 import platform as _platform
 import threading
 import urllib.parse
+import json
 from datetime import datetime
 
-from config import DEFAULT_TIME_THRESHOLD_MINUTES
+from config import DEFAULT_TIME_THRESHOLD_MINUTES, RAW_XMP_SIDECAR
 from services.media_scanner import scan_folder
 from services.geo_processor import process_location_info
 from services.export_service import (
@@ -19,10 +20,38 @@ from services.export_service import (
 from utils.i18n import _
 from utils.logging_utils import log_exc
 from utils.platform_utils import _thread_is_alive
+from utils.exif_utils import get_raw_write_sidecar, set_raw_write_sidecar
 try:
     from tkinterdnd2 import DND_FILES
 except ImportError:
     DND_FILES = None
+
+# RAW GPS 写入方式偏好持久化文件（与语言/窗口配置同目录）
+_RAW_MODE_CONFIG_DIR = os.path.join(os.path.expanduser('~'), '.imagegeotagger')
+_RAW_MODE_CONFIG_FILE = os.path.join(_RAW_MODE_CONFIG_DIR, 'raw_write_mode.json')
+
+
+def _load_raw_write_mode():
+    """读取保存的 RAW 写入方式偏好；无偏好/损坏时返回 config 默认值"""
+    try:
+        with open(_RAW_MODE_CONFIG_FILE, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+            val = data.get('sidecar')
+            if isinstance(val, bool):
+                return val
+    except Exception:
+        pass
+    return RAW_XMP_SIDECAR
+
+
+def _save_raw_write_mode(sidecar):
+    """持久化 RAW 写入方式偏好"""
+    try:
+        os.makedirs(_RAW_MODE_CONFIG_DIR, exist_ok=True)
+        with open(_RAW_MODE_CONFIG_FILE, 'w', encoding='utf-8') as f:
+            json.dump({'sidecar': bool(sidecar)}, f)
+    except Exception:
+        pass
 
 
 class GeoTab:
@@ -34,6 +63,11 @@ class GeoTab:
 
         self.time_threshold = tk.IntVar(value=DEFAULT_TIME_THRESHOLD_MINUTES)
         self.only_process_with_date = tk.BooleanVar(value=True)
+
+        # RAW GPS 写入方式：True=写 XMP sidecar（相机可读），False=直接改写本体
+        _saved_sidecar = _load_raw_write_mode()
+        set_raw_write_sidecar(_saved_sidecar)
+        self.raw_write_sidecar = tk.BooleanVar(value=_saved_sidecar)
 
         self.exiftool_available = None
         self.exiftool_path = None
@@ -57,6 +91,13 @@ class GeoTab:
         self._btn_show.config(text=_("显示结果"))
         self._btn_export.config(text=_("导出结果"))
         self._lbl_result.config(text=_("处理结果:"))
+        # RAW 写入方式下拉框文案随语言更新，并保持当前选择
+        self._lbl_raw_write.config(text=_("RAW GPS 写入方式:"))
+        self._raw_write_combo['values'] = (
+            _("XMP sidecar（推荐，不改 RAW 本体，相机可读）"),
+            _("直接写入 RAW 本体（旧方式，部分相机可能读不了）"),
+        )
+        self._raw_write_combo.current(0 if self.raw_write_sidecar.get() else 1)
         self.show_usage_instructions()
 
     def create_interface(self):
@@ -91,6 +132,24 @@ class GeoTab:
         self._chk_only_date = ttk.Checkbutton(tfrm, text=_("只处理有原始日期的文件"),
                         variable=self.only_process_with_date)
         self._chk_only_date.pack(side=tk.LEFT, padx=(20, 0))
+
+        # RAW GPS 写入方式选择（仅影响 .nef/.cr2/.arw 等 RAW 文件）
+        rwfrm = ttk.Frame(self.frame)
+        rwfrm.pack(fill=tk.X, pady=(0, 2))
+        self._lbl_raw_write = ttk.Label(rwfrm, text=_("RAW GPS 写入方式:"))
+        self._lbl_raw_write.pack(side=tk.LEFT)
+        self._raw_write_mode = tk.StringVar()
+        self._raw_write_combo = ttk.Combobox(
+            rwfrm, textvariable=self._raw_write_mode, state='readonly',
+            width=40)
+        self._raw_write_combo['values'] = (
+            _("XMP sidecar（推荐，不改 RAW 本体，相机可读）"),
+            _("直接写入 RAW 本体（旧方式，部分相机可能读不了）"),
+        )
+        self._raw_write_combo.current(0 if self.raw_write_sidecar.get() else 1)
+        self._raw_write_combo.pack(side=tk.LEFT, padx=(5, 0))
+        self._raw_write_combo.bind(
+            '<<ComboboxSelected>>', self._on_raw_write_mode_changed)
 
         bfrm = ttk.Frame(self.frame)
         bfrm.pack(fill=tk.X, pady=(5, 2))
@@ -141,6 +200,14 @@ class GeoTab:
         self.geo_selected_directory.trace_add('write', self._on_folder_path_changed)
 
         self.show_usage_instructions()
+
+    def _on_raw_write_mode_changed(self, *_args):
+        """切换 RAW GPS 写入方式并持久化"""
+        idx = self._raw_write_combo.current()
+        sidecar = (idx == 0)
+        self.raw_write_sidecar.set(sidecar)
+        set_raw_write_sidecar(sidecar)
+        _save_raw_write_mode(sidecar)
 
     def show_usage_instructions(self):
         lines = [

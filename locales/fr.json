@@ -586,5 +586,8 @@
   "文件已被移动或删除: ": "Le fichier a été déplacé ou supprimé : ",
   "无法打开地图链接，请检查默认浏览器设置": "Impossible d'ouvrir le lien de la carte, vérifiez les paramètres du navigateur par défaut",
   "时间差阈值必须大于 0，已还原为上次有效值: ": "Le seuil de différence de temps doit être supérieur à 0, dernière valeur valide restaurée : ",
-  "正在导出，请稍候": "Exportation en cours, veuillez patienter"
+  "正在导出，请稍候": "Exportation en cours, veuillez patienter",
+  "RAW GPS 写入方式:": "Mode d'écriture GPS RAW:",
+  "XMP sidecar（推荐，不改 RAW 本体，相机可读）": "XMP sidecar (recommandé, RAW intact, lisible par l'appareil)",
+  "直接写入 RAW 本体（旧方式，部分相机可能读不了）": "Écriture directe dans le RAW (ancien, certaines caméras peuvent échouer)"
 }

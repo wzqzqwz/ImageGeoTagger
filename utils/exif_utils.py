@@ -35,8 +35,28 @@ import piexif
 from utils.i18n import _
 from utils.logging_utils import log_exc
 
-from config import RAW_EXTENSIONS, VIDEO_EXTENSIONS, AUDIO_EXTENSIONS
+from config import RAW_EXTENSIONS, VIDEO_EXTENSIONS, AUDIO_EXTENSIONS, RAW_XMP_SIDECAR
 from utils.platform_utils import get_startupinfo, get_app_dir
+
+
+# RAW GPS 写入方式（运行时可切换，默认值来自 config.RAW_XMP_SIDECAR）
+# True  = 写 XMP sidecar（<file>.xmp），RAW 本体不动，相机必能读回
+# False = 直接改写 RAW 本体（旧行为，部分相机可能读不回）
+_raw_write_sidecar = RAW_XMP_SIDECAR
+
+
+def set_raw_write_sidecar(enabled):
+    """设置 RAW GPS 写入方式：True=写 sidecar，False=直接改写本体。
+
+    供界面设置项调用；默认取 config.RAW_XMP_SIDECAR。
+    """
+    global _raw_write_sidecar
+    _raw_write_sidecar = bool(enabled)
+
+
+def get_raw_write_sidecar():
+    """返回当前 RAW GPS 写入方式（True=sidecar，False=改写本体）"""
+    return _raw_write_sidecar
 
 # ExifTool 探测结果缓存：避免每个文件都启动一次子进程探测
 _exiftool_cache_lock = threading.Lock()
@@ -1023,12 +1043,15 @@ def update_image_gps(file_path, location_info):
                 pass
 
 
-def _run_exiftool(args, file_path, strict=False, external_backup=None):
+def _run_exiftool(args, file_path, strict=False, external_backup=None,
+                  overwrite_in_place=False):
     """运行 ExifTool 命令行工具
 
     使用固定的参数组合：
       -overwrite_original: 直接覆盖原文件（不创建备份）
       -P: 保留原始文件时间戳
+    overwrite_in_place=True 时改用 -overwrite_original_in_place（复制 tmp
+    覆盖），尽可能保留原始文件属性与结构（对 RAW 等敏感格式更安全）。
 
     执行路径：优先使用常驻进程池（-stay_open，省去每文件 perl 进程启动），
     池执行层故障时自动回退到独立进程模式；两条路径的写入安全性一致。
@@ -1078,7 +1101,8 @@ def _run_exiftool(args, file_path, strict=False, external_backup=None):
     # 记录原始大小：恢复前校验备份完整性，避免用截断备份覆盖原文件
     orig_size = os.path.getsize(file_path) if os.path.isfile(file_path) else None
     try:
-        stdout_text, stderr_text = _execute_exiftool(tool_path, args, file_path)
+        stdout_text, stderr_text = _execute_exiftool(
+            tool_path, args, file_path, overwrite_in_place=overwrite_in_place)
         _validate_exiftool_result(stdout_text, stderr_text, strict, file_path, tool_path, args)
         restore_ok = True  # 写入成功，稍后清理备份
     except Exception as write_err:
@@ -1184,12 +1208,16 @@ def _write_timeout_for(file_path):
     return min(900, 60 + size // (20 * 1024 * 1024))
 
 
-def _execute_exiftool(tool_path, args, file_path):
+def _execute_exiftool(tool_path, args, file_path, overwrite_in_place=False):
     """执行 ExifTool 写入命令，返回 (stdout_text, stderr_text)
 
     优先常驻进程池；池执行层故障（进程超时/退出等）时回退到独立进程模式。
+    overwrite_in_place=True 时使用 -overwrite_original_in_place（复制 tmp
+    覆盖，保留文件属性与硬链接），对 RAW 等敏感格式更安全。
     """
-    cmd_args = ['-overwrite_original', '-P', *args, file_path]
+    overwrite_flag = '-overwrite_original_in_place' if overwrite_in_place \
+        else '-overwrite_original'
+    cmd_args = [overwrite_flag, '-P', *args, file_path]
     timeout = _write_timeout_for(file_path)
 
     def run_independent():
@@ -1285,10 +1313,112 @@ def _write_gps_with_exiftool(file_path, location_info, orig_atime, orig_mtime, o
 
 @_synchronized_file
 def update_raw_gps(file_path, location_info):
+    """将 GPS 信息写入 RAW 文件（默认写 XMP sidecar，避免破坏 RAW 本体）
+
+    RAW 文件（NEF/CR2/ARW 等）经 ExifTool 以 -overwrite_original 整文件
+    重写后，TIFF/IFD 偏移布局会被重建，相机固件对 MakerNote/SubIFD 偏移
+    有严格假设，读到被改动的文件会报「无法显示此文件」，而电脑端解析器
+    更宽容可正常打开。这是 ExifTool 改写 RAW 的已知固有限制（FAQ 8c）。
+
+    写入方式由 set_raw_write_sidecar 控制（默认 True）：
+      True  → GPS 写入同名 XMP sidecar（<file>.xmp），RAW 本体原封不动，
+              相机必能读回（Adobe/Lightroom 行业标准做法）。
+      False → 直接改写 RAW 本体（旧行为），部分相机固件可能读不回，
+              建议改写前自行备份。
+    """
+    lat, lon, alt = _validate_location(location_info)
+
+    # XMP sidecar 写入：RAW 本体不动，GPS 写到 <file>.xmp
+    if get_raw_write_sidecar():
+        _write_raw_gps_sidecar(file_path, lat, lon, alt)
+        return
+
+    # 直接改写 RAW 本体（旧行为）：用 in_place 覆盖以尽量保留文件属性
     orig_atime, orig_mtime, orig_crtime = _get_stat(file_path)
     gpscmd = _build_gps_exiftool_args(location_info)
-    _run_exiftool(gpscmd, file_path, strict=True)
+    _run_exiftool(gpscmd, file_path, strict=True,
+                  overwrite_in_place=True)
     _restore_times(file_path, orig_atime, orig_mtime, orig_crtime)
+
+
+def _run_exiftool_sidecar(args, src_file_path, sidecar_path):
+    """使用 ExifTool 将 XMP 元数据写入 sidecar 文件（不修改源文件本体）
+
+    通过 -o sidecar 把 XMP 输出到独立 sidecar 文件，源 RAW 文件只读不写。
+    与 _run_exiftool 不同：这里源文件被当作"读取源"，产出是新 sidecar，
+    因此不涉及整文件重写、备份或时间戳恢复。
+
+    Args:
+        args: ExifTool 参数列表（需含 -XMP: 前缀的标签）
+        src_file_path: 源 RAW 文件（仅读取，作为 XMP 上下文来源）
+        sidecar_path: 输出的 sidecar 文件路径（<src>.xmp）
+    """
+    available, tool_path = get_exiftool_cached()
+    if not available:
+        raise Exception(_("ExifTool 不可用，无法处理此文件"))
+
+    # -o sidecar：输出到 sidecar 文件。注意：不能加 -xmp，否则 ExifTool
+    # 会因"无 writable tags"拒绝生成 sidecar（-xmp 会限制输出标签集合）。
+    # 直接用 -o 指定新文件路径即可让 ExifTool 把 XMP: 标签写入新 sidecar。
+    cmd_args = ['-o', sidecar_path, *args, src_file_path]
+
+    def run_independent():
+        with _exiftool_semaphore:
+            r = subprocess.run([tool_path, *cmd_args],
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               text=True, timeout=60, startupinfo=get_startupinfo(),
+                               errors='replace')
+            if r.returncode != 0:
+                raise Exception(
+                    _("ExifTool 写 sidecar 失败（退出码 ")
+                    + str(r.returncode) + "): "
+                    + ((r.stderr or "") + (r.stdout or "")).strip()[:400])
+            return r.stdout, r.stderr
+
+    pool = None
+    try:
+        pool = _get_pool(tool_path)
+    except Exception:
+        log_exc()
+    if pool is not None:
+        try:
+            result = pool.run(cmd_args, timeout=60)
+            _arm_pool_idle_close()
+            return result
+        except _PoolExecutionError:
+            pass
+    stdout_text, stderr_text = run_independent()
+    _validate_exiftool_result(stdout_text, stderr_text, True,
+                              sidecar_path, tool_path, args)
+
+
+def _write_raw_gps_sidecar(file_path, lat, lon, alt):
+    """将 GPS 坐标写入 RAW 文件同名的 XMP sidecar 文件
+
+    使用 ExifTool 的 XMP 写入能力，产出符合 XMP 规范的 sidecar；
+    RAW 本体不做任何改动，避免相机固件无法读回改写后的 RAW。
+
+    XMP 规范中 GPS 坐标用带符号值表示（南纬/西经为负），
+    不存在 GPSLatitudeRef/GPSLongitudeRef 标签；高度仍用
+    GPSAltitude（正值）+ GPSAltitudeRef（0=海平面以上，1=以下）。
+    """
+    sidecar = file_path + '.xmp'
+    # XMP GPS 采用带符号坐标，南纬/西经直接写负值
+    args = [
+        f'-XMP:GPSLatitude={lat}',
+        f'-XMP:GPSLongitude={lon}',
+    ]
+    if alt is not None:
+        args += [
+            f'-XMP:GPSAltitude={abs(alt)}',
+            f'-XMP:GPSAltitudeRef={"0" if alt >= 0 else "1"}',
+        ]
+    else:
+        args += ['-XMP:GPSAltitude=', '-XMP:GPSAltitudeRef=']
+    # 写 sidecar：-o 指定输出文件（ExifTool 对不存在的输出文件按 XMP 生成）。
+    # 传入原始 RAW 作为源以复用其基础元数据（非必须，但可携带更多上下文）。
+    # sidecar 本身是独立小文件，无需 RAW 本体的整文件重写与备份。
+    _run_exiftool_sidecar(args, file_path, sidecar)
 
 
 @_synchronized_file
@@ -1461,6 +1591,15 @@ def remove_gps_info(file_path):
 
     if ext in RAW_EXTENSIONS or ext in VIDEO_EXTENSIONS or ext in AUDIO_EXTENSIONS:
         _run_exiftool(['-GPS*=', '-XMP:GPS*='], file_path)
+        # RAW 的 GPS 可能写入在 <file>.xmp sidecar（无论当前写入方式，
+        # 历史 sidecar 都应一并删除，否则清除不彻底）
+        if ext in RAW_EXTENSIONS:
+            sidecar = file_path + '.xmp'
+            if os.path.isfile(sidecar):
+                try:
+                    os.remove(sidecar)
+                except OSError:
+                    log_exc()
     else:
         try:
             temp_path = _piexif_temp_path(file_path, ext)
@@ -1783,6 +1922,99 @@ def extract_pil_gps(file_path):
     except Exception:
         log_exc()
     return None, None, None
+
+
+def extract_raw_gps_with_exiftool(file_path):
+    """使用 ExifTool 从 RAW 文件的 XMP sidecar 提取 GPS
+
+    RAW 若采用 XMP sidecar 方式写过，GPS 存在 <file>.xmp 中且 RAW 本体
+    不变。ExifTool 默认不会在读取 RAW 时自动合并旁边的 sidecar，因此这里
+    直接读 sidecar 文件本身（几 KB，远快于读整个 RAW）。
+
+    性能：本函数仅在「exifread + PIL 都读不到本体 GPS」时被扫描器调用，
+    此时若 sidecar 也不存在，则既无 sidecar GPS、本体 GPS 也已被确认没有，
+    直接返回 None（避免为每个无 GPS 的 RAW 启动一次 ExifTool 子进程）。
+    仅当 sidecar 存在时才启动 ExifTool 读它。
+
+    Args:
+        file_path: RAW 文件路径
+
+    Returns:
+        tuple: (纬度, 经度, 高度)，失败返回 (None, None, None)
+    """
+    # 短路：sidecar 不存在时，本体 GPS 已被上层确认读不到，无需再启动 ExifTool
+    sidecar = file_path + '.xmp'
+    if not os.path.isfile(sidecar):
+        return None, None, None
+
+    available, tool_path = get_exiftool_cached()
+    if not available:
+        return None, None, None
+
+    targets = [sidecar]
+
+    try:
+        with _exiftool_semaphore:
+            r = subprocess.run([tool_path, '-j', '-G', '-n', *targets],
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               text=True, timeout=30, startupinfo=get_startupinfo(),
+                               errors='replace')
+        if r.returncode != 0:
+            return None, None, None
+        try:
+            md_list = json.loads(r.stdout)
+        except (ValueError, TypeError):
+            return None, None, None
+        if not isinstance(md_list, list) or not md_list:
+            return None, None, None
+        lat = lon = alt = None
+        # 遍历所有返回对象（可能含 sidecar 与 RAW 本体两条），
+        # 取第一个能解析出经纬度的对象
+        for md in md_list:
+            if not isinstance(md, dict):
+                continue
+            if lat is not None and lon is not None:
+                break
+            if 'Composite:GPSLatitude' in md and 'Composite:GPSLongitude' in md:
+                try:
+                    lat = float(md['Composite:GPSLatitude'])
+                    lon = float(md['Composite:GPSLongitude'])
+                except Exception:
+                    log_exc()
+                    continue
+            elif 'XMP:GPSLatitude' in md and 'XMP:GPSLongitude' in md:
+                try:
+                    lat = float(md['XMP:GPSLatitude'])
+                    lon = float(md['XMP:GPSLongitude'])
+                except Exception:
+                    log_exc()
+                    continue
+            elif 'EXIF:GPSLatitude' in md and 'EXIF:GPSLongitude' in md:
+                try:
+                    lat = float(md['EXIF:GPSLatitude'])
+                    lon = float(md['EXIF:GPSLongitude'])
+                except Exception:
+                    log_exc()
+                    continue
+            if 'Composite:GPSAltitude' in md:
+                try:
+                    alt = float(md['Composite:GPSAltitude'])
+                except Exception:
+                    log_exc()
+            elif 'XMP:GPSAltitude' in md:
+                try:
+                    alt = float(md['XMP:GPSAltitude'])
+                except Exception:
+                    log_exc()
+            elif 'EXIF:GPSAltitude' in md:
+                try:
+                    alt = float(md['EXIF:GPSAltitude'])
+                except Exception:
+                    log_exc()
+        return lat, lon, alt
+    except Exception:
+        log_exc()
+        return None, None, None
 
 
 _DATE_TAG_KEYS = (

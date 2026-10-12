@@ -287,6 +287,10 @@ class MainWindow:
             chk = font.measure(_("只处理有原始日期的文件")) + indicator_w
             row2 = label2 + 5 + entry2 + 5 + label3 + 20 + chk
 
+            raw_label = font.measure(_("RAW GPS 写入方式:"))
+            raw_combo = 320
+            row2b = raw_label + 5 + raw_combo
+
             buttons = (font.measure(_("提取图像信息")) + 16 +
                        font.measure(_("处理位置信息")) + 16 +
                        font.measure(_("显示结果")) + 16 +
@@ -318,7 +322,7 @@ class MainWindow:
                        font.measure(_("清空列表")) + 16 +
                        font.measure(_("导出结果")) + 16 + 30)
 
-        row_widths = [row1, row2, buttons]
+        row_widths = [row1, row2, row2b, buttons]
         if idx == 1:
             row_widths.extend([row3, row4])
         needed = max(row_widths)

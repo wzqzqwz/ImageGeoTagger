@@ -66,6 +66,12 @@ DATETIME_PATTERNS = [
     r'(?<!\d)(\d{4})(\d{2})(\d{2})(?!\d)',
 ]
 
+# RAW 文件 GPS 写入策略
+# True（默认）：GPS 写入同名 XMP sidecar 文件，RAW 本体不修改，
+#   相机固件必能读回（改写 RAW 会导致部分相机报"无法显示此文件"）。
+# False：直接改写 RAW 本体（旧行为），可能使相机无法读取该文件。
+RAW_XMP_SIDECAR = True
+
 # 默认设置
 DEFAULT_TIME_THRESHOLD_MINUTES = 30  # 时间匹配阈值（分钟），用于 GPS 轨迹点与文件拍摄时间的匹配
 MAX_ITERATIONS = 10  # 位置信息处理的最大迭代次数

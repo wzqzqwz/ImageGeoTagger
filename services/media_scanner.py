@@ -12,10 +12,11 @@ from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from config import (
-    VIDEO_EXTENSIONS, AUDIO_EXTENSIONS, ALL_MEDIA_EXTENSIONS
+    VIDEO_EXTENSIONS, AUDIO_EXTENSIONS, ALL_MEDIA_EXTENSIONS, RAW_EXTENSIONS
 )
 from utils.exif_utils import (
-    extract_exif_metadata, extract_pil_gps, extract_video_gps_with_exiftool
+    extract_exif_metadata, extract_pil_gps, extract_video_gps_with_exiftool,
+    extract_raw_gps_with_exiftool
 )
 from utils.gpx_utils import parse_gpx_file
 from utils.media_utils import get_file_creation_datetime
@@ -235,6 +236,16 @@ def _extract_file_info(file_path, only_process_with_date=False):
         info.latitude = lat
         info.longitude = lon
         info.altitude = alt
+
+    # RAW 文件采用 XMP sidecar 写入策略时，GPS 存在 <file>.xmp 中，
+    # exifread/PIL 读不到；此处用 ExifTool 补读 sidecar（sidecar 不存在
+    # 时内部会短路，避免为无 GPS 的 RAW 启动 ExifTool 子进程）
+    if info.latitude is None and info.longitude is None and ext in RAW_EXTENSIONS:
+        lat, lon, alt = extract_raw_gps_with_exiftool(file_path)
+        if lat is not None and lon is not None:
+            info.latitude = lat
+            info.longitude = lon
+            info.altitude = alt
 
     # 如果仍然没有日期信息，使用文件修改时间作为备选
     # 但仅在只处理有日期的模式关闭时使用
