@@ -3,7 +3,6 @@
 import json
 import locale
 import os
-import platform
 
 _TRANSLATIONS = {}
 _CURRENT_LANG = 'zh'
@@ -21,14 +20,27 @@ _SUPPORTED = {
 
 def _detect_system_lang():
     """检测系统语言，返回语言代码"""
+    code = None
     try:
-        code, _ = locale.getdefaultlocale()
-        if code:
-            code = code.split('_')[0]
+        if hasattr(locale, 'getlocale'):
+            loc = locale.getlocale()
+            if loc and loc[0]:
+                code = loc[0]
+    except Exception:
+        code = None
+    if not code:
+        for env_name in ('LC_ALL', 'LC_MESSAGES', 'LANG', 'LANGUAGE'):
+            val = os.environ.get(env_name)
+            if val:
+                code = val
+                break
+    if code:
+        try:
+            code = code.split('.')[0].split('_')[0].split('-')[0]
             if code in _SUPPORTED:
                 return code
-    except Exception:
-        pass
+        except Exception:
+            pass
     return 'zh'
 
 def load_lang(lang_code=None):

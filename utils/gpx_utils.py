@@ -9,7 +9,9 @@
 import os
 import traceback
 import xml.etree.ElementTree as ET
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone
+
+from utils.datetime_utils import is_valid_datetime, to_utc_naive
 
 
 def parse_gpx_time(time_str):
@@ -24,8 +26,24 @@ def parse_gpx_time(time_str):
     Returns:
         datetime: 本地时间，解析失败返回 None
     """
+    if not isinstance(time_str, str):
+        return None
+    time_str = time_str.strip()
+    if not time_str:
+        return None
+    # 快速路径：Python 3.11+ 的 fromisoformat 原生支持 Z 与小数秒，
+    # 比逐点 strptime 快数倍（大型 GPX 轨迹解析的主要耗时点）
+    if len(time_str) >= 19 and ('T' in time_str or ' ' in time_str):
+        iso = time_str[:-1] + '+00:00' if time_str.endswith(('Z', 'z')) else time_str
+        try:
+            dt = datetime.fromisoformat(iso)
+            if dt.tzinfo is not None:
+                return dt.astimezone().replace(tzinfo=None)
+            return dt
+        except ValueError:
+            pass
     try:
-        if time_str.endswith('Z'):
+        if time_str.endswith('Z') or time_str.endswith('z'):
             base_str = time_str[:-1]
             if '.' in base_str:
                 utc_time = datetime.strptime(base_str, "%Y-%m-%dT%H:%M:%S.%f")
@@ -35,8 +53,10 @@ def parse_gpx_time(time_str):
             return utc_time.astimezone().replace(tzinfo=None)
         elif '+' in time_str or time_str.count('-') > 2:
             try:
-                dt = datetime.fromisoformat(time_str.replace('Z', '+00:00'))
-                return dt.astimezone().replace(tzinfo=None)
+                dt = datetime.fromisoformat(time_str)
+                if dt.tzinfo is not None:
+                    return dt.astimezone().replace(tzinfo=None)
+                return dt
             except Exception:
                 traceback.print_exc()
         if '.' in time_str:
@@ -44,7 +64,6 @@ def parse_gpx_time(time_str):
         else:
             return datetime.strptime(time_str, "%Y-%m-%dT%H:%M:%S")
     except Exception:
-        traceback.print_exc()
         for fmt in ["%Y-%m-%d %H:%M:%S", "%Y/%m/%d %H:%M:%S",
                     "%Y-%m-%d %H:%M:%S.%f", "%Y/%m/%d %H:%M:%S.%f"]:
             try:
@@ -152,18 +171,41 @@ def prettify_xml(elem, level=0):
 def _local_to_utc_str(dt):
     """将本地 naive datetime 转为 UTC ISO 字符串（带 Z 后缀）
 
-    使用 time.mktime 将本地时间转换为 UTC 时间戳，
-    自动处理 DST（夏令时）转换。
+    使用系统本地时区转换，自动处理 DST（夏令时）转换。
+    对于无效日期（None、datetime.min、超出可表示范围）返回 None。
     """
-    if dt is None:
+    if not is_valid_datetime(dt):
         return None
-    if dt.tzinfo is not None:
-        utc_dt = dt.astimezone(timezone.utc)
-    else:
-        import time as _time
-        timestamp = _time.mktime(dt.timetuple())
-        utc_dt = datetime.fromtimestamp(timestamp, tz=timezone.utc)
-    return utc_dt.strftime('%Y-%m-%dT%H:%M:%S.%f')[:-3] + 'Z'
+    try:
+        if dt.tzinfo is not None:
+            utc_dt = dt.astimezone(timezone.utc)
+        else:
+            utc_dt = dt.astimezone(timezone.utc)
+        if utc_dt.year < 1 or utc_dt.year > 9999:
+            return None
+        return utc_dt.strftime('%Y-%m-%dT%H:%M:%S.%f')[:-3] + 'Z'
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _get_field(item, names, default=None):
+    """从 dict 或对象中按多个候选字段名读取值"""
+    if isinstance(item, dict):
+        for n in names:
+            if n in item and item[n] is not None:
+                return item[n]
+        return default
+    for n in names:
+        if hasattr(item, n):
+            val = getattr(item, n)
+            if val is not None:
+                return val
+    return default
+
+
+def _item_sort_key(item):
+    dt = _get_field(item, ('datetime', 'timestamp', 'dt'))
+    return to_utc_naive(dt) or datetime.min
 
 
 def create_gpx_element(points, name="Image Geo Data"):
@@ -175,7 +217,8 @@ def create_gpx_element(points, name="Image Geo Data"):
       - wpt（航点，包含文件名信息）
 
     Args:
-        points: 数据点字典列表（含 datetime, latitude, longitude, altitude, filename）
+        points: 数据点列表，支持 dict 或 GpsPoint/MediaFileInfo 对象
+                （含 datetime/timestamp/dt, latitude, longitude, altitude, filename）
         name: GPX 轨道名称
 
     Returns:
@@ -193,11 +236,18 @@ def create_gpx_element(points, name="Image Geo Data"):
     time_elem = ET.SubElement(metadata, "time")
     time_elem.text = _local_to_utc_str(datetime.now())
 
-    # 过滤有效数据点并按时间排序
-    sorted_items = sorted(
-        [p for p in points if p.get('datetime') and p.get('latitude') is not None and p.get('longitude') is not None],
-        key=lambda x: x['datetime']
-    )
+    # 过滤有效数据点（必须有可输出的时间与经纬度）并按时间排序
+    valid_items = []
+    for p in points:
+        dt = _get_field(p, ('datetime', 'timestamp', 'dt'))
+        lat = _get_field(p, ('latitude',))
+        lon = _get_field(p, ('longitude',))
+        if not is_valid_datetime(dt) or lat is None or lon is None:
+            continue
+        if _local_to_utc_str(dt) is None:
+            continue
+        valid_items.append(p)
+    sorted_items = sorted(valid_items, key=_item_sort_key)
 
     # 生成轨迹段（trkseg）
     if sorted_items:
@@ -208,26 +258,29 @@ def create_gpx_element(points, name="Image Geo Data"):
 
         for item in sorted_items:
             trkpt = ET.SubElement(trkseg, "trkpt")
-            trkpt.set("lat", str(item['latitude']))
-            trkpt.set("lon", str(item['longitude']))
-            if item.get('altitude') is not None:
+            trkpt.set("lat", str(_get_field(item, ('latitude',))))
+            trkpt.set("lon", str(_get_field(item, ('longitude',))))
+            alt = _get_field(item, ('altitude',))
+            if alt is not None:
                 ele = ET.SubElement(trkpt, "ele")
-                ele.text = str(item['altitude'])
+                ele.text = str(alt)
             t = ET.SubElement(trkpt, "time")
-            t.text = _local_to_utc_str(item['datetime'])
+            t.text = _local_to_utc_str(_get_field(item, ('datetime', 'timestamp', 'dt')))
 
     # 生成航点（wpt），包含文件名
     for item in sorted_items:
         wpt = ET.SubElement(root, "wpt")
-        wpt.set("lat", str(item['latitude']))
-        wpt.set("lon", str(item['longitude']))
-        if item.get('altitude') is not None:
+        wpt.set("lat", str(_get_field(item, ('latitude',))))
+        wpt.set("lon", str(_get_field(item, ('longitude',))))
+        alt = _get_field(item, ('altitude',))
+        if alt is not None:
             ele = ET.SubElement(wpt, "ele")
-            ele.text = str(item['altitude'])
+            ele.text = str(alt)
         n = ET.SubElement(wpt, "name")
-        n.text = item.get('filename', "Point")
-        if item.get('datetime'):
+        n.text = str(_get_field(item, ('filename',), "Point"))
+        time_text = _local_to_utc_str(_get_field(item, ('datetime', 'timestamp', 'dt')))
+        if time_text:
             t = ET.SubElement(wpt, "time")
-            t.text = _local_to_utc_str(item['datetime'])
+            t.text = time_text
 
     return root

@@ -1,7 +1,6 @@
 """编辑对话框集合"""
 
 import os
-import platform
 import threading
 import traceback
 import webbrowser
@@ -34,17 +33,15 @@ def _is_url_reachable(url):
         return False
 
 from utils.exif_utils import (
-    update_image_gps, update_raw_gps, update_video_gps, update_audio_gps,
-    remove_gps_info
+    remove_gps_info, update_file_gps,
 )
-from config import RAW_EXTENSIONS, VIDEO_EXTENSIONS, AUDIO_EXTENSIONS
-from models.media_file import FileStatus, get_val
+from models.media_file import FileStatus, get_val, status_text
+from utils.datetime_utils import is_valid_datetime
 from services.date_processor import (
     update_file_shooting_date, clear_file_shooting_date
 )
-from utils.platform_utils import open_file_with_system
 from services.geo_processor import (
-    find_files_with_same_location, batch_update_same_location_files
+    find_files_with_same_location
 )
 
 
@@ -77,14 +74,26 @@ def _paste_date_to_entries(window, date_entry, time_entry):
     return False
 
 
+def _format_number(token):
+    try:
+        return str(float(token))
+    except (TypeError, ValueError):
+        return token
+
+
 def _parse_coordinates(content):
+    """解析坐标文本，返回 (纬度字符串, 经度字符串, 高度字符串或 None)
+
+    统一约定为 "纬度, 经度[, 高度]"（与复制功能输出一致），并兼容：
+      - 地图 URL 中的 ll=lat,lon（含 %2C 编码）
+      - 带 N/S/E/W 方位标记的写法（如 "39.9N 116.4E"）
+      - 经度在前的写法（首个数值超出纬度范围时自动交换）
+    """
+    if not content:
+        return None
     import re
 
-    m = re.search(r'[?&#]ll=(-?\d+\.?\d*)%2C(-?\d+\.?\d*)', content)
-    if m:
-        return (m.group(1), m.group(2), None)
-
-    m = re.search(r'[?&#]ll=(-?\d+\.?\d*),(-?\d+\.?\d*)', content)
+    m = re.search(r'[?&#]ll=(-?\d+\.?\d*)(?:%2C|,)(-?\d+\.?\d*)', content)
     if m:
         return (m.group(1), m.group(2), None)
 
@@ -96,25 +105,71 @@ def _parse_coordinates(content):
         if -90 <= b <= 90 and -180 <= a <= 180:
             return (m.group(2), m.group(1), None)
 
-    nums = re.findall(r'-?\d+\.\d+', content)
+    # 带方位标记的格式
+    ns_val = ns_dir = ew_val = ew_dir = None
+    ns = re.search(r'([+-]?\d+(?:\.\d+)?)\s*°?\s*([NS])(?![A-Za-z0-9.])', content, re.I)
+    if ns:
+        ns_val, ns_dir = ns.group(1), ns.group(2)
+    else:
+        ns = re.search(r'(?<![A-Za-z0-9.])([NS])\s*([+-]?\d+(?:\.\d+)?)', content, re.I)
+        if ns:
+            ns_dir, ns_val = ns.group(1), ns.group(2)
+    ew = re.search(r'([+-]?\d+(?:\.\d+)?)\s*°?\s*([EW])(?![A-Za-z0-9.])', content, re.I)
+    if ew:
+        ew_val, ew_dir = ew.group(1), ew.group(2)
+    else:
+        ew = re.search(r'(?<![A-Za-z0-9.])([EW])\s*([+-]?\d+(?:\.\d+)?)', content, re.I)
+        if ew:
+            ew_dir, ew_val = ew.group(1), ew.group(2)
+    if ns_val is not None and ew_val is not None:
+        try:
+            lat_v = abs(float(ns_val)) * (-1 if ns_dir.upper() == 'S' else 1)
+            lon_v = abs(float(ew_val)) * (-1 if ew_dir.upper() == 'W' else 1)
+            if -90 <= lat_v <= 90 and -180 <= lon_v <= 180:
+                return (_format_number(lat_v), _format_number(lon_v), None)
+        except ValueError:
+            pass
+
+    nums = re.findall(r'-?\d+(?:\.\d+)?', content)
     if len(nums) >= 2:
-        floats = [(s, float(s)) for s in nums]
-        lat_candidates = [(s, v) for s, v in floats if -90 <= v <= 90]
-        lon_candidates = [(s, v) for s, v in floats if -180 <= v <= 180]
-        best = None
-        best_len = 0
-        for lat_str, lat_val in lat_candidates:
-            for lon_str, lon_val in lon_candidates:
-                if lat_str is lon_str:
-                    continue
-                pair_len = len(lat_str) + len(lon_str)
-                if pair_len > best_len:
-                    alt = nums[2] if len(nums) >= 3 else None
-                    best = (str(lat_val), str(lon_val), alt)
-                    best_len = pair_len
-        if best:
-            return best
+        try:
+            vals = [float(x) for x in nums]
+        except ValueError:
+            return None
+        a, b = vals[0], vals[1]
+        lat_tok, lon_tok = nums[0], nums[1]
+        # 默认按 "纬度, 经度" 解析；若首个数值超出纬度范围则按 "经度, 纬度" 交换
+        if not (-90 <= a <= 90) and (-90 <= b <= 90) and (-180 <= a <= 180):
+            lat_tok, lon_tok = nums[1], nums[0]
+            lat_val, lon_val = b, a
+        else:
+            lat_val, lon_val = a, b
+        if not (-90 <= lat_val <= 90) or not (-180 <= lon_val <= 180):
+            return None
+        alt_str = _format_number(nums[2]) if len(nums) >= 3 else None
+        return (_format_number(lat_tok), _format_number(lon_tok), alt_str)
     return None
+
+
+def _open_map_selector_async(root):
+    """在后台线程检测地图网站可达性后打开浏览器，避免阻塞 UI 线程"""
+    def worker():
+        try:
+            url = MAP_SELECTOR_URL if _is_url_reachable(MAP_SELECTOR_URL) else MAP_SELECTOR_URL_BACKUP
+        except Exception:
+            url = MAP_SELECTOR_URL_BACKUP
+
+        def open_url():
+            try:
+                webbrowser.open(url)
+            except Exception:
+                traceback.print_exc()
+        try:
+            root.after(0, open_url)
+        except Exception:
+            open_url()
+
+    threading.Thread(target=worker, daemon=True).start()
 
 
 class EditCoordinatesDialog:
@@ -143,17 +198,26 @@ class EditCoordinatesDialog:
         app.edit_windows.append(self.window)
 
         def on_close():
-            if hasattr(self, '_timer'):
-                try:
-                    self.window.after_cancel(self._timer)
-                except Exception:
-                    traceback.print_exc()
-            if self.window in app.edit_windows:
-                app.edit_windows.remove(self.window)
-            self.window.destroy()
+            self._close_window()
         self.window.protocol("WM_DELETE_WINDOW", on_close)
 
         self._build_ui()
+
+    def _close_window(self):
+        try:
+            if hasattr(self, '_timer'):
+                self.window.after_cancel(self._timer)
+        except Exception:
+            traceback.print_exc()
+        try:
+            if self.window in self.app.edit_windows:
+                self.app.edit_windows.remove(self.window)
+        except Exception:
+            traceback.print_exc()
+        try:
+            self.window.destroy()
+        except Exception:
+            traceback.print_exc()
 
     def _build_ui(self):
         vcmd = (self.window.register(self._validate_float), '%P')
@@ -215,7 +279,7 @@ class EditCoordinatesDialog:
         ttk.Button(btn_frame, text=_("地图选择"),
                    command=self._map_selector).pack(side=tk.LEFT, padx=5)
         ttk.Button(btn_frame, text=_("取消"),
-                   command=self.window.destroy).pack(side=tk.LEFT, padx=5)
+                   command=self._close_window).pack(side=tk.LEFT, padx=5)
 
         self.status_label = ttk.Label(self.window, text="", font=('', 14, 'bold'))
         self.status_label.pack(pady=(0, 0))
@@ -225,10 +289,10 @@ class EditCoordinatesDialog:
                   foreground="gray", font=('', 8), wraplength=360).pack(pady=(0, 3))
 
         self.window.bind('<Return>', lambda e: self._save())
-        self.window.bind('<Escape>', lambda e: self.window.destroy())
+        self.window.bind('<Escape>', lambda e: self._close_window())
         self.window.bind('<Control-s>', lambda e: self._save())
         self.window.bind('<Command-s>', lambda e: self._save())
-        self.window.bind('<Command-w>', lambda e: self.window.destroy())
+        self.window.bind('<Command-w>', lambda e: self._close_window())
         self.window.bind('<Control-v>', lambda e: self._paste_location())
         self.window.bind('<FocusIn>', lambda e: self._update_clip_status())
 
@@ -246,7 +310,8 @@ class EditCoordinatesDialog:
         lon = self.file_info.longitude
         alt = self.file_info.altitude
         if lat is not None and lon is not None:
-            text = f"{lon}, {lat}"
+            # 与 _parse_coordinates 约定一致：纬度在前，经度在后
+            text = f"{lat}, {lon}"
             if alt is not None:
                 text += f", {alt}"
             try:
@@ -267,7 +332,7 @@ class EditCoordinatesDialog:
             self._update_clip_status()
 
             messagebox.showinfo(_("已复制"),
-                                _("纬度: ") + str(lat) + "\n" + _("经度: ") + str(lon) + "\n" + _("高度: ") + (str(alt) or _('无')) + "\n\n" + _("(已写入系统剪贴板)"),
+                                _("纬度: ") + str(lat) + "\n" + _("经度: ") + str(lon) + "\n" + _("高度: ") + (str(alt) if alt is not None else _('无')) + "\n\n" + _("(已写入系统剪贴板)"),
                                 parent=self.window)
 
     def _parse_coordinates(self, content):
@@ -415,15 +480,7 @@ class EditCoordinatesDialog:
                 remove_gps_info(self.file_info.path)
             else:
                 loc_info = {'latitude': lat_val, 'longitude': lon_val, 'altitude': alt_val}
-                ext = os.path.splitext(self.file_info.path)[1].lower()
-                if ext in RAW_EXTENSIONS:
-                    update_raw_gps(self.file_info.path, loc_info)
-                elif ext in VIDEO_EXTENSIONS:
-                    update_video_gps(self.file_info.path, loc_info)
-                elif ext in AUDIO_EXTENSIONS:
-                    update_audio_gps(self.file_info.path, loc_info)
-                else:
-                    update_image_gps(self.file_info.path, loc_info)
+                update_file_gps(self.file_info.path, loc_info)
 
             self.file_info.latitude = lat_val
             self.file_info.longitude = lon_val
@@ -441,15 +498,7 @@ class EditCoordinatesDialog:
                 def process_one(f):
                     try:
                         loc = {'latitude': lat_val, 'longitude': lon_val, 'altitude': alt_val}
-                        ext = os.path.splitext(f.path)[1].lower()
-                        if ext in RAW_EXTENSIONS:
-                            update_raw_gps(f.path, loc)
-                        elif ext in VIDEO_EXTENSIONS:
-                            update_video_gps(f.path, loc)
-                        elif ext in AUDIO_EXTENSIONS:
-                            update_audio_gps(f.path, loc)
-                        else:
-                            update_image_gps(f.path, loc)
+                        update_file_gps(f.path, loc)
                         f.latitude = lat_val
                         f.longitude = lon_val
                         f.altitude = alt_val
@@ -512,7 +561,7 @@ class EditCoordinatesDialog:
                                                    rw.progress_label.config(text=_("位置信息已更新"))))
             except Exception:
                 traceback.print_exc()
-            self.window.destroy()
+            self._close_window()
 
         except ValueError:
             try:
@@ -559,7 +608,7 @@ class EditCoordinatesDialog:
                         messagebox.showinfo(_("成功"), _("GPS信息已清空"))
                     except Exception:
                         traceback.print_exc()
-                self.window.destroy()
+                self._close_window()
             except Exception:
                 traceback.print_exc()
                 try:
@@ -568,10 +617,7 @@ class EditCoordinatesDialog:
                     traceback.print_exc()
 
     def _map_selector(self):
-        if _is_url_reachable(MAP_SELECTOR_URL):
-            webbrowser.open(MAP_SELECTOR_URL)
-        else:
-            webbrowser.open(MAP_SELECTOR_URL_BACKUP)
+        _open_map_selector_async(self.app.root)
 
 
 class EditShootingDateDialog:
@@ -592,16 +638,15 @@ class EditShootingDateDialog:
         self.file_ext = os.path.splitext(self.file_path)[1].lower() if self.file_path else ''
 
         orig_date = get_val(file_info, 'original_date', None)
-        if orig_date is not None and orig_date != _('无'):
+        dt = get_val(file_info, 'dt', None)
+        self.current_date = None
+        if orig_date not in (None, '', _('无'), _('无（已清除）')):
             try:
-                self.current_date = datetime.strptime(orig_date, '%Y-%m-%d %H:%M:%S')
-            except Exception:
-                self.current_date = datetime.now()
-        else:
-            dt = get_val(file_info, 'dt', None)
-            self.current_date = dt if dt and dt != datetime.min else None
-            if not self.current_date and orig_date is None:
-                self.current_date = datetime.now()
+                self.current_date = datetime.strptime(str(orig_date), '%Y-%m-%d %H:%M:%S')
+            except (ValueError, TypeError):
+                self.current_date = None
+        if self.current_date is None and is_valid_datetime(dt):
+            self.current_date = dt
 
         self._create_window()
 
@@ -718,40 +763,45 @@ class EditShootingDateDialog:
             else:
                 clear_file_shooting_date(self.file_path, self.file_ext)
 
+            new_status = FileStatus.MANUALLY_EDITED
             if isinstance(self.file_info, dict):
-                if new_dt is not None:
-                    self.file_info['original_date'] = new_dt.strftime('%Y-%m-%d %H:%M:%S')
-                else:
-                    self.file_info['original_date'] = _('无')
+                self.file_info['original_date'] = (
+                    new_dt.strftime('%Y-%m-%d %H:%M:%S') if new_dt is not None else None)
                 self.file_info['manual_edit_date'] = True
-                self.file_info['status'] = FileStatus.MANUALLY_EDITED
+                self.file_info['status'] = new_status
+                self.file_info['status_detail'] = ''
             else:
                 self.file_info.dt = new_dt
                 self.file_info.manual_edit_date = True
+                try:
+                    self.file_info.status = new_status
+                except Exception:
+                    pass
 
             if self.tree:
                 if self.is_date_tab:
                     try:
                         values = list(self.tree.item(self.item_id, 'values'))
                         if len(values) >= 5:
-                            values[2] = self._get_info('original_date', _('无'))
+                            values[2] = self._get_info('original_date', None) or _('无')
+                            if len(values) >= 6:
+                                values[5] = status_text(new_status, '')
                             if (hasattr(self.results_window, 'operation_mode')
                                     and self.results_window.operation_mode.get() == "rename_file"
                                     and len(values) >= 6):
                                 fp = self.file_path
+                                new_fn = _('无拍摄日期')
                                 if fp and new_dt:
-                                    existing = new_dt
-                                    new_fn = self.results_window._gen_new_name(
-                                        fp, existing, self.file_info)
+                                    try:
+                                        new_fn = self.results_window._gen_new_name(
+                                            fp, new_dt, self.file_info)
+                                    except ValueError:
+                                        new_fn = _('文件名包含非法字符')
                                     if new_fn is None:
                                         if self.file_info.get('manual_rename'):
                                             new_fn = _('已手动重命名')
                                         else:
                                             new_fn = _('与原文件名相同')
-                                    elif not new_fn:
-                                        new_fn = _('无拍摄日期')
-                                else:
-                                    new_fn = _('无拍摄日期')
                                 values[4] = new_fn
                                 self.file_info['_new_filename_display'] = new_fn
                             self.tree.item(self.item_id, values=values)
@@ -929,6 +979,10 @@ class BatchDateEditDialog:
                         fi['original_date'] = new_dt.strftime('%Y-%m-%d %H:%M:%S')
                         fi['manual_edit_date'] = True
                         fi['status'] = FileStatus.DATE_CHANGED
+                        fi['status_detail'] = ''
+                    else:
+                        fi.dt = new_dt
+                        fi.manual_edit_date = True
                     return True, None
                 except Exception as e:
                     return False, str(e)
@@ -1059,8 +1113,6 @@ class BatchLocationEditDialog:
             ttk.Label(f, text=label, font=('', 11)).pack(side=tk.LEFT, padx=(0, 8))
             entry = ttk.Entry(f, width=18, font=('', 11))
             entry.pack(side=tk.LEFT)
-            if var_name == "alt":
-                entry.insert(0, "0.0")
             setattr(self, f"{var_name}_entry", entry)
 
         paste_f = ttk.Frame(main)
@@ -1102,15 +1154,11 @@ class BatchLocationEditDialog:
         return _parse_coordinates(content)
 
     def _open_map_selector(self):
-        if _is_url_reachable(MAP_SELECTOR_URL):
-            webbrowser.open(MAP_SELECTOR_URL)
-        else:
-            webbrowser.open(MAP_SELECTOR_URL_BACKUP)
+        _open_map_selector_async(self.app.root)
 
     def _paste_location(self):
         try:
             content = self.window.clipboard_get()
-
             if content:
                 result = self._parse_coordinates(content)
                 if result:
@@ -1119,29 +1167,22 @@ class BatchLocationEditDialog:
                     self.lat_entry.insert(0, lat_str)
                     self.lon_entry.delete(0, tk.END)
                     self.lon_entry.insert(0, lon_str)
+                    self.alt_entry.delete(0, tk.END)
                     if alt_str:
-                        self.alt_entry.delete(0, tk.END)
                         self.alt_entry.insert(0, alt_str)
-                    return
-                else:
-                    try:
-                        messagebox.showwarning(_("粘贴失败"),
-                            _("系统剪贴板内容不包含有效坐标\n请复制形如 \"39.90882, 116.39747\" 的坐标信息"),
-                            parent=self.window)
-                    except Exception:
-                        traceback.print_exc()
                     return
         except Exception:
             traceback.print_exc()
 
+        # 系统剪贴板为空或无法解析时回退到内部位置信息剪贴板
         clip = self.app.location_clipboard
         if clip['latitude'] is not None and clip['longitude'] is not None:
             self.lat_entry.delete(0, tk.END)
             self.lat_entry.insert(0, str(clip['latitude']))
             self.lon_entry.delete(0, tk.END)
             self.lon_entry.insert(0, str(clip['longitude']))
+            self.alt_entry.delete(0, tk.END)
             if clip['altitude'] is not None:
-                self.alt_entry.delete(0, tk.END)
                 self.alt_entry.insert(0, str(clip['altitude']))
             return
 
@@ -1174,6 +1215,14 @@ class BatchLocationEditDialog:
             messagebox.showerror(_("输入错误"), _("经度必须在 -180 到 180 之间"), parent=self.window)
             return
 
+        if lat is None and lon is None:
+            if not messagebox.askyesno(
+                    _("确认清空"),
+                    _("纬度和经度均为空，将清除这 ") + str(len(self.selected_files))
+                    + _(" 个文件的GPS信息，是否继续？"),
+                    parent=self.window):
+                return
+
         self.window.destroy()
 
         import threading
@@ -1181,18 +1230,10 @@ class BatchLocationEditDialog:
 
         def process_one(fi):
             try:
-                ext = os.path.splitext(str(fi.path))[1].lower()
                 move_info = None
                 if lat is not None and lon is not None:
                     loc = {'latitude': lat, 'longitude': lon, 'altitude': alt}
-                    if ext in RAW_EXTENSIONS:
-                        update_raw_gps(fi.path, loc)
-                    elif ext in VIDEO_EXTENSIONS:
-                        update_video_gps(fi.path, loc)
-                    elif ext in AUDIO_EXTENSIONS:
-                        update_audio_gps(fi.path, loc)
-                    else:
-                        update_image_gps(fi.path, loc)
+                    update_file_gps(fi.path, loc)
                     old_has_gps = fi.latitude is not None
                     fi.latitude = lat
                     fi.longitude = lon
@@ -1269,6 +1310,19 @@ class BatchLocationEditDialog:
             traceback.print_exc()
 
 
+def _gpx_get(point, key, default=None):
+    if isinstance(point, dict):
+        return point.get(key, default)
+    return getattr(point, key, default)
+
+
+def _gpx_datetime(point):
+    dt = _gpx_get(point, 'datetime')
+    if dt is None:
+        dt = _gpx_get(point, 'timestamp')
+    return dt
+
+
 class GpxPointDetails:
     """GPX 轨迹点详情对话框"""
 
@@ -1294,13 +1348,19 @@ class GpxPointDetails:
         ttk.Label(self.window, text=_("GPX轨迹点详细信息"),
                  font=('', 12, 'bold')).pack(pady=12)
 
+        src_file = _gpx_get(gpx_point, 'source_file') or _('未知')
+        dt_val = _gpx_datetime(gpx_point)
+        lat_val = _gpx_get(gpx_point, 'latitude')
+        lon_val = _gpx_get(gpx_point, 'longitude')
+        alt_val = _gpx_get(gpx_point, 'altitude')
+        source_val = _gpx_get(gpx_point, 'source', 'GPX') or 'GPX'
         data = [
-            (_("来源文件"), gpx_point.get('source_file', _('未知'))),
-            (_("记录时间"), gpx_point['datetime'].strftime('%Y-%m-%d %H:%M:%S') if gpx_point.get('datetime') else _('未知')),
-            (_("纬度"), f"{gpx_point['latitude']:.8f}°" if gpx_point.get('latitude') is not None else _('未知')),
-            (_("经度"), f"{gpx_point['longitude']:.8f}°" if gpx_point.get('longitude') is not None else _('未知')),
-            (_("高度"), f"{gpx_point['altitude']:.2f}" + _(" 米") if gpx_point.get('altitude') is not None else _('未知')),
-            (_("数据来源"), gpx_point.get('source', 'GPX')),
+            (_("来源文件"), src_file),
+            (_("记录时间"), dt_val.strftime('%Y-%m-%d %H:%M:%S') if dt_val else _('未知')),
+            (_("纬度"), f"{lat_val:.8f}°" if lat_val is not None else _('未知')),
+            (_("经度"), f"{lon_val:.8f}°" if lon_val is not None else _('未知')),
+            (_("高度"), f"{alt_val:.2f}" + _(" 米") if alt_val is not None else _('未知')),
+            (_("数据来源"), source_val),
         ]
 
         frame = ttk.Frame(self.window, padding="15")
@@ -1315,10 +1375,11 @@ class GpxPointDetails:
         btn_frame.pack(pady=15)
 
         def copy_coords():
-            lat, lon = gpx_point.get('latitude'), gpx_point.get('longitude')
+            lat, lon = _gpx_get(gpx_point, 'latitude'), _gpx_get(gpx_point, 'longitude')
             if lat is not None and lon is not None:
-                coord_text = f"{lon}, {lat}"
-                alt = gpx_point.get('altitude')
+                # 与 _parse_coordinates 约定一致：纬度在前，经度在后
+                coord_text = f"{lat}, {lon}"
+                alt = _gpx_get(gpx_point, 'altitude')
                 if alt is not None:
                     coord_text += f", {alt}"
                 try:
@@ -1341,9 +1402,9 @@ class GpxPointDetails:
         def show_in_map():
             if geo_tab_ref and hasattr(geo_tab_ref, 'show_location_in_map'):
                 obj = type('obj', (object,), {
-                    'latitude': gpx_point.get('latitude'),
-                    'longitude': gpx_point.get('longitude'),
-                    'altitude': gpx_point.get('altitude'),
+                    'latitude': _gpx_get(gpx_point, 'latitude'),
+                    'longitude': _gpx_get(gpx_point, 'longitude'),
+                    'altitude': _gpx_get(gpx_point, 'altitude'),
                 })()
                 geo_tab_ref.show_location_in_map(obj)
 

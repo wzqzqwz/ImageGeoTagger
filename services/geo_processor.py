@@ -9,18 +9,18 @@
   2. 对每个无 GPS 的文件，二分查找时间最接近的参考点
   3. 如果时间差在阈值内，分配该位置
   4. 迭代多轮，每轮新获得位置的文件可作为下一轮的参考点
+
+约定：所有 naive datetime 均按本地时间解释，比较前统一转换为 UTC naive。
 """
 
 import os
 import threading
 import traceback
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from config import RAW_EXTENSIONS, VIDEO_EXTENSIONS, AUDIO_EXTENSIONS
-from utils.exif_utils import (
-    update_image_gps, update_raw_gps, update_video_gps, update_audio_gps
-)
+from utils.exif_utils import update_file_gps
+from utils.datetime_utils import is_valid_datetime, to_utc_naive, datetime_sort_key
 from utils.i18n import _
 
 
@@ -32,14 +32,16 @@ def _get_dt(obj):
 def _to_utc_naive(dt):
     """将任意 datetime 转为 UTC 无时区 datetime，确保比较基准一致
 
-    若 dt 带有时区信息，先转换为 UTC 再剥离 tzinfo；
-    若已是 naive datetime，直接返回。
+    aware datetime 先转换到 UTC 再剥离 tzinfo；
+    naive datetime 按本地时间解释后转换到 UTC 再剥离 tzinfo。
     """
-    if dt is None:
-        return None
-    if dt.tzinfo is not None:
-        return dt.astimezone(timezone.utc).replace(tzinfo=None)
-    return dt
+    return to_utc_naive(dt)
+
+
+def _sort_ref(all_reference):
+    """构建按 UTC 时间排序的有效参考点列表"""
+    valid = [x for x in all_reference if is_valid_datetime(_get_dt(x))]
+    return sorted(valid, key=lambda x: to_utc_naive(_get_dt(x)) or datetime.min)
 
 
 def process_location_info(a_list, b_list, gps_data, threshold_minutes=30,
@@ -50,6 +52,9 @@ def process_location_info(a_list, b_list, gps_data, threshold_minutes=30,
 
     通过时间匹配算法，为没有 GPS 坐标的文件分配位置。
     算法迭代多轮，每轮新匹配的文件可作为后续轮次的参考点。
+
+    注意：匹配阶段不会修改文件对象；只有写入成功后才会更新对象的坐标，
+    写入失败的对象保持原状并保留在 b_list 中。
 
     Args:
         a_list: 已有 GPS 数据的 MediaFileInfo 列表
@@ -70,11 +75,7 @@ def process_location_info(a_list, b_list, gps_data, threshold_minutes=30,
 
     # 构建按时间排序的参考点列表（统一转为 UTC naive 再排序）
     # 参考点来自：已有 GPS 的文件 + GPX 轨迹点
-    all_reference = list(a_list) + list(gps_data)
-    sorted_ref = sorted(
-        [x for x in all_reference if _get_dt(x) is not None],
-        key=lambda x: _to_utc_naive(_get_dt(x)) or datetime.min
-    )
+    sorted_ref = _sort_ref(list(a_list) + list(gps_data))
 
     iteration = 0
     updated_in_iteration = True
@@ -89,15 +90,17 @@ def process_location_info(a_list, b_list, gps_data, threshold_minutes=30,
         while iteration < max_iterations and updated_in_iteration and b_list:
             iteration += 1
             updated_in_iteration = False
-            updated_files = []
+            matched_results = []
 
             if iteration_callback:
                 iteration_callback(iteration, max_iterations)
 
-            # 只处理有日期信息的文件（没有日期无法进行时间匹配）
-            b_with_time = [img for img in b_list if img.dt]
+            # 只处理有有效日期信息的文件（没有日期无法进行时间匹配）
+            b_with_time = [img for img in b_list if is_valid_datetime(_get_dt(img))]
             total = len(b_with_time)
             processed = 0
+            if total == 0:
+                break
 
             futs = {}
             for img in b_with_time:
@@ -113,62 +116,60 @@ def process_location_info(a_list, b_list, gps_data, threshold_minutes=30,
                         progress_callback(processed / total * 100, processed, total, _("比对进度"))
 
                     if result:
-                        updated_files.append(result)
+                        matched_results.append(result)
                         updated_in_iteration = True
-                        if log_callback:
-                            log_callback(
-                                _("已更新: ") + f"{result.filename} - "
-                                + _("位置: ") + f"({result.latitude:.6f}, {result.longitude:.6f})"
-                            )
                 except Exception:
                     traceback.print_exc()
                     processed += 1
                     if progress_callback:
                         progress_callback(processed / total * 100, processed, total, _("比对进度"))
 
-            # 将本轮匹配到的文件写入实际的 GPS 数据
-            if updated_files:
-                write_total = len(updated_files)
+            # 将本轮匹配到的文件写入实际的 GPS 数据（写入成功后才更新对象）
+            if matched_results:
+                write_total = len(matched_results)
                 write_done = 0
                 write_futs = {}
-                for f in updated_files:
-                    loc = {'latitude': f.latitude, 'longitude': f.longitude, 'altitude': f.altitude}
-                    write_futs[write_pool.submit(_update_file_location, f.path, loc)] = f
+                for img, loc in matched_results:
+                    write_futs[write_pool.submit(_update_file_location, img.path, loc)] = (img, loc)
                 for wfut in as_completed(write_futs):
-                    f = write_futs[wfut]
+                    img, loc = write_futs[wfut]
                     try:
                         wfut.result()
                         write_done += 1
                         updated_count += 1
+                        img.latitude = loc['latitude']
+                        img.longitude = loc['longitude']
+                        img.altitude = loc['altitude']
                         with lock:
-                            if f in b_list:
-                                b_list.remove(f)
-                            a_list.append(f)
+                            if img in b_list:
+                                b_list.remove(img)
+                            a_list.append(img)
+                        if log_callback:
+                            log_callback(
+                                _("已更新: ") + f"{img.filename} - "
+                                + _("位置: ") + f"({loc['latitude']:.6f}, {loc['longitude']:.6f})"
+                            )
                     except Exception as write_err:
                         write_done += 1
                         err_msg = str(write_err) if str(write_err) else type(write_err).__name__
-                        retries = getattr(f, '_write_retries', 0) + 1
-                        f._write_retries = retries
+                        retries = getattr(img, '_write_retries', 0) + 1
+                        img._write_retries = retries
                         if log_callback:
                             log_callback(
-                                _("写入失败") + f"({retries}/3): {f.filename} - {err_msg}"
+                                _("写入失败") + f"({retries}/3): {img.filename} - {err_msg}"
                             )
                     if progress_callback:
                         progress_callback(write_done / write_total * 100, write_done, write_total, _("写入进度"))
 
-            # 重新构建排序参考列表（包含本轮新匹配的文件，统一时区后再排序）
-            all_reference = list(a_list) + list(gps_data)
-            sorted_ref = sorted(
-                [x for x in all_reference if _get_dt(x) is not None],
-                key=lambda x: _to_utc_naive(_get_dt(x)) or datetime.min
-            )
+            # 重新构建排序参考列表（包含本轮新匹配成功的文件，统一时区后再排序）
+            sorted_ref = _sort_ref(list(a_list) + list(gps_data))
     finally:
         match_pool.shutdown(wait=False)
         write_pool.shutdown(wait=False)
 
-    # 最终按时间排序两个列表（统一时区后再排序）
-    a_list.sort(key=lambda x: _to_utc_naive(x.dt) if x.dt else datetime.min)
-    b_list.sort(key=lambda x: _to_utc_naive(x.dt) if x.dt else datetime.min)
+    # 最终按时间排序两个列表（统一时区后再排序，无效日期排在最前）
+    a_list.sort(key=lambda x: datetime_sort_key(_get_dt(x)))
+    b_list.sort(key=lambda x: datetime_sort_key(_get_dt(x)))
 
     return updated_count, a_list, b_list
 
@@ -176,8 +177,7 @@ def process_location_info(a_list, b_list, gps_data, threshold_minutes=30,
 def _match_single_image(img_info, sorted_ref, threshold_minutes, max_retries=3):
     """匹配单个文件到最近的 GPS 参考点
 
-    如果找到时间差在阈值内的参考点，直接将位置信息赋值给文件对象。
-    写入失败的文件会重试最多 max_retries 次。
+    仅返回匹配结果（不修改 img_info），由调用方在写入成功后更新对象。
 
     Args:
         img_info: 要匹配的 MediaFileInfo 对象
@@ -186,9 +186,9 @@ def _match_single_image(img_info, sorted_ref, threshold_minutes, max_retries=3):
         max_retries: 写入失败最大重试次数（默认 3）
 
     Returns:
-        匹配成功返回更新后的 MediaFileInfo，否则返回 None
+        tuple or None: (img_info, location_dict) 匹配成功；否则 None
     """
-    if img_info.dt is None:
+    if not is_valid_datetime(_get_dt(img_info)):
         return None
 
     # 写入失败次数已达上限，不再重试
@@ -196,12 +196,14 @@ def _match_single_image(img_info, sorted_ref, threshold_minutes, max_retries=3):
     if retries >= max_retries:
         return None
 
-    closest = _find_closest_by_time(img_info.dt, sorted_ref, threshold_minutes)
+    closest = _find_closest_by_time(_get_dt(img_info), sorted_ref, threshold_minutes)
     if closest:
-        img_info.latitude = closest.latitude
-        img_info.longitude = closest.longitude
-        img_info.altitude = closest.altitude
-        return img_info
+        loc = {
+            'latitude': closest.latitude,
+            'longitude': closest.longitude,
+            'altitude': getattr(closest, 'altitude', None),
+        }
+        return img_info, loc
     return None
 
 
@@ -211,39 +213,42 @@ def _find_closest_by_time(target_time, sorted_ref, threshold_minutes):
     算法：
       1. 先用二分查找定位到最接近的索引位置
       2. 然后向两边扩展，找到真正最接近的点
-      3. 如果时间差超过阈值，返回 None
+      3. 如果时间差超过阈值（允许等于阈值），返回 None
 
     Args:
         target_time: 目标时间
         sorted_ref: 按时间排序的参考点列表
-        threshold_minutes: 最大时间差（分钟）
+        threshold_minutes: 最大时间差（分钟），<= 0 时仅允许完全相等
 
     Returns:
         最接近的参考点，或 None（如果没有在阈值内的点）
     """
-    if not sorted_ref:
+    if not sorted_ref or not is_valid_datetime(target_time):
+        return None
+    if threshold_minutes is None or threshold_minutes < 0:
         return None
 
     dt = timedelta(minutes=threshold_minutes)
     left, right = 0, len(sorted_ref) - 1
     best = None
-    best_diff = dt
+    best_diff = None
     best_idx = -1
 
     # 统一转为 UTC naive 再比较，避免时区感知 datetime 与 naive datetime 比较出错
     target_time = _to_utc_naive(target_time)
+    if target_time is None:
+        return None
 
     # 二分查找：找到时间最接近 target_time 的参考点
     while left <= right:
         mid = (left + right) // 2
-        ref_dt = _get_dt(sorted_ref[mid])
+        ref_dt = _to_utc_naive(_get_dt(sorted_ref[mid]))
         if ref_dt is None:
             left = mid + 1
             continue
-        ref_dt = _to_utc_naive(ref_dt)
         diff = abs(ref_dt - target_time)
 
-        if diff < best_diff:
+        if best_diff is None or diff < best_diff:
             best_diff = diff
             best = sorted_ref[mid]
             best_idx = mid
@@ -260,11 +265,10 @@ def _find_closest_by_time(target_time, sorted_ref, threshold_minutes):
     # 因为时间排序是连续的，相邻的点可能时间差更小
     l, r = best_idx - 1, best_idx + 1
     while l >= 0:
-        ref_dt = _get_dt(sorted_ref[l])
+        ref_dt = _to_utc_naive(_get_dt(sorted_ref[l]))
         if ref_dt is None:
             l -= 1
             continue
-        ref_dt = _to_utc_naive(ref_dt)
         diff = abs(ref_dt - target_time)
         if diff < best_diff:
             best_diff = diff
@@ -274,11 +278,10 @@ def _find_closest_by_time(target_time, sorted_ref, threshold_minutes):
         l -= 1
 
     while r < len(sorted_ref):
-        ref_dt = _get_dt(sorted_ref[r])
+        ref_dt = _to_utc_naive(_get_dt(sorted_ref[r]))
         if ref_dt is None:
             r += 1
             continue
-        ref_dt = _to_utc_naive(ref_dt)
         diff = abs(ref_dt - target_time)
         if diff < best_diff:
             best_diff = diff
@@ -293,22 +296,11 @@ def _find_closest_by_time(target_time, sorted_ref, threshold_minutes):
 def _update_file_location(file_path, location_info):
     """根据文件类型将位置信息写入文件
 
-    根据文件扩展名自动选择对应的 GPS 写入方法。
-
     Args:
         file_path: 文件路径
         location_info: 包含 latitude, longitude, altitude 的字典
     """
-    ext = os.path.splitext(file_path)[1].lower()
-
-    if ext in RAW_EXTENSIONS:
-        update_raw_gps(file_path, location_info)
-    elif ext in VIDEO_EXTENSIONS:
-        update_video_gps(file_path, location_info)
-    elif ext in AUDIO_EXTENSIONS:
-        update_audio_gps(file_path, location_info)
-    else:
-        update_image_gps(file_path, location_info)
+    update_file_gps(file_path, location_info)
 
 
 def find_files_with_same_location(app, target_lat, target_lon, target_alt,

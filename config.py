@@ -43,24 +43,35 @@ ALL_MEDIA_EXTENSIONS = IMAGE_EXTENSIONS | VIDEO_EXTENSIONS | AUDIO_EXTENSIONS
 
 # 标准图像扩展名（支持 piexif 库直接读写 EXIF）
 # piexif 是纯 Python 的 EXIF 读写库，不需要外部依赖
-PIE_SUPPORTED_EXTENSIONS = {'.jpg', '.jpeg', '.tiff', '.tif', '.png'}
+# 注意：piexif.insert 仅支持 JPEG 与 WebP，PNG/TIFF 需回退到 ExifTool
+PIE_SUPPORTED_EXTENSIONS = {'.jpg', '.jpeg', '.webp'}
 
 # Date-time patterns for filename parsing
+# 每项为 (正则, 字段顺序)。正则必须包含 6 个（完整日期时间）或 3 个（仅日期）捕获组，
+# 字段顺序指明每个捕获组对应的字段名，避免“时间在前”格式被按年优先顺序误解。
 # WARNING: Patterns without 4-digit year (e.g. YYMMDD) are ambiguous with DDMMYY.
 # Year-first patterns are placed first to take priority. If you encounter date
 # misparses, consider reordering or constraining with separators.
 DATETIME_PATTERNS = [
     # 年在前（优先级高，避免歧义）
     # 使用 (?<!\d) 和 (?!\d) 单词边界防止嵌入长数字串中误匹配
-    r'(?<!\d)(\d{4})-(\d{2})-(\d{2})[_\s](\d{2})-(\d{2})-(\d{2})(?!\d)',
-    r'(?<!\d)(\d{4})-(\d{2})-(\d{2})[_\s](\d{2}):(\d{2}):(\d{2})(?!\d)',
-    r'(?<!\d)(\d{4})(\d{2})(\d{2})[_\s](\d{2})(\d{2})(\d{2})(?!\d)',
-    r'(?<!\d)(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(?!\d)',
-    r'(?<!\d)(\d{4})-(\d{2})-(\d{2})(?!\d)',
-    r'(?<!\d)(\d{4})(\d{2})(\d{2})(?!\d)',
-    # 时间在前（无分隔符时无法与年优先区分，要求显式分隔符）
-    r'(?<!\d)(\d{2})-(\d{2})-(\d{2})[_\s](\d{4})-(\d{2})-(\d{2})(?!\d)',
-    r'(?<!\d)(\d{2})(\d{2})(\d{2})[_\s](\d{4})(\d{2})(\d{2})(?!\d)',
+    (r'(?<!\d)(\d{4})-(\d{2})-(\d{2})[_\s](\d{2})[-:](\d{2})[-:](\d{2})(?!\d)',
+     ('year', 'month', 'day', 'hour', 'minute', 'second')),
+    (r'(?<!\d)(\d{4})(\d{2})(\d{2})[_\s](\d{2})(\d{2})(\d{2})(?!\d)',
+     ('year', 'month', 'day', 'hour', 'minute', 'second')),
+    (r'(?<!\d)(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(?!\d)',
+     ('year', 'month', 'day', 'hour', 'minute', 'second')),
+    # 时间在前（必须放在“仅日期”模式之前，否则 030405_20240102 会被
+    # 仅日期模式抢先匹配到 2024-01-02 而丢失时间部分）
+    (r'(?<!\d)(\d{2})[-:]?(\d{2})[-:]?(\d{2})[_\s](\d{4})-(\d{2})-(\d{2})(?!\d)',
+     ('hour', 'minute', 'second', 'year', 'month', 'day')),
+    (r'(?<!\d)(\d{2})(\d{2})(\d{2})[_\s](\d{4})(\d{2})(\d{2})(?!\d)',
+     ('hour', 'minute', 'second', 'year', 'month', 'day')),
+    # 仅日期（优先级最低，避免吞掉时间在前格式中的日期部分）
+    (r'(?<!\d)(\d{4})-(\d{2})-(\d{2})(?!\d)',
+     ('year', 'month', 'day')),
+    (r'(?<!\d)(\d{4})(\d{2})(\d{2})(?!\d)',
+     ('year', 'month', 'day')),
 ]
 
 # 默认设置

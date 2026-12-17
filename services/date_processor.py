@@ -7,19 +7,29 @@
 支持图像（含 RAW）、视频和音频文件格式。
 """
 
-from datetime import datetime
 from pathlib import Path
 
-from config import IMAGE_EXTENSIONS, RAW_EXTENSIONS, VIDEO_EXTENSIONS, AUDIO_EXTENSIONS
+from config import (
+    ALL_MEDIA_EXTENSIONS, RAW_EXTENSIONS, VIDEO_EXTENSIONS, AUDIO_EXTENSIONS
+)
 from utils.i18n import _
+from utils.datetime_utils import is_valid_datetime
 from utils.media_utils import (
-    parse_datetime_from_filename, get_existing_datetime
+    parse_datetime_from_filename, get_existing_datetime,
+    get_embedded_media_datetime,
 )
 from utils.exif_utils import (
-    read_exif_datetime, update_image_date, update_raw_date,
+    update_image_date, update_raw_date,
     update_video_date, update_audio_date, blank_exif_dates,
     clear_video_date, clear_audio_date
 )
+
+
+# process_file 的返回状态
+PROCESS_UPDATED = 'updated'
+PROCESS_DRY_RUN = 'dry_run'
+PROCESS_SKIPPED = 'skipped'
+PROCESS_FAILED = 'failed'
 
 
 class MediaDateRenamer:
@@ -52,52 +62,45 @@ class MediaDateRenamer:
 
         Args:
             file_path: 文件路径
-            skip_existing: 如果为 True，跳过已有 EXIF 日期的文件
+            skip_existing: 如果为 True，跳过已有内嵌拍摄日期的文件
 
         Returns:
-            tuple: (是否成功, 消息字符串)
+            tuple: (status, message)
+                status 为 PROCESS_UPDATED / PROCESS_DRY_RUN /
+                PROCESS_SKIPPED / PROCESS_FAILED 之一
         """
         file_path = Path(file_path)
         if not file_path.exists():
-            return False, _("文件不存在: ") + str(file_path)
+            return PROCESS_FAILED, _("文件不存在: ") + str(file_path)
 
-        # 如果启用了跳过已有日期的选项，检查文件是否已有拍摄日期
+        # 如果启用了跳过已有日期的选项，检查文件是否已有内嵌拍摄日期
+        # （只认 EXIF/QuickTime 等内嵌日期，不把文件系统时间当作拍摄日期）
         if skip_existing:
-            dt = get_existing_datetime(file_path)
-            if dt is not None and dt != datetime.min:
-                return True, _("跳过已有日期数据的文件")
+            dt = get_embedded_media_datetime(file_path)
+            if is_valid_datetime(dt):
+                return PROCESS_SKIPPED, _("跳过已有日期数据的文件")
 
         # 从文件名解析日期
         parsed_date = self.parse_datetime_from_filename(file_path.name)
         if not parsed_date:
-            return False, _("无法从文件名解析日期时间")
+            return PROCESS_FAILED, _("无法从文件名解析日期时间")
 
         # 试运行模式下不实际修改文件
         if self.dry_run:
-            return True, _("试运行: 将设置日期为 ") + parsed_date.strftime('%Y-%m-%d %H:%M:%S')
+            return PROCESS_DRY_RUN, _("试运行: 将设置日期为 ") + parsed_date.strftime('%Y-%m-%d %H:%M:%S')
 
         # 根据文件类型选择合适的日期写入方法
         try:
-            ext = file_path.suffix.lower()
-            if ext in IMAGE_EXTENSIONS:
-                update_image_date(file_path, parsed_date)
-            elif ext in RAW_EXTENSIONS:
-                update_raw_date(file_path, parsed_date)
-            elif ext in VIDEO_EXTENSIONS:
-                update_video_date(file_path, parsed_date)
-            elif ext in AUDIO_EXTENSIONS:
-                update_audio_date(file_path, parsed_date)
-            else:
-                raise Exception(_("不支持的文件格式"))
-            return True, _("成功更新日期: ") + parsed_date.strftime('%Y:%m:%d %H:%M:%S')
+            update_file_shooting_date(str(file_path), parsed_date, file_path.suffix.lower())
+            return PROCESS_UPDATED, _("成功更新日期: ") + parsed_date.strftime('%Y:%m:%d %H:%M:%S')
         except Exception as e:
-            return False, _("处理文件时出错: ") + str(e)
+            return PROCESS_FAILED, _("处理文件时出错: ") + str(e)
 
 
 def update_file_shooting_date(file_path, new_datetime, file_ext):
     """更新媒体文件的拍摄日期
 
-    根据文件扩展名自动选择对应的方法进行处理。
+    根据文件扩展名自动选择对应的方法进行处理（RAW 优先于图像）。
 
     Args:
         file_path: 文件路径
@@ -105,6 +108,8 @@ def update_file_shooting_date(file_path, new_datetime, file_ext):
         file_ext: 文件扩展名（小写，带点号，如 .jpg）
     """
     ext = file_ext.lower()
+    if ext not in ALL_MEDIA_EXTENSIONS:
+        raise Exception(_("不支持的文件格式"))
     if ext in RAW_EXTENSIONS:
         update_raw_date(file_path, new_datetime)
     elif ext in VIDEO_EXTENSIONS:
@@ -118,8 +123,8 @@ def update_file_shooting_date(file_path, new_datetime, file_ext):
 def clear_file_shooting_date(file_path, file_ext):
     """清除媒体文件的拍摄日期
 
-    将日期标记设置为 Unix 纪元（1970:01:01 00:00:00），
-    而非直接删除标签，以保持文件结构完整。
+    对于视频/音频删除时间标签；对于图像/RAW 将日期标记设置为
+    0001:01:01 00:00:00（读取时视为无日期），以保持文件结构完整。
 
     Args:
         file_path: 文件路径

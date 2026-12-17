@@ -103,11 +103,10 @@ def _macos_trash(file_paths):
             continue
         try:
             posix_path = os.path.abspath(fp)
-            import shlex
-            safe_path = shlex.quote(posix_path)
+            escaped = posix_path.replace('\\', '\\\\').replace('"', '\\"')
+            script = 'tell application "Finder" to delete (POSIX file "' + escaped + '" as POSIX file)'
             result = subprocess.run(
-                ['osascript', '-e',
-                 'tell application "Finder" to delete (POSIX file ' + safe_path + ' as POSIX file)'],
+                ['osascript', '-e', script],
                 capture_output=True, text=True, timeout=15,
                 errors='replace'
             )

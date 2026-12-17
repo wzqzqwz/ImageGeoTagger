@@ -14,12 +14,7 @@ from services.export_service import (
     export_to_txt, export_to_csv, export_to_json, export_to_gpx,
     generate_statistics,
 )
-from ui.dialogs import (
-    EditCoordinatesDialog, GpxPointDetails,
-    BatchDateEditDialog, BatchLocationEditDialog
-)
 from utils.i18n import _
-from config import ALL_MEDIA_EXTENSIONS
 try:
     from tkinterdnd2 import DND_FILES
 except ImportError:
@@ -210,7 +205,7 @@ class GeoTab:
                 self.geo_selected_directory.set(p)
                 return
 
-    def _on_folder_path_changed(self, *_):
+    def _on_folder_path_changed(self, *args):
         if self.geo_selected_directory.get():
             self.status_var.set(_("提取图像信息"))
         else:
@@ -268,6 +263,7 @@ class GeoTab:
             self.app.initial_a_count = 0
             self.app.initial_b_count = 0
             self.app.processed_count = 0
+            self.app.updated_count = 0
             self.app.is_processing = True
             t = threading.Thread(target=self._extract_wrapper, args=(folder,), daemon=True)
             self.app.current_thread = t
@@ -277,7 +273,15 @@ class GeoTab:
         if self.is_thread_running():
             messagebox.showwarning(_("处理中"), _("请等待当前任务完成"))
             return
-        self._threshold_min_cache = self.time_threshold.get()
+        try:
+            threshold = int(self.time_threshold.get())
+        except (tk.TclError, ValueError, TypeError):
+            messagebox.showwarning(_("提示"), _("请输入有效的数值"))
+            return
+        if threshold <= 0:
+            messagebox.showwarning(_("提示"), _("请输入有效的数值"))
+            return
+        self._threshold_min_cache = threshold
         with self.app.lock:
             self.app.is_processing = True
             t = threading.Thread(target=self._process_wrapper, daemon=True)
@@ -466,10 +470,11 @@ class GeoTab:
         if file_info.latitude is None or file_info.longitude is None:
             return
         import webbrowser
+        from urllib.parse import quote
         from config import AMAP_URL, BMAP_URL, TMAP_URL, APPLE_MAPS_URL
         lat, lon = file_info.latitude, file_info.longitude
         system = _platform.system()
-        map_label = _("图像拍摄位置")
+        map_label = quote(_("图像拍摄位置"))
 
         if system == "Windows":
             urls = [
@@ -536,22 +541,29 @@ class GeoTab:
 
         try:
             ext = os.path.splitext(export_file)[1].lower()
+            with self.app.lock:
+                a_snapshot = list(self.app.a)
+                b_snapshot = list(self.app.b)
+                gps_snapshot = list(self.app.gps_data)
+                initial_a_count = self.app.initial_a_count
+                initial_b_count = self.app.initial_b_count
+                updated_count = self.app.updated_count
             gps_data_list = [p.to_dict() if hasattr(p, 'to_dict') else p
-                            for p in self.app.gps_data]
+                            for p in gps_snapshot]
 
             if ext == '.csv':
-                export_to_csv(export_file, self.app.a, self.app.b)
+                export_to_csv(export_file, a_snapshot, b_snapshot)
             elif ext == '.json':
-                export_to_json(export_file, self.app.a, self.app.b, gps_data_list)
+                export_to_json(export_file, a_snapshot, b_snapshot, gps_data_list)
             elif ext == '.gpx':
-                export_to_gpx(export_file, self.app.a, gps_data_list)
+                export_to_gpx(export_file, a_snapshot, gps_data_list)
             else:
                 stats = generate_statistics(
-                    self.app.a, self.app.b, gps_data_list,
-                    initial_a_count=self.app.initial_a_count,
-                    initial_b_count=self.app.initial_b_count,
-                    updated_count=self.app.updated_count)
-                export_to_txt(export_file, self.app.a, self.app.b,
+                    a_snapshot, b_snapshot, gps_data_list,
+                    initial_a_count=initial_a_count,
+                    initial_b_count=initial_b_count,
+                    updated_count=updated_count)
+                export_to_txt(export_file, a_snapshot, b_snapshot,
                             gps_data_list, stats)
 
             self.show_messagebox("info", _("导出成功"),

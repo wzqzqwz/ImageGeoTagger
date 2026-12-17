@@ -2,6 +2,7 @@
 
 import json
 import os
+import platform
 import tkinter as tk
 from tkinter import ttk
 import threading
@@ -11,7 +12,22 @@ from ui.geo_tab import GeoTab
 from ui.date_tab import DateTab
 from utils.i18n import _, get_language, load_lang, get_supported_languages, set_language
 
-CONFIG_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'window_config.json')
+
+def _get_user_config_dir():
+    """获取用户可写的配置目录（兼容 PyInstaller 打包模式）"""
+    system = platform.system()
+    if system == 'Windows':
+        base = os.environ.get('APPDATA') or os.path.expanduser('~')
+        return os.path.join(base, 'ImageGeoTagger')
+    if system == 'Darwin':
+        return os.path.join(os.path.expanduser('~'), 'Library', 'Application Support', 'ImageGeoTagger')
+    base = os.environ.get('XDG_CONFIG_HOME') or os.path.join(os.path.expanduser('~'), '.config')
+    return os.path.join(base, 'ImageGeoTagger')
+
+
+CONFIG_FILE = os.path.join(_get_user_config_dir(), 'window_config.json')
+_LEGACY_CONFIG_FILE = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'window_config.json')
 
 
 class MainWindow:
@@ -56,19 +72,24 @@ class MainWindow:
         self._restore_or_center_window()
 
     def _load_window_geometry(self):
-        try:
-            with open(CONFIG_FILE, 'r') as f:
-                cfg = json.load(f)
-                return cfg.get('geometry')
-        except:
-            return None
+        for path in (CONFIG_FILE, _LEGACY_CONFIG_FILE):
+            try:
+                with open(path, 'r', encoding='utf-8') as f:
+                    cfg = json.load(f)
+                geo = cfg.get('geometry')
+                if geo:
+                    return geo
+            except (OSError, ValueError, TypeError, AttributeError):
+                continue
+        return None
 
     def _save_window_geometry(self):
         try:
-            with open(CONFIG_FILE, 'w') as f:
+            os.makedirs(os.path.dirname(CONFIG_FILE), exist_ok=True)
+            with open(CONFIG_FILE, 'w', encoding='utf-8') as f:
                 json.dump({'geometry': self.root.geometry()}, f)
-        except:
-            pass
+        except (OSError, ValueError, TypeError):
+            traceback.print_exc()
 
     def _center_window(self):
         w = max(self._calc_tab_width(0), 520)
@@ -84,7 +105,7 @@ class MainWindow:
             title_h = user32.GetSystemMetrics(SM_CYCAPTION)
             border_w = user32.GetSystemMetrics(SM_CXFRAME)
             border_h = user32.GetSystemMetrics(SM_CYFRAME)
-        except:
+        except Exception:
             title_h, border_w, border_h = 31, 8, 8
         total_w = w + 2 * border_w
         total_h = h + title_h + border_h
@@ -100,8 +121,8 @@ class MainWindow:
                 self.root.geometry(geo)
                 self.root.deiconify()
                 return
-            except:
-                pass
+            except Exception:
+                traceback.print_exc()
         self._center_window()
 
     def _create_menu(self):
@@ -129,6 +150,14 @@ class MainWindow:
         self._menubar.entryconfig(self._lang_menu_idx, label=_("Language"))
         self.geo_tab.rebuild_ui()
         self.date_tab.rebuild_ui()
+        # 刷新已打开的结果窗口，使其标题/表头等也切换为新语言
+        rw = getattr(self.geo_tab, 'result_window', None)
+        if rw is not None:
+            try:
+                if rw.window.winfo_exists():
+                    rw.refresh()
+            except Exception:
+                traceback.print_exc()
         idx = self.notebook.index(self.notebook.select())
         cur_h = self.root.winfo_height()
         new_width = max(self._calc_tab_width(idx), 520 if idx == 0 else 750)

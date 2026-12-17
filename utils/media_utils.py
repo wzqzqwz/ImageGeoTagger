@@ -4,18 +4,25 @@
   - 判断文件是否为支持的媒体类型
   - 从文件名中解析日期时间
   - 获取文件的创建日期（跨平台）
-  - 获取文件的最佳可用日期时间（多来源优先级）
+  - 获取文件内嵌的拍摄日期（EXIF/QuickTime/其他元数据）
+  - 获取文件的最佳可用日期时间（含文件系统时间回退）
 """
 
-import os
 import platform
 import re
 import traceback
 from datetime import datetime
 from pathlib import Path
 
-from config import ALL_MEDIA_EXTENSIONS, DATETIME_PATTERNS
-from utils.exif_utils import read_exif_datetime, read_quicktime_datetime
+from config import (
+    ALL_MEDIA_EXTENSIONS, DATETIME_PATTERNS, IMAGE_EXTENSIONS,
+    RAW_EXTENSIONS, VIDEO_EXTENSIONS, AUDIO_EXTENSIONS,
+)
+from utils.datetime_utils import is_valid_datetime
+from utils.exif_utils import (
+    read_exif_datetime, read_quicktime_datetime,
+    extract_metadata_with_exiftool,
+)
 
 
 def is_media_file(file_path):
@@ -33,8 +40,9 @@ def is_media_file(file_path):
 def parse_datetime_from_filename(filename):
     """从文件名中解析日期时间
 
-    使用配置文件中定义的正则表达式模式进行匹配。
-    支持多种常见命名格式，如 YYYY-MM-DD_HH-MM-SS、YYYYMMDD_HHMMSS 等。
+    使用配置文件中定义的正则表达式模式（带字段顺序）进行匹配。
+    支持多种常见命名格式，如 YYYY-MM-DD_HH-MM-SS、YYYYMMDD_HHMMSS、
+    HH-MM-SS_YYYY-MM-DD 等。
 
     Args:
         filename: 文件名（带扩展名）
@@ -46,22 +54,30 @@ def parse_datetime_from_filename(filename):
         return None
     # 去掉文件扩展名，只解析文件名的 stem 部分
     name_without_ext = Path(filename).stem
-    for pattern in DATETIME_PATTERNS:
+    for entry in DATETIME_PATTERNS:
+        if isinstance(entry, (tuple, list)):
+            pattern, order = entry
+        else:
+            pattern = entry
+            order = None
         match = re.search(pattern, name_without_ext)
-        if match:
-            groups = match.groups()
-            try:
+        if not match:
+            continue
+        groups = match.groups()
+        try:
+            if order is None:
                 if len(groups) == 6:
-                    # 完整日期时间：YYYY-MM-DD HH:MM:SS
-                    year, month, day, hour, minute, second = groups
-                    return datetime(int(year), int(month), int(day),
-                                    int(hour), int(minute), int(second))
+                    order = ('year', 'month', 'day', 'hour', 'minute', 'second')
                 elif len(groups) == 3:
-                    # 仅日期：YYYY-MM-DD
-                    year, month, day = groups
-                    return datetime(int(year), int(month), int(day))
-            except ValueError:
-                continue  # 无效日期跳过当前模式
+                    order = ('year', 'month', 'day')
+                else:
+                    continue
+            if len(groups) != len(order):
+                continue
+            values = {field: int(val) for field, val in zip(order, groups)}
+            return datetime(**values)
+        except (ValueError, TypeError):
+            continue  # 无效日期跳过当前模式
     return None
 
 
@@ -83,24 +99,66 @@ def get_file_creation_datetime(file_path):
         datetime or None
     """
     try:
-        stat_result = file_path.stat()
+        stat_result = Path(file_path).stat()
         if hasattr(stat_result, 'st_birthtime') and stat_result.st_birthtime is not None:
             return datetime.fromtimestamp(stat_result.st_birthtime)
         if platform.system() == 'Windows':
             return datetime.fromtimestamp(stat_result.st_ctime)
-    except (OSError, AttributeError):
+    except (OSError, AttributeError, ValueError, OverflowError):
         traceback.print_exc()
     return None
 
 
+def get_embedded_media_datetime(file_path):
+    """获取文件内嵌的拍摄日期（不包含文件系统时间回退）
+
+    优先级：
+      1. EXIF 拍摄日期（图像/RAW，WebP/HEIC 通过 ExifTool 读取）
+      2. QuickTime 创建日期（MOV/MP4/M4V 二进制 mvhd）
+      3. 其他内嵌元数据日期（视频/音频，通过 ExifTool 读取）
+
+    Args:
+        file_path: 文件路径
+
+    Returns:
+        datetime or None: 本地 naive 时间；文件不存在或无内嵌日期返回 None
+    """
+    file_path = Path(file_path)
+    if not file_path.exists():
+        return None
+    ext = file_path.suffix.lower()
+
+    if ext in IMAGE_EXTENSIONS or ext in RAW_EXTENSIONS:
+        dt = read_exif_datetime(file_path)
+        if is_valid_datetime(dt):
+            return dt
+        # 图像文件不继续调用 ExifTool（成本高），WebP/HEIC 已在 read_exif_datetime 内处理
+        return None
+
+    if ext in QUICKTIME_EXTENSIONS:
+        dt = read_quicktime_datetime(file_path)
+        if is_valid_datetime(dt):
+            return dt
+
+    if ext in VIDEO_EXTENSIONS or ext in AUDIO_EXTENSIONS or ext in QUICKTIME_EXTENSIONS:
+        _, _, _, dt = extract_metadata_with_exiftool(file_path)
+        if is_valid_datetime(dt):
+            return dt
+    return None
+
+
 def get_existing_datetime(file_path):
-    """获取文件的最佳可用日期时间
+    """获取文件的最佳可用日期时间（含文件系统时间回退）
 
     优先级（从高到低）：
       1. EXIF 拍摄日期（适用于图像文件）
       2. QuickTime 创建日期（适用于 MOV/MP4 视频）
-      3. 文件系统创建时间
-      4. 文件系统修改时间
+      3. 其他内嵌元数据日期
+      4. 文件系统创建时间
+      5. 文件系统修改时间
+
+    注意：如果业务上只关心“拍摄日期”，应使用 get_embedded_media_datetime，
+    避免把文件创建/修改时间误当作拍摄时间。
 
     Args:
         file_path: 文件路径
@@ -112,23 +170,16 @@ def get_existing_datetime(file_path):
     if not file_path.exists():
         return None
 
-    # 第一优先级：EXIF 日期
-    dt = read_exif_datetime(file_path)
-    if dt is not None:
+    dt = get_embedded_media_datetime(file_path)
+    if is_valid_datetime(dt):
         return dt
 
-    # 第二优先级：QuickTime 日期（仅视频文件）
-    if file_path.suffix.lower() in QUICKTIME_EXTENSIONS:
-        dt = read_quicktime_datetime(file_path)
-        if dt is not None:
-            return dt
-
-    # 第三优先级：文件创建时间
+    # 文件系统创建时间
     dt = get_file_creation_datetime(file_path)
-    if dt is not None:
+    if is_valid_datetime(dt):
         return dt
 
-    # 第四优先级：文件修改时间
+    # 文件系统修改时间
     try:
         return datetime.fromtimestamp(file_path.stat().st_mtime)
     except (OSError, ValueError, OverflowError):

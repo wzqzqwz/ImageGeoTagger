@@ -6,7 +6,6 @@ from ui import custom_msgbox as messagebox
 import platform
 import os
 import traceback
-from datetime import datetime
 
 from ui.dialogs import (
     EditCoordinatesDialog, BatchDateEditDialog,
@@ -17,6 +16,7 @@ from utils.platform_utils import open_file_with_system, show_file_in_explorer
 from services.export_service import (
     generate_statistics
 )
+from utils.datetime_utils import datetime_sort_key, is_valid_datetime, to_local_naive
 from utils.i18n import _
 
 
@@ -76,7 +76,7 @@ class ResultsWindow:
         self._tab_indices['stats'] = len(self.notebook.tabs())
         self._setup_stats_tab(self.notebook)
 
-        self.notebook.bind('<<NotebookTabChanged>>', self._on_tab_changed)
+        self.notebook.bind('<<NotebookTabChanged>>', self._on_tab_changed, add='+')
         self._update_progress_visibility()
 
         def on_close():
@@ -161,7 +161,7 @@ class ResultsWindow:
             if col == 'filename':
                 return item.filename.lower() if item.filename else ''
             if col == 'time':
-                return item.dt if item.dt else datetime.min
+                return datetime_sort_key(item.dt)
             if col == 'loc':
                 if item.latitude is not None:
                     return (item.latitude, item.longitude)
@@ -210,14 +210,14 @@ class ResultsWindow:
         scrollbar.pack(side=tk.RIGHT, fill=tk.Y, pady=(0, 3))
 
         original_data = sorted(data_list.copy(),
-                               key=lambda x: x.dt if x.dt else datetime.min)
+                               key=lambda x: datetime_sort_key(x.dt))
         filtered_data = original_data.copy()
 
         def update_display():
             for item in tree.get_children():
                 tree.delete(item)
             for i, item in enumerate(filtered_data):
-                time_str = item.dt.strftime('%Y-%m-%d %H:%M:%S') if item.dt and item.dt != datetime.min else _('未知时间')
+                time_str = item.dt.strftime('%Y-%m-%d %H:%M:%S') if is_valid_datetime(item.dt) else _('未知时间')
                 loc_str = _("无位置信息")
                 if item.latitude is not None and item.longitude is not None:
                     loc_str = f"({item.latitude:.6f}, {item.longitude:.6f})"
@@ -339,15 +339,15 @@ class ResultsWindow:
             nonlocal original_data
             if data_snapshot is not None:
                 original_data = sorted(data_snapshot,
-                                       key=lambda x: x.dt if x.dt else datetime.min)
+                                       key=lambda x: datetime_sort_key(x.dt))
             elif tab_type == 'with_location':
                 with self.app.lock:
                     original_data = sorted(list(self.app.a),
-                                           key=lambda x: x.dt if x.dt else datetime.min)
+                                           key=lambda x: datetime_sort_key(x.dt))
             else:
                 with self.app.lock:
                     original_data = sorted(list(self.app.b),
-                                           key=lambda x: x.dt if x.dt else datetime.min)
+                                           key=lambda x: datetime_sort_key(x.dt))
             perform_search()
 
         tree.sync_search = sync_search
@@ -402,20 +402,33 @@ class ResultsWindow:
 
         paths = [i.path for i in items if hasattr(i, 'path')]
         success, failed = send_to_recycle_bin(paths)
+        failed_names = set(f[0] for f in failed) if failed else set()
+
+        removable = []
+        for item in items:
+            p = getattr(item, 'path', None)
+            if p is not None and os.path.basename(str(p)) in failed_names and os.path.exists(p):
+                continue
+            removable.append(item)
 
         with self.app.lock:
-            for item in items:
+            for item in removable:
                 if item in self.app.a:
                     self.app.a.remove(item)
                 if item in self.app.b:
                     self.app.b.remove(item)
 
         self.refresh()
+        if failed:
+            names = ', '.join(str(f[0]) for f in failed[:5])
+            messagebox.showwarning(
+                _("部分失败"),
+                _("有 ") + str(len(failed)) + _(" 个文件删除失败: ") + names)
         self.progress_label.config(text="")
         self.progress_bar['value'] = 25
         self.window.after(50, lambda: self.progress_bar.config(value=50))
         self.window.after(100, lambda: self.progress_bar.config(value=75))
-        self.window.after(150, lambda s=success: (self.progress_bar.config(value=100),
+        self.window.after(150, lambda s=len(removable): (self.progress_bar.config(value=100),
                                                     self.progress_label.config(text=_("已将 ") + str(s) + _(" 个文件移至回收站"))))
 
     def _open_edit_with_map(self, fi, tree, item_id):
@@ -455,13 +468,20 @@ class ResultsWindow:
                         gpx_tree.delete(item)
                     gpx_data_list = [p.to_dict() if hasattr(p, 'to_dict') else p
                                     for p in gps_data]
+                    self._gpx_data_list = gpx_data_list
                     for i, point in enumerate(gpx_data_list):
-                        time_str = point['datetime'].strftime('%Y-%m-%d %H:%M:%S') if point.get('datetime') else _('未知')
+                        time_str = point['datetime'].strftime('%Y-%m-%d %H:%M:%S') if is_valid_datetime(point.get('datetime')) else _('未知')
                         lat_str = f"{point['latitude']:.6f}" if point.get('latitude') is not None else _('未知')
                         lon_str = f"{point['longitude']:.6f}" if point.get('longitude') is not None else _('未知')
                         alt_str = f"{point['altitude']:.2f}" if point.get('altitude') is not None else _('未知')
-                        src = point.get('source_file', _('未知'))
+                        src = point.get('source_file') or _('未知')
                         gpx_tree.insert('', 'end', values=(i + 1, src, time_str, lat_str, lon_str, alt_str))
+                    count_label = getattr(self, '_gpx_count_label', None)
+                    if count_label is not None:
+                        try:
+                            count_label.config(text=_("共 ") + str(len(gpx_data_list)) + _(" 个轨迹点"))
+                        except Exception:
+                            traceback.print_exc()
                 except Exception:
                     traceback.print_exc()
 
@@ -493,18 +513,16 @@ class ResultsWindow:
         frame = ttk.Frame(notebook)
         frame._tab_type = 'gpx'
         notebook.add(frame, text=_("GPX轨迹数据 (") + str(len(self.app.gps_data)) + _(")"))
-
-        if not self.app.gps_data:
-            ttk.Label(frame, text=_("没有GPX轨迹数据\n\n请确保所选文件夹中包含.gpx格式的轨迹文件"),
-                     font=('', 12), justify=tk.CENTER).pack(expand=True)
-            return
-
+        # 始终构建轨迹点列表控件（即使初始没有 GPX 数据），
+        # 这样后续 refresh() 在 gps_data 变为非空时可以正常填充，
+        # 避免结果窗口打开后再提取到 GPX 数据时该标签页一直为空。
         toolbar = ttk.Frame(frame)
         toolbar.pack(fill=tk.X, padx=5, pady=(3, 2))
         self._gpx_count_label = ttk.Label(toolbar, text=_("共 ") + str(len(self.app.gps_data)) + _(" 个轨迹点"))
         self._gpx_count_label.pack(side=tk.LEFT)
 
         gpx_data_list = self._get_gpx_data_list()
+        self._gpx_data_list = gpx_data_list
 
         columns = ('seq', 'gpx_file', 'time', 'lat', 'lon', 'alt')
         tree = ttk.Treeview(frame, columns=columns, show='headings', height=14,
@@ -528,11 +546,11 @@ class ResultsWindow:
         scrollbar.pack(side=tk.RIGHT, fill=tk.Y, pady=(0, 3))
 
         for i, point in enumerate(gpx_data_list):
-            time_str = point['datetime'].strftime('%Y-%m-%d %H:%M:%S') if point.get('datetime') else _('未知')
+            time_str = point['datetime'].strftime('%Y-%m-%d %H:%M:%S') if is_valid_datetime(point.get('datetime')) else _('未知')
             lat_str = f"{point['latitude']:.6f}" if point.get('latitude') is not None else _('未知')
             lon_str = f"{point['longitude']:.6f}" if point.get('longitude') is not None else _('未知')
             alt_str = f"{point['altitude']:.2f}" if point.get('altitude') is not None else _('未知')
-            src = point.get('source_file', _('未知'))
+            src = point.get('source_file') or _('未知')
             tree.insert('', 'end', values=(i + 1, src, time_str, lat_str, lon_str, alt_str))
 
         self._tab_trees['gpx'] = tree
@@ -548,36 +566,36 @@ class ResultsWindow:
                 sel = [item_id]
 
             menu = tk.Menu(tree, tearoff=0)
+            current_list = self._gpx_data_list
 
             if len(sel) == 1:
                 idx = tree.index(sel[0])
-                if 0 <= idx < len(gpx_data_list):
-                    point = gpx_data_list[idx]
+                if 0 <= idx < len(current_list):
+                    point = current_list[idx]
                     menu.add_command(label=_("查看详情"),
-                                     command=lambda: GpxPointDetails(self.app, point, self.geo_tab))
+                                     command=lambda p=point: GpxPointDetails(self.app, p, self.geo_tab))
                     if point.get('latitude') is not None and point.get('longitude') is not None:
                         menu.add_command(label=_("在地图中显示"),
-                                         command=lambda: self.geo_tab.show_location_in_map(
+                                         command=lambda p=point: self.geo_tab.show_location_in_map(
                                              type('obj', (object,), {
-                                                 'latitude': point['latitude'],
-                                                 'longitude': point['longitude'],
-                                                 'altitude': point.get('altitude'),
+                                                 'latitude': p['latitude'],
+                                                 'longitude': p['longitude'],
+                                                 'altitude': p.get('altitude'),
                                              })()))
                         menu.add_separator()
                         menu.add_command(label=_("复制坐标"),
-                                         command=lambda: self._copy_gpx_coords(point))
+                                         command=lambda p=point: self._copy_gpx_coords(p))
                     menu.add_separator()
                     menu.add_command(label=_("导出此点"),
-                                     command=lambda: self._export_gpx_point(point))
+                                     command=lambda p=point: self._export_gpx_point(p))
                     menu.add_command(label=_("删除此点"),
-                                     command=lambda: self._remove_gpx_points(
-                                         tree, sel, gpx_data_list))
+                                     command=lambda sel=sel: self._remove_gpx_points(tree, sel))
             else:
                 selected_points = []
                 for s in sel:
                     idx = tree.index(s)
-                    if 0 <= idx < len(gpx_data_list):
-                        selected_points.append(gpx_data_list[idx])
+                    if 0 <= idx < len(current_list):
+                        selected_points.append(current_list[idx])
                 menu.add_command(
                     label=_("轨迹点统计"),
                     command=lambda pts=selected_points: self._show_gpx_stats(pts))
@@ -587,8 +605,7 @@ class ResultsWindow:
                 menu.add_separator()
                 menu.add_command(
                     label=_("删除轨迹点"),
-                    command=lambda pts=selected_points: self._remove_gpx_points(
-                        tree, sel, gpx_data_list))
+                    command=lambda sel=sel: self._remove_gpx_points(tree, sel))
 
             try:
                 menu.tk_popup(event.x_root, event.y_root)
@@ -600,8 +617,9 @@ class ResultsWindow:
             if not item_id:
                 return
             idx = tree.index(item_id)
-            if 0 <= idx < len(gpx_data_list):
-                GpxPointDetails(self.app, gpx_data_list[idx], self.geo_tab)
+            current_list = self._gpx_data_list
+            if 0 <= idx < len(current_list):
+                GpxPointDetails(self.app, current_list[idx], self.geo_tab)
 
         tree.bind('<Double-1>', on_gpx_double_click)
 
@@ -615,7 +633,8 @@ class ResultsWindow:
     def _copy_gpx_coords(self, point):
         lat, lon = point.get('latitude'), point.get('longitude')
         alt = point.get('altitude')
-        text = f"{lon}, {lat}" + (f", {alt}" if alt is not None else "")
+        # 与 _parse_coordinates 约定一致：纬度在前，经度在后
+        text = f"{lat}, {lon}" + (f", {alt}" if alt is not None else "")
         self.app.root.clipboard_clear()
         self.app.root.clipboard_append(text)
         messagebox.showinfo(_("已复制"), _("坐标已复制到剪贴板:\n") + text)
@@ -642,10 +661,22 @@ class ResultsWindow:
 
     def _show_gpx_stats(self, points):
         count = len(points)
-        times = [p['datetime'] for p in points if p.get('datetime')]
-        lats = [p['latitude'] for p in points if p.get('latitude') is not None]
-        lons = [p['longitude'] for p in points if p.get('longitude') is not None]
-        alts = [p['altitude'] for p in points if p.get('altitude') is not None]
+
+        def _pt_get(p, key):
+            if isinstance(p, dict):
+                return p.get(key)
+            return getattr(p, key, None)
+
+        times = []
+        for p in points:
+            dt = _pt_get(p, 'datetime')
+            if dt is None:
+                dt = _pt_get(p, 'timestamp')
+            if is_valid_datetime(dt):
+                times.append(to_local_naive(dt))
+        lats = [v for v in (_pt_get(p, 'latitude') for p in points) if v is not None]
+        lons = [v for v in (_pt_get(p, 'longitude') for p in points) if v is not None]
+        alts = [v for v in (_pt_get(p, 'altitude') for p in points) if v is not None]
 
         lines = [_("选中轨迹点: ") + str(count)]
         if times:
@@ -657,36 +688,32 @@ class ResultsWindow:
             lines.append(_("高度范围: ") + f"{min(alts):.2f}" + _(" 到 ") + f"{max(alts):.2f}" + _(" 米"))
         messagebox.showinfo(_("轨迹点统计"), "\n".join(lines))
 
-    def _remove_gpx_points(self, tree, selected_items, gpx_data_list):
+    def _remove_gpx_points(self, tree, selected_items):
         count = len(selected_items)
         if not messagebox.askyesno(_("确认删除"), _("确定要从列表中删除这 ") + str(count) + _(" 个轨迹点吗？\n（不会删除原始 GPX 文件）")):
             return
-        selected_keys = set()
+        # 直接按 Treeview 行索引定位，避免用 (时间,经纬度) 键误删重复点
+        indices_to_del = []
         for s in selected_items:
             if not tree.exists(s):
                 continue
-            vals = tree.item(s, 'values')
-            if vals and len(vals) >= 6:
-                selected_keys.add((vals[2], vals[3], vals[4]))
-
-        def _matches(d):
-            t = d.get('datetime', '')
-            if hasattr(t, 'strftime'):
-                t = t.strftime('%Y-%m-%d %H:%M:%S')
-            lat = f"{d.get('latitude', ''):.6f}" if d.get('latitude') is not None else ''
-            lon = f"{d.get('longitude', ''):.6f}" if d.get('longitude') is not None else ''
-            return (t, lat, lon) in selected_keys
-
-        indices_to_del = [i for i, d in enumerate(gpx_data_list) if _matches(d)]
-        for idx in reversed(indices_to_del):
-            del gpx_data_list[idx]
+            idx = tree.index(s)
+            if 0 <= idx < len(self._gpx_data_list):
+                indices_to_del.append(idx)
+        indices_to_del = sorted(set(indices_to_del), reverse=True)
+        if not indices_to_del:
+            return
+        for idx in indices_to_del:
+            if 0 <= idx < len(self._gpx_data_list):
+                del self._gpx_data_list[idx]
         with self.app.lock:
-            for idx in reversed(indices_to_del):
+            for idx in indices_to_del:
                 if 0 <= idx < len(self.app.gps_data):
                     del self.app.gps_data[idx]
         for item in selected_items:
             try:
-                tree.delete(item)
+                if tree.exists(item):
+                    tree.delete(item)
             except Exception:
                 traceback.print_exc()
         for i, item in enumerate(tree.get_children()):
@@ -694,8 +721,13 @@ class ResultsWindow:
             if vals:
                 vals[0] = i + 1
                 tree.item(item, values=tuple(vals))
-        self._gpx_count_label.config(text=_("共 ") + str(len(gpx_data_list)) + _(" 个轨迹点"))
-        tab_text = _("GPX轨迹数据 (") + str(len(gpx_data_list)) + _(")")
+        count_label = getattr(self, '_gpx_count_label', None)
+        if count_label is not None:
+            try:
+                count_label.config(text=_("共 ") + str(len(self._gpx_data_list)) + _(" 个轨迹点"))
+            except Exception:
+                traceback.print_exc()
+        tab_text = _("GPX轨迹数据 (") + str(len(self._gpx_data_list)) + _(")")
         gpx_idx = self._tab_indices.get('gpx', 2)
         if gpx_idx < len(self.notebook.tabs()):
             self.notebook.tab(gpx_idx, text=tab_text)
@@ -711,11 +743,19 @@ class ResultsWindow:
         self._tab_trees['stats'] = text
 
         def refresh_stats():
-            gpx_data_list = self._get_gpx_data_list()
-            stats = generate_statistics(self.app.a, self.app.b, gpx_data_list,
-                                        initial_a_count=self.app.initial_a_count,
-                                        initial_b_count=self.app.initial_b_count,
-                                        updated_count=self.app.updated_count)
+            with self.app.lock:
+                a_snapshot = list(self.app.a)
+                b_snapshot = list(self.app.b)
+                gps_snapshot = list(self.app.gps_data)
+                initial_a = self.app.initial_a_count
+                initial_b = self.app.initial_b_count
+                updated = self.app.updated_count
+            gpx_data_list = [p.to_dict() if hasattr(p, 'to_dict') else p
+                             for p in gps_snapshot]
+            stats = generate_statistics(a_snapshot, b_snapshot, gpx_data_list,
+                                        initial_a_count=initial_a,
+                                        initial_b_count=initial_b,
+                                        updated_count=updated)
             text.config(state=tk.NORMAL)
             text.delete(1.0, tk.END)
             text.insert(tk.END, stats)
@@ -723,8 +763,12 @@ class ResultsWindow:
 
         def on_tab_change(event):
             stats_idx = self._tab_indices.get('stats', 3)
-            if notebook.index(notebook.select()) == stats_idx:
-                refresh_stats()
+            try:
+                if notebook.index(notebook.select()) == stats_idx:
+                    refresh_stats()
+            except Exception:
+                traceback.print_exc()
 
-        notebook.bind('<<NotebookTabChanged>>', on_tab_change)
+        # 使用 add='+' 避免覆盖 __init__ 中绑定的 _on_tab_changed
+        notebook.bind('<<NotebookTabChanged>>', on_tab_change, add='+')
         refresh_stats()

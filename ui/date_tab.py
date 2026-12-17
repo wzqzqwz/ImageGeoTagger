@@ -5,6 +5,7 @@ from tkinter import ttk, filedialog
 from ui import custom_msgbox as messagebox
 import os
 import platform
+import re
 import threading
 import time
 import traceback
@@ -13,11 +14,13 @@ from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from services.date_processor import (
-    MediaDateRenamer, update_file_shooting_date
+    MediaDateRenamer, update_file_shooting_date,
+    PROCESS_UPDATED, PROCESS_DRY_RUN, PROCESS_SKIPPED,
 )
 from utils.media_utils import (
-    parse_datetime_from_filename, get_existing_datetime, is_media_file
+    parse_datetime_from_filename, get_embedded_media_datetime
 )
+from utils.datetime_utils import is_valid_datetime, parse_datetime_str
 from config import ALL_MEDIA_EXTENSIONS
 from ui.dialogs import (
     EditShootingDateDialog, CompletionDialog
@@ -34,6 +37,47 @@ except ImportError:
 
 # Fixed column identifiers (not translated - used as internal Treeview column IDs)
 _DATE_COL_IDS = ('序号', '文件名', '文件拍摄日期', '文件名日期', '新文件名', '状态')
+
+# Windows 保留设备名（不区分大小写）
+_WINDOWS_RESERVED_NAMES = frozenset({
+    'CON', 'PRN', 'AUX', 'NUL',
+    *(f'COM{i}' for i in range(1, 10)),
+    *(f'LPT{i}' for i in range(1, 10)),
+})
+
+
+def _validate_filename(name):
+    """校验文件名是否合法（跨平台）"""
+    if not name or name in ('.', '..'):
+        return False
+    system = platform.system()
+    if system == 'Windows':
+        if re.search(r'[<>:"/\\|?*\x00-\x1f]', name):
+            return False
+        if name[-1] in (' ', '.'):
+            return False
+        base = name.split('.')[0].upper()
+        if base in _WINDOWS_RESERVED_NAMES:
+            return False
+    elif system == 'Darwin':
+        if ':' in name or '/' in name:
+            return False
+    else:
+        if '/' in name:
+            return False
+    return True
+
+
+def _same_path(a, b):
+    """判断两个路径是否指向同一位置（Windows 下忽略大小写）"""
+    return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+
+def _safe_rename(src, dst):
+    """重命名文件且绝不覆盖已存在的目标文件（允许仅大小写不同的重命名）"""
+    if os.path.lexists(dst) and not _same_path(src, dst):
+        raise FileExistsError(dst)
+    os.rename(src, dst)
 
 
 class DateTab:
@@ -313,24 +357,26 @@ class DateTab:
 
     def _refilter_files_for_mode(self):
         mode = self.operation_mode.get()
+        skip_existing = self.skip_existing.get()
         for fi in self.files_to_process:
             if not isinstance(fi, dict):
                 continue
             path = fi.get('path', '')
             if not path:
                 continue
-            existing = get_existing_datetime(path)
+            # 使用扫描时记录的内嵌拍摄日期，避免在 UI 线程重复读取 EXIF
+            has_existing = parse_datetime_str(fi.get('original_date')) is not None
             if mode == "change_date":
-                if existing and existing != datetime.min:
+                if has_existing and skip_existing:
                     fi['status'] = FileStatus.NO_DATE_NEEDED
                 elif fi.get('new_date') and fi['new_date'] != _('无法解析'):
                     fi['status'] = FileStatus.PENDING_DATE_CHANGE
                 else:
                     fi['status'] = FileStatus.PARSE_FAILED
             else:
-                if self.skip_files_with_date.get() and parse_datetime_from_filename(str(path)):
+                if self.skip_files_with_date.get() and parse_datetime_from_filename(os.path.basename(str(path))):
                     fi['status'] = FileStatus.SKIPPED
-                elif not existing or existing == datetime.min:
+                elif not has_existing:
                     fi['status'] = FileStatus.SKIPPED
                 else:
                     fi['status'] = FileStatus.PENDING_RENAME
@@ -511,16 +557,18 @@ class DateTab:
             if values and len(values) >= 7:
                 tree_path = values[6]
                 basename = os.path.basename(tree_path)
-                if basename not in failed_names:
-                    for f in self.files_to_process[:]:
-                        fp = str(f.get('path', ''))
-                        if fp == tree_path:
-                            self.files_to_process.remove(f)
-                            break
-            try:
-                self.date_tree.delete(item_id)
-            except Exception:
-                traceback.print_exc()
+                # 仍存在且出现在失败列表中的文件保留在列表中
+                if basename in failed_names and os.path.exists(tree_path):
+                    continue
+                for f in self.files_to_process[:]:
+                    fp = str(f.get('path', ''))
+                    if fp == tree_path:
+                        self.files_to_process.remove(f)
+                        break
+                try:
+                    self.date_tree.delete(item_id)
+                except Exception:
+                    traceback.print_exc()
 
         self._update_preview()
         self.status_var.set(_("已将 ") + str(success) + _(" 个文件移至回收站"))
@@ -542,35 +590,20 @@ class DateTab:
         if not new_name or new_name == current:
             return
 
-        if new_name != os.path.basename(new_name):
-            messagebox.showerror(_("错误"), _("文件名不能包含路径分隔符"))
+        if new_name != os.path.basename(new_name) or not _validate_filename(new_name):
+            messagebox.showerror(_("错误"), _("文件名包含非法字符"))
             return
-
-        import re
-        if platform.system() == 'Windows':
-            if not re.match(r'^[^<>:"/\\|?*]+$', new_name):
-                messagebox.showerror(_("错误"), _("文件名包含非法字符"))
-                return
-        elif platform.system() == 'Darwin':
-            if ':' in new_name or '/' in new_name:
-                messagebox.showerror(_("错误"), _("文件名包含非法字符"))
-                return
-        else:
-            if '/' in new_name:
-                messagebox.showerror(_("错误"), _("文件名包含非法字符"))
-                return
 
         new_path = os.path.join(os.path.dirname(str(file_path)), new_name)
 
         try:
-            os.rename(str(file_path), new_path)
+            _safe_rename(str(file_path), new_path)
         except FileExistsError:
             messagebox.showerror(_("错误"), _("目标文件已存在: ") + new_name)
             return
         except OSError:
             messagebox.showerror(_("错误"), _("重命名失败（可能跨分区），请使用复制后删除的方式"))
             return
-        file_info['path'] = new_path
         file_info['path'] = new_path
         file_info['filename'] = new_name
         file_info['status'] = FileStatus.MANUALLY_RENAMED
@@ -615,7 +648,7 @@ class DateTab:
             orig_stem, ext = os.path.splitext(new_fn)
             target = os.path.join(base_dir, new_fn)
             counter = 1
-            while target in used_targets and counter < 10000:
+            while (target in used_targets or os.path.lexists(target)) and counter < 10000:
                 candidate = f"{orig_stem}_{counter:03d}{ext}"
                 target = os.path.join(base_dir, candidate)
                 counter += 1
@@ -624,8 +657,7 @@ class DateTab:
                 continue
             actual_new_fn = os.path.basename(target)
             try:
-                os.rename(fp, target)
-                fi['path'] = target
+                _safe_rename(fp, target)
                 fi['path'] = target
                 fi['filename'] = actual_new_fn
                 fi['status'] = FileStatus.MANUALLY_RENAMED
@@ -658,16 +690,21 @@ class DateTab:
             return
         if getattr(self, '_scanning', False):
             return
+        if getattr(self, '_processing', False):
+            messagebox.showwarning(_("提示"), _("请等待当前任务完成"))
+            return
 
         self._scanning = True
         scan_mode = self.operation_mode.get()
         scan_skip_with_date = self.skip_files_with_date.get()
+        scan_skip_existing = self.skip_existing.get()
         thread = threading.Thread(
-            target=self._scan_thread, args=(folder, scan_mode, scan_skip_with_date))
+            target=self._scan_thread,
+            args=(folder, scan_mode, scan_skip_with_date, scan_skip_existing))
         thread.daemon = True
         thread.start()
 
-    def _scan_thread(self, folder, scan_mode, scan_skip_with_date):
+    def _scan_thread(self, folder, scan_mode, scan_skip_with_date, scan_skip_existing=True):
         try:
             self.app.root.after(0, lambda: self.status_var.set(_("正在扫描文件...")))
             self.app.root.after(0, lambda: self.progress_var.set(0))
@@ -685,19 +722,22 @@ class DateTab:
                 self.app.root.after(0, lambda: setattr(self, '_scanning', False))
                 return
 
-            def process_one(fp, mode=scan_mode, skip_with_date=scan_skip_with_date):
+            def process_one(fp, mode=scan_mode, skip_with_date=scan_skip_with_date,
+                            skip_existing=scan_skip_existing):
                 p = Path(fp)
                 parsed = parse_datetime_from_filename(p.name)
-                existing = get_existing_datetime(p)
+                # 只读取内嵌拍摄日期（EXIF/QuickTime/其他元数据），不把文件系统时间当拍摄日期
+                existing = get_embedded_media_datetime(p)
+                has_existing = is_valid_datetime(existing)
                 if mode == "change_date":
-                    if existing and existing != datetime.min:
+                    if has_existing and skip_existing:
                         status = FileStatus.NO_DATE_NEEDED
                     elif parsed:
                         status = FileStatus.PENDING_DATE_CHANGE
                     else:
                         status = FileStatus.PARSE_FAILED
                 else:
-                    if not existing or existing == datetime.min:
+                    if not has_existing:
                         status = FileStatus.SKIPPED
                     elif skip_with_date and parsed:
                         status = FileStatus.SKIPPED
@@ -707,17 +747,30 @@ class DateTab:
                 return {
                     'path': str(p),
                     'filename': p.name,
-                    'original_date': existing.strftime('%Y-%m-%d %H:%M:%S') if existing and existing != datetime.min else None,
+                    'original_date': existing.strftime('%Y-%m-%d %H:%M:%S') if has_existing else None,
                     'new_date': parsed.strftime('%Y-%m-%d %H:%M:%S') if parsed else None,
                     'status': status,
                 }
 
             results = []
             with ThreadPoolExecutor(max_workers=min(32, (os.cpu_count() or 4) * 2)) as pool:
-                futs = [pool.submit(process_one, fp) for fp in files]
+                futs = {pool.submit(process_one, fp): fp for fp in files}
                 count = 0
                 for fut in as_completed(futs):
-                    results.append(fut.result())
+                    fp = futs[fut]
+                    try:
+                        results.append(fut.result())
+                    except Exception:
+                        traceback.print_exc()
+                        p = Path(fp)
+                        results.append({
+                            'path': str(p),
+                            'filename': p.name,
+                            'original_date': None,
+                            'new_date': None,
+                            'status': FileStatus.PARSE_FAILED,
+                            'status_detail': _("扫描失败"),
+                        })
                     count += 1
                     if count % 10 == 0 or count == total:
                         pct = count / total * 100
@@ -760,22 +813,24 @@ class DateTab:
             new_filename = ''
 
             if self.operation_mode.get() == "rename_file":
-                existing = get_existing_datetime(file_path)
+                dt = parse_datetime_str(fi.get('original_date'))
                 if st == FileStatus.SKIPPED:
-                    if not existing or existing == datetime.min:
+                    if dt is None:
                         new_filename = _('无拍摄日期')
                     else:
                         new_filename = _('原文件名有日期')
+                elif dt is None:
+                    new_filename = _('无拍摄日期')
                 else:
-                    if existing and existing != datetime.min:
-                        new_filename = self._gen_new_name(file_path, existing, fi)
-                        if new_filename is None:
-                            if fi.get('manual_rename'):
-                                new_filename = _('已手动重命名')
-                            else:
-                                new_filename = _('与原文件名相同')
-                    else:
-                        new_filename = _('无拍摄日期')
+                    try:
+                        new_filename = self._gen_new_name(file_path, dt, fi)
+                    except ValueError:
+                        new_filename = _('文件名包含非法字符')
+                    if new_filename is None:
+                        if fi.get('manual_rename'):
+                            new_filename = _('已手动重命名')
+                        else:
+                            new_filename = _('与原文件名相同')
 
             display_status = status_text(st, fi.get('status_detail', ''))
             if self.operation_mode.get() == "rename_file":
@@ -803,6 +858,17 @@ class DateTab:
         display_status = status_text(st, fi.get('status_detail', ''))
         if self.operation_mode.get() == "rename_file":
             new_fn = fi.get('_new_filename_display', '')
+            if not new_fn:
+                dt = parse_datetime_str(fi.get('original_date'))
+                if dt is None:
+                    new_fn = _('无拍摄日期')
+                else:
+                    try:
+                        new_fn = self._gen_new_name(file_path, dt, fi)
+                    except ValueError:
+                        new_fn = _('文件名包含非法字符')
+                    if new_fn is None:
+                        new_fn = _('已手动重命名') if fi.get('manual_rename') else _('与原文件名相同')
             self.date_tree.item(item_id, values=(
                 '', filename, orig_date, '', new_fn, display_status, file_path))
         else:
@@ -821,19 +887,17 @@ class DateTab:
             if not item_id or not self.date_tree.exists(item_id):
                 continue
             st = fi.get('status')
-            no_date = fi.get('original_date') is None
+            dt = parse_datetime_str(fi.get('original_date'))
             if st == FileStatus.SKIPPED:
-                new_fn = _('原文件名有日期') if not no_date else _('无拍摄日期')
-            elif no_date:
+                new_fn = _('原文件名有日期') if dt is not None else _('无拍摄日期')
+            elif dt is None:
                 new_fn = _('无拍摄日期')
             else:
                 try:
-                    dt = datetime.strptime(fi['original_date'], '%Y-%m-%d %H:%M:%S')
-                except Exception:
-                    new_fn = _('无拍摄日期')
+                    new_name = self._gen_new_name(fi.get('path', ''), dt, fi)
+                except ValueError:
+                    new_fn = _('文件名包含非法字符')
                 else:
-                    fp = fi.get('path', '')
-                    new_name = self._gen_new_name(fp, dt, fi)
                     if new_name is None:
                         new_fn = _('已手动重命名') if fi.get('manual_rename') else _('与原文件名相同')
                     else:
@@ -857,18 +921,21 @@ class DateTab:
         if suffix is None:
             suffix = self.rename_suffix.get()
         base_new_name = f"{prefix}{date_str}{suffix}{ext}"
-        if base_new_name != os.path.basename(base_new_name):
-            return None
+        if base_new_name != os.path.basename(base_new_name) or not _validate_filename(base_new_name):
+            raise ValueError(_('文件名包含非法字符'))
 
         if base_new_name == orig_name:
             return None
 
-        if not os.path.exists(os.path.join(base_dir, base_new_name)):
+        target_path = os.path.join(base_dir, base_new_name)
+        if not os.path.exists(target_path) or _same_path(target_path, original_path):
             return base_new_name
 
         counter = 1
         while counter < 10000:
             candidate = f"{prefix}{date_str}{suffix}_{counter:03d}{ext}"
+            if not _validate_filename(candidate):
+                raise ValueError(_('文件名包含非法字符'))
             if candidate == orig_name:
                 return None
             if not os.path.exists(os.path.join(base_dir, candidate)):
@@ -889,6 +956,7 @@ class DateTab:
             self.date_sort_column = column
 
         col_idx = _DATE_COL_IDS.index(column)
+        status_by_item = {fi.get('_tree_id'): fi.get('status') for fi in self.files_to_process}
 
         def sort_key(item):
             values = self.date_tree.item(item, 'values')
@@ -901,10 +969,7 @@ class DateTab:
                 except Exception:
                     return datetime(9999, 12, 31)
             if column == '状态':
-                for fi in self.files_to_process:
-                    if fi.get('_tree_id') == item:
-                        return status_sort_key(fi.get('status'))
-                return 999
+                return status_sort_key(status_by_item.get(item))
             return val.lower() if isinstance(val, str) else str(val)
 
         items.sort(key=sort_key, reverse=self.date_sort_reverse)
@@ -928,6 +993,11 @@ class DateTab:
         if not self.files_to_process:
             messagebox.showwarning(_("警告"), _("请先扫描文件"))
             return
+        if getattr(self, '_processing', False):
+            return
+        if getattr(self, '_scanning', False):
+            messagebox.showwarning(_("提示"), _("请等待当前任务完成"))
+            return
         dry_run = self.dry_run.get()
         operation_mode = self.operation_mode.get()
         self._export_mode = operation_mode
@@ -935,6 +1005,7 @@ class DateTab:
         rename_prefix_val = self.rename_prefix.get()
         rename_suffix_val = self.rename_suffix.get()
         self.date_renamer.dry_run = dry_run
+        self._processing = True
         thread = threading.Thread(
             target=self._process_thread,
             args=(dry_run, operation_mode, skip_existing,
@@ -955,11 +1026,12 @@ class DateTab:
             st = fi.get('status')
             if st in (FileStatus.NO_DATE_NEEDED, FileStatus.NO_RENAME_NEEDED,
                       FileStatus.SKIPPED, FileStatus.RENAMED, FileStatus.DATE_CHANGED,
-                      FileStatus.DRY_RUN, FileStatus.DRY_RUN_DATE_CHANGED):
+                      FileStatus.DRY_RUN, FileStatus.DRY_RUN_DATE_CHANGED,
+                      FileStatus.MANUALLY_EDITED):
+                continue
+            if fi.get('manual_edit_date') or fi.get('manual_rename'):
                 continue
             if operation_mode == "change_date":
-                if fi.get('manual_edit_date'):
-                    continue
                 if fi.get('new_date') is None:
                     continue
             to_process.append(fi)
@@ -973,21 +1045,30 @@ class DateTab:
 
     def _process_single_file_change_date(self, fi, dry_run, skip_existing):
         if not dry_run:
-            ok, msg = self.date_renamer.process_file(
+            status, msg = self.date_renamer.process_file(
                 fi['path'], skip_existing=skip_existing)
-            if ok:
+            if status == PROCESS_UPDATED:
                 fi['status'] = FileStatus.DATE_CHANGED
+                fi['status_detail'] = ''
                 fi['original_date'] = fi.get('new_date', None)
+            elif status == PROCESS_DRY_RUN:
+                fi['status'] = FileStatus.DRY_RUN_DATE_CHANGED
+                fi['status_detail'] = ''
+            elif status == PROCESS_SKIPPED:
+                # 跳过（已有内嵌日期）不算成功，也不应改写 original_date
+                fi['status'] = FileStatus.NO_DATE_NEEDED
+                fi['status_detail'] = ''
             else:
                 fi['status'] = FileStatus.FAILED
                 fi['status_detail'] = msg
         else:
             fi['status'] = FileStatus.DRY_RUN_DATE_CHANGED
+            fi['status_detail'] = ''
 
     def _process_single_file_rename(self, fi, dry_run, prefix_val, suffix_val):
         fp = fi['path']
-        existing = get_existing_datetime(fp)
-        if existing and existing != datetime.min:
+        existing = get_embedded_media_datetime(fp)
+        if is_valid_datetime(existing):
             new_name = self._gen_new_name(fp, existing, fi, prefix=prefix_val, suffix=suffix_val)
             if new_name is None:
                 if fi.get('manual_rename'):
@@ -999,11 +1080,12 @@ class DateTab:
                 fi['_new_filename_display'] = new_name
                 if not dry_run:
                     new_path = os.path.join(os.path.dirname(fp), new_name)
-                    os.rename(fp, new_path)
+                    _safe_rename(fp, new_path)
                     fi['status'] = FileStatus.RENAMED
+                    fi['status_detail'] = ''
                     fi['filename'] = new_name
                     fi['path'] = new_path
-                    fi['path'] = new_path
+                    fi['original_date'] = existing.strftime('%Y-%m-%d %H:%M:%S')
                 else:
                     fi['status'] = FileStatus.DRY_RUN
                     fi['status_detail'] = new_name
@@ -1101,6 +1183,7 @@ class DateTab:
             traceback.print_exc()
             self.app.root.after(0, lambda: self.status_var.set(_("处理失败")))
         finally:
+            self._processing = False
             self._set_ui_processing_state(False)
 
     def _pulse_progress(self):
@@ -1171,6 +1254,9 @@ class DateTab:
 
         summary = _("确定要将以下 ") + str(len(files_to_process)) + _(" 个文件的拍摄日期修改为文件名中的日期？")
         detail_parts = [summary]
+        dry_run = self.dry_run.get()
+        if dry_run:
+            detail_parts.append(_("当前为试运行模式，不会实际修改文件"))
         if skipped_already:
             detail_parts.append(_("· ") + str(len(skipped_already)) + _(" 个文件已有拍摄日期，将跳过"))
         if skipped_no_date:
@@ -1186,14 +1272,21 @@ class DateTab:
             try:
                 new_date_str = fi['new_date']
                 new_dt = datetime.strptime(new_date_str, '%Y-%m-%d %H:%M:%S')
+                if dry_run:
+                    fi['status'] = FileStatus.DRY_RUN_DATE_CHANGED
+                    fi['status_detail'] = ''
+                    return True, None, fi
                 fp = fi.get('path', '')
                 ext = os.path.splitext(str(fp))[1].lower()
                 update_file_shooting_date(str(fp), new_dt, ext)
                 fi['original_date'] = new_dt.strftime('%Y-%m-%d %H:%M:%S')
                 fi['manual_edit_date'] = True
                 fi['status'] = FileStatus.DATE_CHANGED
+                fi['status_detail'] = ''
                 return True, None, fi
             except Exception as e:
+                fi['status'] = FileStatus.FAILED
+                fi['status_detail'] = str(e)
                 return False, str(e), fi
 
         def process():
@@ -1250,12 +1343,15 @@ class DateTab:
                     self.status_var.set(_("进度: ") + str(s + f) + "/" + str(s + f) + _(" 成功: ") + str(s) + _(" 失败: ") + str(f) + _(" 跳过: ") + str(sk))
                 ))
             except Exception as e:
-                self.app.root.after(0, lambda: (
+                self.app.root.after(0, lambda err=e: (
                     self.log_text.config(state='normal'),
-                    self.log_text.insert(tk.END, _("处理失败") + ": " + str(e) + "\n"),
+                    self.log_text.insert(tk.END, _("处理失败") + ": " + str(err) + "\n"),
                     self.log_text.see(tk.END),
                     self.log_text.config(state='disabled')))
+            finally:
+                self.app.root.after(0, lambda: setattr(self, '_processing', False))
 
+        self._processing = True
         t = threading.Thread(target=process, daemon=True)
         t.start()
 
@@ -1280,8 +1376,8 @@ class DateTab:
                     f.write("=" * 60 + "\n\n")
                     for i, fi in enumerate(self.files_to_process, 1):
                         f.write(f"{i}. {fi.get('filename', '')}\n")
-                        f.write(_("   拍摄日期: ") + fi.get('original_date', '') + "\n")
-                        f.write(_("   文件名日期: ") + fi.get('new_date', '') + "\n")
+                        f.write(_("   拍摄日期: ") + str(fi.get('original_date') or '') + "\n")
+                        f.write(_("   文件名日期: ") + str(fi.get('new_date') or '') + "\n")
                         f.write(_("   状态: ") + status_text(fi.get('status'), fi.get('status_detail', '')) + "\n")
                         f.write("-" * 40 + "\n")
             else:
@@ -1292,8 +1388,8 @@ class DateTab:
                         w.writerow([
                             fi.get('filename', ''),
                             str(fi.get('path', '')),
-                            fi.get('original_date', ''),
-                            fi.get('new_date', ''),
+                            str(fi.get('original_date') or ''),
+                            str(fi.get('new_date') or ''),
                             status_text(fi.get('status'), fi.get('status_detail', '')),
                             getattr(self, '_export_mode', self.operation_mode.get()),
                         ])
