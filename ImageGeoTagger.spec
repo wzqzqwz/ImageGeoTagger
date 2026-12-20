@@ -13,6 +13,18 @@ locale_dir = os.path.join(app_dir, 'locales')
 icon_dir = os.path.join(app_dir, 'icons')
 exiftool_dir = os.path.join(app_dir, 'exiftool')
 
+# 从 __init__.py 动态读取版本号，避免发版时遗漏同步 spec 里的版本号
+_app_version = '3.1.10'
+try:
+    _init_path = os.path.join(app_dir, '__init__.py')
+    with open(_init_path, 'r', encoding='utf-8') as _f:
+        import re
+        _m = re.search(r'__version__\s*=\s*["\']([^"\']+)["\']', _f.read())
+        if _m:
+            _app_version = _m.group(1)
+except Exception:
+    pass
+
 _system = _platform.system()
 _icon_path = None
 if _system == 'Windows':
@@ -93,3 +105,25 @@ exe = EXE(
     icon=_icon_path,
     bundle_identifier='com.imagegeotagger.app',
 )
+
+# macOS：把单文件可执行打包成标准 .app 应用包（含 Info.plist + 图标 + 签名），
+# 双击即可运行，无需手动组装 Contents 结构。
+if _system == 'Darwin':
+    app = BUNDLE(
+        exe,
+        name='ImageGeoTagger.app',
+        icon=_icon_path,
+        bundle_identifier='com.imagegeotagger.app',
+        info_plist={
+            'CFBundleDisplayName': 'ImageGeoTagger',
+            'CFBundleName': 'ImageGeoTagger',
+            'CFBundleShortVersionString': _app_version,
+            'CFBundleVersion': _app_version,
+            'CFBundleLocalizations': ['zh_CN', 'en', 'fr', 'ru', 'es', 'ar'],
+            'CFBundleDevelopmentRegion': 'zh_CN',
+            'LSApplicationCategoryType': 'public.app-category.photography',
+            'LSMinimumSystemVersion': '10.12',
+            'NSHighResolutionCapable': True,
+        },
+    )
+
