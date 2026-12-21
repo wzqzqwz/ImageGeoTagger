@@ -13,8 +13,47 @@ from utils.i18n import _
 from utils.logging_utils import log_exc
 from utils.media_utils import format_gps_coord
 
-MAP_SELECTOR_URL = "https://maps.apple.com"
-MAP_SELECTOR_URL_BACKUP = "https://guihuayun.com/maps/getxy.php?area"
+# 地图选择地址
+MAP_SELECTOR_URL = "https://guihuayun.com/maps/getxy.php?area"
+MAP_SELECTOR_URL_BACKUP = "https://maps.apple.com"
+
+# 坐标类型选项（内部代码与界面显示文案一一对应）
+_COORD_SYSTEMS = ('wgs84', 'gcj02', 'bd09')
+
+
+def _coord_system_labels():
+    return [
+        _("WGS84（照片 EXIF 标准）"),
+        _("GCJ-02（高德 / Apple 地图）"),
+        _("BD-09（百度地图）"),
+    ]
+
+
+def _detect_coord_system(content):
+    """根据粘贴内容判断坐标所属坐标系；无法判断时返回 None。
+
+    Apple 地图中国区、高德、腾讯、规划云使用 GCJ-02；百度使用 BD-09；
+    OSM/Google 使用 WGS84。海外坐标转换函数会原样返回，故按域名判断安全。
+    """
+    if not content:
+        return None
+    low = content.lower()
+    if 'map.baidu.com' in low:
+        return 'bd09'
+    if ('amap.com' in low or 'gaode' in low or 'maps.apple.com' in low
+            or 'guihuayun.com' in low):
+        return 'gcj02'
+    if 'openstreetmap.org' in low or 'google.' in low:
+        return 'wgs84'
+    return None
+
+
+def _convert_to_wgs84(lat, lon, coord_system):
+    """把输入坐标按指定坐标系转换为 WGS84（写入 EXIF 的统一标准）"""
+    from utils.coord_utils import to_wgs84
+    if lat is None or lon is None:
+        return lat, lon
+    return to_wgs84(lat, lon, coord_system or 'wgs84')
 
 
 def _is_url_reachable(url):
@@ -91,8 +130,93 @@ def _paste_date_to_entries(window, date_entry, time_entry):
     return False
 
 
+def _extract_coords_from_url(content):
+    """优先从 URL 查询参数中提取坐标（比全文数字扫描更可靠）
+
+    兼容：
+      - Apple 统一地图 URL：/place?coordinate=lat,lon、/search?center=lat,lon
+      - Apple 旧版链接：?ll=lat,lon、?sll=lat,lon、?q=lat,lon
+      - OpenStreetMap：?mlat=lat&mlon=lon
+      - 规划云坐标拾取器：?xy=lon,lat（经度在前，GCJ-02）
+      - 其他带坐标参数的链接（daddr / destination / location）
+    先按参数取值再解析，避免把地址、名称里的数字（如“100.5号”）误当坐标。
+    """
+    import re
+    from urllib.parse import urlparse, parse_qs
+    if not content:
+        return None
+    raw = content.strip()
+    m = re.search(r'https?://[^\s]+', raw)
+    url = m.group(0) if m else raw
+    try:
+        parsed = urlparse(url)
+        qs = parse_qs(parsed.query)
+    except Exception:
+        return None
+    if not qs:
+        return None
+
+    # OSM：经纬度分两个参数
+    mlat = qs.get('mlat', [None])[0]
+    mlon = qs.get('mlon', [None])[0]
+    if mlat and mlon:
+        try:
+            a, b = float(mlat), float(mlon)
+            if -90 <= a <= 90 and -180 <= b <= 180:
+                return (mlat.strip(), mlon.strip(), None)
+        except ValueError:
+            pass
+
+    # 规划云坐标拾取器地址栏：?xy=经度,纬度（经度在前、GCJ-02）
+    host = (parsed.hostname or '').lower()
+    if 'guihuayun.com' in host:
+        for val in qs.get('xy', []):
+            v = str(val).strip().strip('"\'')
+            vm = re.match(
+                r'^\s*([+-]?\d+(?:\.\d+)?)\s*[,，]\s*([+-]?\d+(?:\.\d+)?)',
+                v)
+            if not vm:
+                continue
+            try:
+                lon_v, lat_v = float(vm.group(1)), float(vm.group(2))
+            except ValueError:
+                continue
+            if -90 <= lat_v <= 90 and -180 <= lon_v <= 180:
+                return (vm.group(2).lstrip('+'),
+                        vm.group(1).lstrip('+'), None)
+
+    # 按优先级尝试：显式坐标参数优先于文本查询参数
+    for key in ('coordinate', 'll', 'sll', 'center', 'q', 'query',
+                'daddr', 'destination', 'location'):
+        for val in qs.get(key, []):
+            v = str(val).strip().strip('"\'')
+            vm = re.match(
+                r'^\s*([+-]?\d+(?:\.\d+)?)\s*[,，]\s*([+-]?\d+(?:\.\d+)?)'
+                r'(?:\s*[,，]\s*([+-]?\d+(?:\.\d+)?))?', v)
+            if not vm:
+                continue
+            try:
+                a, b = float(vm.group(1)), float(vm.group(2))
+            except ValueError:
+                continue
+            lat_s = vm.group(1).lstrip('+')
+            lon_s = vm.group(2).lstrip('+')
+            alt_s = vm.group(3).lstrip('+') if vm.group(3) else None
+            if -90 <= a <= 90 and -180 <= b <= 180:
+                return (lat_s, lon_s, alt_s)
+            if -90 <= b <= 90 and -180 <= a <= 180:
+                return (lon_s, lat_s, alt_s)
+    return None
+
+
 def _parse_coordinates(content):
     import re
+
+    # 先解析 URL 查询参数（Apple /place?coordinate=、/search?center=、?ll=、
+    # ?q=lat,lon 等），按参数取值避免被地址/名称中的数字干扰
+    url_coords = _extract_coords_from_url(content)
+    if url_coords:
+        return url_coords
 
     m = re.search(r'[?&#]ll=(-?\d+\.?\d*)%2C(-?\d+\.?\d*)', content)
     if m:
@@ -159,7 +283,7 @@ class EditCoordinatesDialog:
         self.parent_window = parent_window
         self.results_window = results_window
 
-        ww, wh = 420, 400
+        ww, wh = 420, 460
         x = max(0, parent_window.winfo_rootx() + parent_window.winfo_width() // 2 - ww // 2)
         y = max(0, parent_window.winfo_rooty() + parent_window.winfo_height() // 2 - wh // 2)
 
@@ -216,6 +340,18 @@ class EditCoordinatesDialog:
         ttk.Entry(form, textvariable=self.alt_var, validate='key',
                   validatecommand=vcmd, width=20).grid(row=2, column=1, sticky=tk.W, pady=4)
 
+        ttk.Label(form, text=_("坐标类型:")).grid(row=3, column=0, sticky=tk.E, pady=4, padx=(0, 10))
+        self.coord_system_var = tk.StringVar()
+        self.coord_system_combo = ttk.Combobox(
+            form, textvariable=self.coord_system_var, state='readonly', width=24,
+            values=_coord_system_labels())
+        self.coord_system_combo.grid(row=3, column=1, sticky=tk.W, pady=4)
+        self.coord_system_combo.current(0)
+
+        ttk.Label(form, text=_("非 WGS84 坐标保存时会自动转换为 WGS84 写入照片"),
+                  foreground="gray", font=('', 8)).grid(
+            row=4, column=0, columnspan=2, sticky=tk.W, pady=(0, 2))
+
         form.columnconfigure(0, weight=1)
         form.columnconfigure(1, weight=1)
 
@@ -253,7 +389,10 @@ class EditCoordinatesDialog:
         self.status_label.pack(pady=(0, 0))
 
         ttk.Label(self.window,
-                  text=_("地图选择提示:\nhttps://maps.apple.com 地图上，左键点按选定的地址，显示已标记位置时，复制浏览器地址栏的内容，程序会自动分析GPS数据。"),
+                  text=_("地图选择提示:\n已打开规划云坐标拾取器：点击地图选点（可搜索或拖动标记），在右侧「WGS-84」一栏点「复制」，回到本窗口按 ⌘V / Ctrl+V 粘贴。"),
+                  foreground="gray", font=('', 8), wraplength=360).pack(pady=(0, 3))
+        ttk.Label(self.window,
+                  text=_("复制格式为「经度, 纬度」；若复制「GCJ-02」一栏，请将坐标类型选为 GCJ-02（会自动转为 WGS84）。Apple 地图网页版点击已不显示坐标。"),
                   foreground="gray", font=('', 8), wraplength=360).pack(pady=(0, 3))
 
         self.window.bind('<Return>', lambda e: self._save())
@@ -262,6 +401,7 @@ class EditCoordinatesDialog:
         self.window.bind('<Command-s>', lambda e: self._save())
         self.window.bind('<Command-w>', lambda e: self._on_close())
         self.window.bind('<Control-v>', lambda e: self._paste_location())
+        self.window.bind('<Command-v>', lambda e: self._paste_location())
         self.window.bind('<FocusIn>', lambda e: self._update_clip_status())
 
     def _validate_float(self, value):
@@ -272,6 +412,18 @@ class EditCoordinatesDialog:
             return True
         except ValueError:
             return False
+
+    def _get_coord_system(self):
+        idx = self.coord_system_combo.current()
+        if 0 <= idx < len(_COORD_SYSTEMS):
+            return _COORD_SYSTEMS[idx]
+        return 'wgs84'
+
+    def _set_coord_system(self, system):
+        try:
+            self.coord_system_combo.current(_COORD_SYSTEMS.index(system))
+        except (ValueError, tk.TclError):
+            pass
 
     def _copy_location(self):
         lat = self.file_info.latitude
@@ -307,6 +459,7 @@ class EditCoordinatesDialog:
 
     def _paste_location(self):
         lat_str = lon_str = alt_str = None
+        content = None
         try:
             content = self.window.clipboard_get()
             result = self._parse_coordinates(content)
@@ -323,6 +476,11 @@ class EditCoordinatesDialog:
             self.lat_var.set(lat_str)
             self.lon_var.set(lon_str)
             self.alt_var.set(alt_str if alt_str is not None else "")
+            # 从 Apple/高德/百度链接粘贴时自动识别坐标系，避免把 GCJ-02/BD-09
+            # 坐标当作 WGS84 再转换一次导致地图偏移
+            detected = _detect_coord_system(content)
+            if detected:
+                self._set_coord_system(detected)
             return
 
         clip = self.app.location_clipboard
@@ -341,6 +499,8 @@ class EditCoordinatesDialog:
                     + _("是否仍要粘贴？"), parent=self.window):
                     return
 
+        # 内部位置剪贴板始终保存 WGS84（EXIF 标准）
+        self._set_coord_system('wgs84')
         self.lat_var.set(format_gps_coord(clip['latitude']) if clip['latitude'] is not None else "")
         self.lon_var.set(format_gps_coord(clip['longitude']) if clip['longitude'] is not None else "")
         self.alt_var.set(format_gps_coord(clip['altitude']) if clip['altitude'] is not None else "")
@@ -449,6 +609,11 @@ class EditCoordinatesDialog:
                 messagebox.showerror(_("错误"), _("经度必须在-180到180之间"), parent=self.window)
                 self._release_if_acquired()
                 return
+
+            # 按所选坐标系转换为 WGS84 后再写入（EXIF GPS 标准为 WGS84）
+            if lat_val is not None and lon_val is not None:
+                lat_val, lon_val = _convert_to_wgs84(
+                    lat_val, lon_val, self._get_coord_system())
 
             old_lat, old_lon = self.file_info.latitude, self.file_info.longitude
             self._old_lat, self._old_lon = old_lat, old_lon
@@ -1391,7 +1556,7 @@ class BatchLocationEditDialog:
         self.tree = tree
         parent = tree.winfo_toplevel() if tree else app.root
 
-        ww, wh = 400, 340
+        ww, wh = 400, 390
         try:
             x = parent.winfo_x() + parent.winfo_width() // 2 - ww // 2
             y = parent.winfo_y() + parent.winfo_height() // 2 - wh // 2
@@ -1429,6 +1594,18 @@ class BatchLocationEditDialog:
             entry.pack(side=tk.LEFT)
             setattr(self, f"{var_name}_entry", entry)
 
+        cs_f = ttk.Frame(input_f)
+        cs_f.pack(expand=True, pady=(0, 4))
+        ttk.Label(cs_f, text=_("坐标类型:"), font=('', 11)).pack(side=tk.LEFT, padx=(0, 8))
+        self.coord_system_var = tk.StringVar()
+        self.coord_system_combo = ttk.Combobox(
+            cs_f, textvariable=self.coord_system_var, state='readonly', width=22,
+            values=_coord_system_labels())
+        self.coord_system_combo.pack(side=tk.LEFT)
+        self.coord_system_combo.current(0)
+        ttk.Label(input_f, text=_("非 WGS84 坐标保存时会自动转换为 WGS84 写入照片"),
+                  foreground="gray", font=('', 8)).pack()
+
         paste_f = ttk.Frame(main)
         paste_f.pack(pady=(0, 1))
         ttk.Button(paste_f, text=_("地图选择"),
@@ -1447,12 +1624,16 @@ class BatchLocationEditDialog:
         ttk.Button(bc, text=_("取消"), command=self.window.destroy, width=12).pack(side=tk.LEFT, padx=6)
 
         ttk.Label(self.window,
-                  text=_("地图选择提示:\nhttps://maps.apple.com 地图上，左键点按选定的地址，显示已标记位置时，复制浏览器地址栏的内容，程序会自动分析GPS数据。"),
+                  text=_("地图选择提示:\n已打开规划云坐标拾取器：点击地图选点（可搜索或拖动标记），在右侧「WGS-84」一栏点「复制」，回到本窗口按 ⌘V / Ctrl+V 粘贴。"),
+                  foreground="gray", font=('', 8), wraplength=360).pack(pady=(0, 2))
+        ttk.Label(self.window,
+                  text=_("复制格式为「经度, 纬度」；若复制「GCJ-02」一栏，请将坐标类型选为 GCJ-02（会自动转为 WGS84）。Apple 地图网页版点击已不显示坐标。"),
                   foreground="gray", font=('', 8), wraplength=360).pack(pady=(0, 2))
 
         self.window.bind('<Return>', lambda e: self._apply())
         self.window.bind('<Escape>', lambda e: self.window.destroy())
         self.window.bind('<Control-v>', lambda e: self._paste_location())
+        self.window.bind('<Command-v>', lambda e: self._paste_location())
 
     def _update_results_progress(self, value, text=""):
         try:
@@ -1492,6 +1673,18 @@ class BatchLocationEditDialog:
         except Exception:
             log_exc()
 
+    def _get_coord_system(self):
+        idx = self.coord_system_combo.current()
+        if 0 <= idx < len(_COORD_SYSTEMS):
+            return _COORD_SYSTEMS[idx]
+        return 'wgs84'
+
+    def _set_coord_system(self, system):
+        try:
+            self.coord_system_combo.current(_COORD_SYSTEMS.index(system))
+        except (ValueError, tk.TclError):
+            pass
+
     def _paste_location(self):
         try:
             content = self.window.clipboard_get()
@@ -1507,6 +1700,9 @@ class BatchLocationEditDialog:
                     if alt_str:
                         self.alt_entry.delete(0, tk.END)
                         self.alt_entry.insert(0, alt_str)
+                    detected = _detect_coord_system(content)
+                    if detected:
+                        self._set_coord_system(detected)
                     return
                 else:
                     try:
@@ -1521,6 +1717,8 @@ class BatchLocationEditDialog:
 
         clip = self.app.location_clipboard
         if clip['latitude'] is not None and clip['longitude'] is not None:
+            # 内部位置剪贴板始终保存 WGS84（EXIF 标准）
+            self._set_coord_system('wgs84')
             self.lat_entry.delete(0, tk.END)
             self.lat_entry.insert(0, format_gps_coord(clip['latitude']))
             self.lon_entry.delete(0, tk.END)
@@ -1558,6 +1756,10 @@ class BatchLocationEditDialog:
         if lon is not None and (lon < -180 or lon > 180):
             messagebox.showerror(_("输入错误"), _("经度必须在 -180 到 180 之间"), parent=self.window)
             return
+
+        # 按所选坐标系转换为 WGS84 后再写入（EXIF GPS 标准为 WGS84）
+        if lat is not None and lon is not None:
+            lat, lon = _convert_to_wgs84(lat, lon, self._get_coord_system())
 
         # 全局互斥：防止与后台 geo 处理并发写同一文件
         if not self.app.acquire_processing():
@@ -1750,6 +1952,7 @@ class GpxPointDetails:
                     'latitude': gpx_point.get('latitude'),
                     'longitude': gpx_point.get('longitude'),
                     'altitude': gpx_point.get('altitude'),
+                    'filename': gpx_point.get('source_file'),
                 })()
                 geo_tab_ref.show_location_in_map(obj)
 

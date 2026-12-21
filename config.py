@@ -100,8 +100,10 @@ UNIX_EXIFTOOL_PATHS = [
 
 # 地图服务 URL（用于在地图中显示拍摄位置）
 # 支持高德地图、百度地图、腾讯地图和苹果地图
-# {lat} 和 {lon} 在调用时会被实际的经纬度替换
+# {lat} 和 {lon} 在调用时会被实际经纬度替换（注意坐标系：
+# 高德/腾讯/苹果使用 GCJ-02，百度使用 BD-09，由 utils.coord_utils 转换）
 AMAP_URL = "https://uri.amap.com/marker?position={lon},{lat}&name={name}&src=myapp&coordinate=gaode&callnative=0"
 BMAP_URL = "https://api.map.baidu.com/marker?location={lat},{lon}&title={name}&content={name}&output=html"
 TMAP_URL = "https://apis.map.qq.com/uri/v1/marker?marker=coord:{lat},{lon};title:{name};addr:{name}"
-APPLE_MAPS_URL = "https://maps.apple.com/?q={lat},{lon}"
+# Apple 统一 Maps URL：/place?coordinate=...&name=... 可在地点卡上显示自定义名称（文件名）
+APPLE_MAPS_URL = "https://maps.apple.com/place?coordinate={lat},{lon}&name={name}"

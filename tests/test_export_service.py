@@ -31,3 +31,18 @@ class TestCsvSafe:
         # 输入非字符串（如数字）应被转为字符串处理
         assert csv_safe(123) == "123"
         assert csv_safe(-5) == "'-5"
+
+
+class TestStatisticsLabels:
+    def test_duration_label_distinct_from_time_span(self):
+        """P3-4: 时长不再复用「时间跨度」标签"""
+        from datetime import datetime, timedelta
+        from models.gps_data import GpsPoint
+        from services.export_service import generate_statistics
+        from utils.i18n import _
+        t0 = datetime(2024, 1, 1, 10, 0, 0)
+        pts = [GpsPoint(t0, 35.0, 116.0),
+               GpsPoint(t0 + timedelta(hours=2), 35.0, 116.0)]
+        stats = generate_statistics([], [], pts)
+        assert _("时长: ") in stats
+        assert _("时间跨度: ") in stats

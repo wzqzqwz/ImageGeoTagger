@@ -174,7 +174,7 @@ class ResultsWindow:
             if col == 'filename':
                 return item.filename.lower() if item.filename else ''
             if col == 'time':
-                return item.dt if item.dt else datetime.min
+                return to_local_naive(item.dt) if item.dt else datetime.min
             if col == 'loc':
                 if item.latitude is not None:
                     return (item.latitude, item.longitude)
@@ -228,7 +228,7 @@ class ResultsWindow:
         scrollbar.pack(side=tk.RIGHT, fill=tk.Y, pady=(0, 3))
 
         original_data = sorted(data_list.copy(),
-                               key=lambda x: x.dt if x.dt else datetime.min)
+                               key=lambda x: to_local_naive(x.dt) if x.dt else datetime.min)
         filtered_data = original_data.copy()
 
         def _format_row(i, item):
@@ -435,15 +435,15 @@ class ResultsWindow:
             nonlocal original_data
             if data_snapshot is not None:
                 original_data = sorted(data_snapshot,
-                                       key=lambda x: x.dt if x.dt else datetime.min)
+                                       key=lambda x: to_local_naive(x.dt) if x.dt else datetime.min)
             elif tab_type == 'with_location':
                 with self.app.lock:
                     original_data = sorted(list(self.app.a),
-                                           key=lambda x: x.dt if x.dt else datetime.min)
+                                           key=lambda x: to_local_naive(x.dt) if x.dt else datetime.min)
             else:
                 with self.app.lock:
                     original_data = sorted(list(self.app.b),
-                                           key=lambda x: x.dt if x.dt else datetime.min)
+                                           key=lambda x: to_local_naive(x.dt) if x.dt else datetime.min)
             perform_search()
 
         tree.sync_search = sync_search
@@ -711,6 +711,7 @@ class ResultsWindow:
                                                  'latitude': point['latitude'],
                                                  'longitude': point['longitude'],
                                                  'altitude': point.get('altitude'),
+                                                 'filename': point.get('source_file'),
                                              })()))
                         menu.add_separator()
                         menu.add_command(label=_("复制坐标"),
@@ -847,7 +848,8 @@ class ResultsWindow:
             if vals:
                 vals[0] = i + 1
                 tree.item(item, values=tuple(vals))
-        self._gpx_count_label.config(text=_("共 ") + str(len(gpx_data_list)) + _(" 个轨迹点"))
+        if getattr(self, '_gpx_count_label', None) is not None:
+            self._gpx_count_label.config(text=_("共 ") + str(len(gpx_data_list)) + _(" 个轨迹点"))
         tab_text = _("GPX轨迹数据 (") + str(len(gpx_data_list)) + _(")")
         gpx_idx = self._tab_indices.get('gpx', 2)
         if gpx_idx < len(self.notebook.tabs()):

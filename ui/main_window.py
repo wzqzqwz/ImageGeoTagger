@@ -20,6 +20,66 @@ CONFIG_DIR = os.path.join(os.path.expanduser('~'), '.imagegeotagger')
 CONFIG_FILE = os.path.join(CONFIG_DIR, 'window_config.json')
 
 
+def _calc_tab_width_for(idx, measure):
+    """按标签页内容估算所需窗口宽度（纯计算，measure 为文本宽度测量函数）
+
+    独立为模块级函数便于单元测试（无需创建 Tk 窗口/字体对象）。
+    """
+    indicator_w = 25
+
+    if idx == 0:
+        label1 = measure(_("文件夹路径:"))
+        entry1 = 200
+        browse1 = measure(_("浏览...")) + 16
+        row1 = label1 + 10 + entry1 + 10 + browse1
+
+        label2 = measure(_("时间差阈值(分钟):"))
+        entry2 = 55
+        label3 = measure(_("(默认30分钟)"))
+        chk = measure(_("只处理有原始日期的文件")) + indicator_w
+        row2 = label2 + 5 + entry2 + 5 + label3 + 20 + chk
+
+        raw_label = measure(_("RAW GPS 写入方式:"))
+        raw_combo = 320
+        row2b = raw_label + 5 + raw_combo
+
+        buttons = (measure(_("提取图像信息")) + 16 +
+                   measure(_("处理位置信息")) + 16 +
+                   measure(_("显示结果")) + 16 +
+                   measure(_("导出结果")) + 16 + 30)
+        row_widths = [row1, row2, row2b, buttons]
+    else:
+        label1 = measure(_("文件夹路径:"))
+        entry1 = 200
+        browse1 = measure(_("浏览...")) + 16
+        row1 = label1 + 10 + entry1 + 10 + browse1
+
+        label2 = measure(_("模式:"))
+        rb1 = measure(_("更改拍摄日期")) + indicator_w
+        rb2 = measure(_("重命名文件")) + indicator_w
+        row2 = label2 + 5 + rb1 + 10 + rb2
+
+        label3 = measure(_("前缀:"))
+        entry3 = 60
+        date_lbl = measure(_("+拍摄日期+")) + 8
+        label4 = measure(_("后缀:"))
+        entry4 = 60
+        chk = measure(_("文件名有日期跳过")) + indicator_w
+        row3 = label3 + entry3 + 5 + date_lbl + 5 + label4 + entry4 + 10 + chk
+
+        chk2 = measure(_("试运行模式")) + indicator_w
+        row4 = chk2
+
+        buttons = (measure(_("扫描文件")) + 16 +
+                   measure(_("开始更改日期")) + 16 +
+                   measure(_("清空列表")) + 16 +
+                   measure(_("导出结果")) + 16 + 30)
+        row_widths = [row1, row2, row3, row4, buttons]
+
+    needed = max(row_widths)
+    return needed + 50
+
+
 class MainWindow:
     """主应用程序窗口（带标签页界面）"""
 
@@ -273,60 +333,7 @@ class MainWindow:
     def _calc_tab_width(self, idx):
         import tkinter.font as _tkfont
         font = _tkfont.nametofont("TkDefaultFont")
-        indicator_w = 25
-
-        if idx == 0:
-            label1 = font.measure(_("文件夹路径:"))
-            entry1 = 200
-            browse1 = font.measure(_("浏览...")) + 16
-            row1 = label1 + 10 + entry1 + 10 + browse1
-
-            label2 = font.measure(_("时间差阈值(分钟):"))
-            entry2 = 55
-            label3 = font.measure(_("(默认30分钟)"))
-            chk = font.measure(_("只处理有原始日期的文件")) + indicator_w
-            row2 = label2 + 5 + entry2 + 5 + label3 + 20 + chk
-
-            raw_label = font.measure(_("RAW GPS 写入方式:"))
-            raw_combo = 320
-            row2b = raw_label + 5 + raw_combo
-
-            buttons = (font.measure(_("提取图像信息")) + 16 +
-                       font.measure(_("处理位置信息")) + 16 +
-                       font.measure(_("显示结果")) + 16 +
-                       font.measure(_("导出结果")) + 16 + 30)
-        else:
-            label1 = font.measure(_("文件夹路径:"))
-            entry1 = 200
-            browse1 = font.measure(_("浏览...")) + 16
-            row1 = label1 + 10 + entry1 + 10 + browse1
-
-            label2 = font.measure(_("模式:"))
-            rb1 = font.measure(_("更改拍摄日期")) + indicator_w
-            rb2 = font.measure(_("重命名文件")) + indicator_w
-            row2 = label2 + 5 + rb1 + 10 + rb2
-
-            label3 = font.measure(_("前缀:"))
-            entry3 = 60
-            date_lbl = font.measure(_("+拍摄日期+")) + 8
-            label4 = font.measure(_("后缀:"))
-            entry4 = 60
-            chk = font.measure(_("文件名有日期跳过")) + indicator_w
-            row3 = label3 + entry3 + 5 + date_lbl + 5 + label4 + entry4 + 10 + chk
-
-            chk2 = font.measure(_("试运行模式")) + indicator_w
-            row4 = chk2
-
-            buttons = (font.measure(_("扫描文件")) + 16 +
-                       font.measure(_("开始更改日期")) + 16 +
-                       font.measure(_("清空列表")) + 16 +
-                       font.measure(_("导出结果")) + 16 + 30)
-
-        row_widths = [row1, row2, row2b, buttons]
-        if idx == 1:
-            row_widths.extend([row3, row4])
-        needed = max(row_widths)
-        return needed + 50
+        return _calc_tab_width_for(idx, font.measure)
 
     def _on_tab_changed(self, event=None):
         try:

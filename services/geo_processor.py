@@ -391,7 +391,7 @@ def _update_file_location(file_path, location_info):
 
 
 def find_files_with_same_location(app, target_lat, target_lon, target_alt,
-                                   tolerance=1e-6):
+                                   tolerance=1e-6, alt_tolerance=1.0):
     """查找所有与目标位置相同的文件
 
     用于批量编辑时，找出所有与当前编辑文件位置相同的文件。
@@ -401,7 +401,9 @@ def find_files_with_same_location(app, target_lat, target_lon, target_alt,
         target_lat: 目标纬度
         target_lon: 目标经度
         target_alt: 目标高度（可选）
-        tolerance: 比较容差
+        tolerance: 经纬度比较容差（度，默认 1e-6 度 ≈ 0.11 米）
+        alt_tolerance: 高度比较容差（米，默认 1.0 米）。高度单位为米，
+            不能沿用经纬度的 1e-6 容差（等价于要求高度完全相等，过严）
 
     Returns:
         list: 位置匹配的文件列表
@@ -419,14 +421,14 @@ def find_files_with_same_location(app, target_lat, target_lon, target_alt,
                 # 无高度文件（None）视为不相等，避免误匹配
                 if target_alt is None:
                     matches.append(f)
-                elif alt is not None and abs(alt - target_alt) < tolerance:
+                elif alt is not None and abs(alt - target_alt) < alt_tolerance:
                     matches.append(f)
     return matches
 
 
 def batch_update_same_location_files(app, target_lat, target_lon, target_alt,
                                       new_lat, new_lon, new_alt,
-                                      tolerance=1e-6):
+                                      tolerance=1e-6, alt_tolerance=1.0):
     """批量更新所有具有相同位置的文件
 
     将所有与目标位置相同的文件更新为新的位置信息。
@@ -435,13 +437,15 @@ def batch_update_same_location_files(app, target_lat, target_lon, target_alt,
         app: 主应用对象
         target_lat/lon/alt: 要匹配的目标位置
         new_lat/lon/alt: 新的位置信息
-        tolerance: 位置比较容差
+        tolerance: 经纬度比较容差（度）
+        alt_tolerance: 高度比较容差（米）
 
     Returns:
         tuple: (成功数, 失败数)
     """
     matches = find_files_with_same_location(app, target_lat, target_lon,
-                                             target_alt, tolerance)
+                                             target_alt, tolerance,
+                                             alt_tolerance=alt_tolerance)
     success = 0
     failed = 0
     for f in matches:

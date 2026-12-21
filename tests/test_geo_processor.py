@@ -53,3 +53,40 @@ class TestFindClosestByTime:
         )
         closest = _find_closest_by_time(datetime(2024, 1, 1, 10, 5, 0), refs, 30)
         assert closest.timestamp == datetime(2024, 1, 1, 10, 0, 0)
+
+
+class TestFindFilesWithSameLocation:
+    """P3-8: 高度容差按米计且可配置，不再与经纬度共用 1e-6"""
+
+    def _make_app(self, files):
+        import threading
+        class App:
+            pass
+        app = App()
+        app.lock = threading.Lock()
+        app.a = files
+        app.b = []
+        return app
+
+    def _f(self, lat, lon, alt):
+        class F:
+            pass
+        f = F()
+        f.latitude, f.longitude, f.altitude = lat, lon, alt
+        return f
+
+    def test_alt_tolerance_in_meters(self):
+        from services.geo_processor import find_files_with_same_location
+        app = self._make_app([
+            self._f(35.0, 116.0, 50.0),
+            self._f(35.0, 116.0, 50.5),
+            self._f(35.0, 116.0, None),
+            self._f(35.0, 116.0, 55.0),
+        ])
+        # 默认 1.0 米：50.0 与 50.5 匹配，无高度与 55.0 不匹配
+        assert len(find_files_with_same_location(app, 35.0, 116.0, 50.0)) == 2
+        # 收紧到 0.1 米：仅 50.0 匹配
+        assert len(find_files_with_same_location(
+            app, 35.0, 116.0, 50.0, alt_tolerance=0.1)) == 1
+        # 目标无高度时忽略高度
+        assert len(find_files_with_same_location(app, 35.0, 116.0, None)) == 4

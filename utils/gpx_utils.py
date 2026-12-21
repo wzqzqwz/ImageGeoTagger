@@ -2,20 +2,172 @@
 
 提供 GPX（GPS Exchange Format）文件的完整处理功能：
   - 解析 GPX 文件提取轨迹点数据
+  - 识别 GPX 元数据/扩展中声明的坐标系并转换为 WGS84
   - 从数据生成 GPX XML 结构
   - GPX 时间的解析和格式化
 """
 
 import os
+import re
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
-from utils.logging_utils import log_exc
+from utils.coord_utils import to_wgs84
+from utils.i18n import _
+from utils.logging_utils import log_exc, log_info, log_warning
 from utils.datetime_utils import to_local_naive
 
 try:
     from defusedxml import ElementTree as SafeET
 except ImportError:
     SafeET = None
+
+# 轨迹点标签：这些元素的子树（可能海量）不整体扫描坐标系声明
+_POINT_TAGS = frozenset(('trkpt', 'rtept', 'wpt'))
+
+# 非标准坐标系声明字段名关键字（归一化后做包含匹配）
+_COORD_KEY_HINTS = (
+    'coordtype', 'coordinatetype', 'coordsys', 'coordsystem',
+    'coordinatesystem', 'coord', 'coordinate', 'crs', 'srs',
+    'datum', 'geosys', 'locationtype', '坐标系', '坐标类型', '坐标体系',
+)
+
+_COORD_SYSTEM_LABELS = {
+    'wgs84': 'WGS84',
+    'gcj02': 'GCJ-02',
+    'bd09': 'BD-09',
+}
+
+# 最多检查的声明元素数，防止病态扩展块拖慢导入
+_MAX_DECL_ELEMENTS = 20000
+
+
+def _local_name(name):
+    """去掉 XML 命名空间前缀，返回元素/属性本地名"""
+    if not isinstance(name, str):
+        return ''
+    return name.rsplit('}', 1)[-1]
+
+
+def _normalize_key(name):
+    """字段名归一化：小写并去掉下划线/连字符/空白等分隔符"""
+    return re.sub(r'[^0-9a-z\u4e00-\u9fff]', '', name.lower())
+
+
+def _is_coord_key(name):
+    """判断元素/属性名是否像坐标系声明字段（如 coord_type）"""
+    norm = _normalize_key(_local_name(name))
+    if not norm:
+        return False
+    return any(hint in norm for hint in _COORD_KEY_HINTS)
+
+
+def _classify_coord_value(value):
+    """把坐标系声明的取值识别为 wgs84 / gcj02 / bd09。
+
+    无法识别、或同时包含多个坐标系标识（歧义）时返回 None。
+    """
+    if value is None:
+        return None
+    s = str(value).strip().lower()
+    if not s or len(s) > 200:
+        return None
+    norm = re.sub(r'[\s_\-.:/\\()\[\]{}（）]+', '', s)
+    # 百度墨卡托（BD09MC）单位为米，不是经纬度，不按 BD-09 处理
+    if 'bd09mc' in norm or 'mercator' in norm or '墨卡托' in norm:
+        return None
+    systems = []
+    if 'bd09' in norm or 'baidu' in norm or '百度' in norm:
+        systems.append('bd09')
+    if ('gcj' in norm or 'amap' in norm or 'gaode' in norm
+            or '高德' in norm or '腾讯' in norm or 'tencent' in norm):
+        systems.append('gcj02')
+    if ('wgs' in norm or '4326' in norm or 'crs84' in norm
+            or norm in ('gps', 'gps84') or '国家2000' in norm):
+        systems.append('wgs84')
+    if len(systems) == 1:
+        return systems[0]
+    return None
+
+
+def _collect_elem_coord_hints(elem):
+    """从单个元素（标签文本 / 属性 / key-value 形式）提取坐标系声明"""
+    found = []
+    tag = _local_name(elem.tag)
+    if _is_coord_key(tag):
+        texts = [elem.text]
+        if len(elem):
+            texts.extend(child.text for child in elem)
+        for text in texts:
+            system = _classify_coord_value(text)
+            if system:
+                found.append(system)
+                break
+
+    key_attr_values = []
+    for raw_k, raw_v in elem.attrib.items():
+        k = _local_name(raw_k)
+        if _is_coord_key(k):
+            system = _classify_coord_value(raw_v)
+            if system:
+                found.append(system)
+        elif k.lower() in ('key', 'name'):
+            key_attr_values.append(raw_v)
+
+    # 兼容 <extensions><meta key="coord_type" value="gcj02"/></extensions>
+    if key_attr_values and any(_is_coord_key(v) for v in key_attr_values):
+        for cand in (elem.text, elem.attrib.get('value'),
+                     elem.attrib.get('val')):
+            system = _classify_coord_value(cand)
+            if system:
+                found.append(system)
+                break
+    return found
+
+
+def _iter_decl_elements(root):
+    """遍历可能声明坐标系的元素，跳过轨迹点子树（只查看首个点的扩展）"""
+    stack = [root]
+    point_ext_checked = False
+    while stack:
+        elem = stack.pop()
+        tag = _local_name(elem.tag).lower()
+        if tag in _POINT_TAGS:
+            if not point_ext_checked:
+                for child in reversed(list(elem)):
+                    if _local_name(child.tag).lower() == 'extensions':
+                        point_ext_checked = True
+                        stack.append(child)
+            continue
+        yield elem
+        stack.extend(reversed(list(elem)))
+
+
+def _detect_gpx_coord_system(root):
+    """识别 GPX 中声明的坐标系类型。
+
+    读取非标准的 <metadata>/<extensions> 字段或属性（如 coord_type=gcj02）。
+    GPX 标准本身只定义 WGS84，因此未声明时按 WGS84 处理。
+
+    Returns:
+        tuple[str, str]: (coord_system, state)
+            coord_system: 'wgs84' / 'gcj02' / 'bd09'
+            state: 'default'（未声明）/ 'declared'（单一明确声明）/
+                   'conflict'（相互冲突，按 WGS84 处理，不做转换）
+    """
+    declared = set()
+    try:
+        for count, elem in enumerate(_iter_decl_elements(root)):
+            if count >= _MAX_DECL_ELEMENTS:
+                break
+            declared.update(_collect_elem_coord_hints(elem))
+    except Exception:
+        log_exc()
+        return 'wgs84', 'default'
+    if not declared:
+        return 'wgs84', 'default'
+    if len(declared) > 1:
+        return 'wgs84', 'conflict'
+    return next(iter(declared)), 'declared'
 
 
 def _reject_unsafe_xml(gpx_file_path):
@@ -158,6 +310,8 @@ def parse_gpx_file(gpx_file_path):
 
     解析 GPX 1.1 格式的文件，提取每个轨迹点的经纬度、时间和高度。
     自动处理命名空间（兼容不同 GPX 生成器）。
+    若 <metadata>/<extensions> 中声明了非 WGS84 坐标系（如 coord_type=gcj02），
+    会自动转换为 WGS84 后再返回；声明冲突时按 WGS84 原样处理并记录警告。
 
     Args:
         gpx_file_path: GPX 文件路径
@@ -178,6 +332,15 @@ def parse_gpx_file(gpx_file_path):
             tree = ET.parse(gpx_file_path)
         root = tree.getroot()
 
+        coord_system, coord_state = _detect_gpx_coord_system(root)
+        if coord_state == 'conflict':
+            log_warning(_("GPX 文件 {0} 坐标系声明冲突，已按 WGS84 处理").format(
+                os.path.basename(gpx_file_path)))
+        elif coord_system != 'wgs84':
+            log_info(_("GPX 文件 {0} 声明坐标系为 {1}，已转换为 WGS84").format(
+                os.path.basename(gpx_file_path),
+                _COORD_SYSTEM_LABELS.get(coord_system, coord_system)))
+
         # 自动检测并处理 XML 命名空间
         has_ns = '}' in root.tag
         if has_ns:
@@ -195,6 +358,10 @@ def parse_gpx_file(gpx_file_path):
         # 轨迹点 <trkpt> / 路线点 <rtept> / 航点 <wpt> 都解析：
         # 部分 GPX 生成器只输出 wpt/rtept（无 trkseg），只认 trkpt 会
         # 误报"轨迹点 0 个，无法匹配"
+        # 同一位置/时间可能同时以 trkpt 和 wpt 出现（包括本程序导出的
+        # GPX：为兼容地图软件同时输出 trkpt 与带文件名的 wpt），按
+        # (纬度, 经度, 时间) 去重，避免重新导入时点数翻倍。
+        seen = set()
         for path in point_paths:
             for pt in root.findall(path, ns):
                 lat = pt.get('lat')
@@ -228,9 +395,16 @@ def parse_gpx_file(gpx_file_path):
                     continue
                 if not -90 <= lat_v <= 90 or not -180 <= lon_v <= 180:
                     continue
+                if coord_system != 'wgs84':
+                    lat_v, lon_v = to_wgs84(lat_v, lon_v, coord_system)
                 if ele_v is not None and not (ele_v == ele_v):
                     # NaN 高度视为无高度
                     ele_v = None
+
+                key = (round(lat_v, 8), round(lon_v, 8), dt)
+                if key in seen:
+                    continue
+                seen.add(key)
 
                 points.append({
                     'datetime': dt,
@@ -286,16 +460,20 @@ def _local_to_utc_str(dt):
     """
     if dt is None:
         return None
+    # 日期范围保护同时对 naive 与 aware 生效：
+    # - naive 分支受 mktime 的 32 位时间戳范围限制；
+    # - aware 分支虽不受 mktime 限制，但若不拦截会把 0001-01-01 之类
+    #   的哨兵日期序列化成明显错误的 <time> 标签，行为与 naive 分支不一致。
+    # 注意 UTC+x 时区下本地 1970 年初可能对应负时间戳，故下界取 1971。
+    if dt.year < 1971 or dt.year > 2037:
+        return None
     try:
         if dt.tzinfo is not None:
             utc_dt = dt.astimezone(timezone.utc)
         else:
             import time as _time
-            # 快速过滤超出 mktime 支持范围的年份，避免不必要的异常开销。
-            # 注意 UTC+x 时区下本地 1970 年初可能对应负时间戳，故下界取 1971。
-            if dt.year < 1971 or dt.year > 2037:
-                return None
-            timestamp = _time.mktime(dt.timetuple())
+            timestamp = (_time.mktime(dt.timetuple())
+                         + dt.microsecond / 1_000_000)
             utc_dt = datetime.fromtimestamp(timestamp, tz=timezone.utc)
         return utc_dt.strftime('%Y-%m-%dT%H:%M:%S.%f')[:-3] + 'Z'
     except (OverflowError, ValueError, OSError):

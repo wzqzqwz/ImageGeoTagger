@@ -9,8 +9,6 @@ tkinter.filedialog.askdirectory 在 macOS 上弹出的系统对话框按钮固�
 import os
 import sys
 
-from utils.i18n import _
-
 
 def _tk_fallback(parent=None, initialdir=None, title=None):
     from tkinter import filedialog
@@ -27,7 +25,6 @@ def askdirectory(parent=None, initialdir=None, title=None):
         return _tk_fallback(parent=parent, initialdir=initialdir, title=title)
 
     try:
-        import objc  # noqa: F401
         from AppKit import NSOpenPanel, NSURL
     except ImportError:
         # PyObjC 不可用（如精简环境）时回退 tkinter

@@ -15,13 +15,17 @@ from services.date_processor import (
     MediaDateRenamer, update_file_shooting_date
 )
 from utils.media_utils import (
-    parse_datetime_from_filename, get_existing_datetime
+    parse_datetime_from_filename, get_existing_datetime,
+    get_file_creation_datetime
 )
-from config import ALL_MEDIA_EXTENSIONS
+from utils.exif_utils import extract_media_datetime_exiftool
+from config import ALL_MEDIA_EXTENSIONS, PIE_SUPPORTED_EXTENSIONS
 from ui.dialogs import (
     EditShootingDateDialog, CompletionDialog
 )
-from utils.platform_utils import open_file_with_system, show_file_in_explorer
+from utils.platform_utils import (
+    open_file_with_system, show_file_in_explorer, parse_dropped_paths
+)
 from utils.recycle_bin import send_to_recycle_bin
 from ui.tk_safe import safe_after
 from utils.i18n import _
@@ -76,6 +80,23 @@ def _no_clobber_rename(src, dst):
 
 # 内部 Treeview 列标识符（作为列 ID 使用，用户可见表头经 _() 翻译）
 _DATE_COL_IDS = ('序号', '文件名', '文件拍摄日期', '文件名日期', '新文件名', '状态')
+
+
+def _classify_change_date(existing, has_parsed_date, skip_existing):
+    """判定「更改拍摄日期」模式下文件的初始/初筛状态
+
+    skip_existing=True 时已有拍摄日期的文件无需处理（NO_DATE_NEEDED）；
+    取消勾选后这些文件也应纳入处理队列（有待写入日期则 PENDING，否则
+    无法完成更改）：旧实现无视 skip_existing，导致取消勾选后已有日期
+    的文件仍被排除在处理之外。
+    """
+    if existing is not None and existing != datetime.min:
+        if skip_existing:
+            return FileStatus.NO_DATE_NEEDED
+        return (FileStatus.PENDING_DATE_CHANGE if has_parsed_date
+                else FileStatus.PARSE_FAILED)
+    return (FileStatus.PENDING_DATE_CHANGE if has_parsed_date
+            else FileStatus.PARSE_FAILED)
 
 
 class DateTab:
@@ -195,7 +216,8 @@ class DateTab:
                   width=8)
         self._suffix_entry.pack(side=tk.LEFT, padx=(0, 5))
         self._chk_skip_date = ttk.Checkbutton(self.rename_frame, text=_("文件名有日期跳过"),
-                        variable=self.skip_files_with_date)
+                        variable=self.skip_files_with_date,
+                        command=self._on_skip_option_change)
         self._chk_skip_date.pack(side=tk.LEFT, padx=(10, 0))
 
         opts2_frame = ttk.Frame(options_frame)
@@ -206,7 +228,8 @@ class DateTab:
         self.dry_run_check.pack(side=tk.LEFT, padx=(0, 10))
         self._chk_skip_existing = ttk.Checkbutton(
             opts2_frame, text=_("跳过已有拍摄日期的文件"),
-            variable=self.skip_existing)
+            variable=self.skip_existing,
+            command=self._on_skip_option_change)
         self._chk_skip_existing.pack(side=tk.LEFT)
 
         btn_frame = ttk.Frame(self.frame)
@@ -335,25 +358,7 @@ class DateTab:
             self.selected_directory.set(folder)
 
     def _on_folder_drop(self, event):
-        import re as _re
-        raw = event.data.strip()
-        candidates = _re.findall(r'\{([^}]*)\}', raw)
-        if not candidates:
-            candidates = _re.findall(r'"([^"]*)"', raw)
-        if not candidates:
-            candidates = [raw.strip().strip('"\'')]
-        for p in candidates:
-            p = p.strip().strip('"\'')
-            if p.startswith('file://localhost/'):
-                p = p[17:]
-            elif p.startswith('file:///'):
-                p = p[8:]
-            elif p.startswith('file:'):
-                p = p[5:]
-            # file:// URI 中的空格/非 ASCII 是 percent 编码的（Linux/xdnd），
-            # 不解码会让合法路径被判为不存在而被静默忽略
-            import urllib.parse
-            p = urllib.parse.unquote(p)
+        for p in parse_dropped_paths(getattr(event, 'data', '')):
             if os.path.isdir(p):
                 self.selected_directory.set(p)
                 return
@@ -406,8 +411,24 @@ class DateTab:
             fi['_original_dt_cache'] = cache
         return cache[1]
 
-    def _refilter_files_for_mode(self):
+    def _on_skip_option_change(self):
+        """跳过选项变化时即时刷新预览状态（处理/扫描期间由禁用控件拦截）"""
+        if getattr(self, '_processing', False) or getattr(self, '_scanning', False):
+            return
+        if not self.files_to_process:
+            return
+        self._refilter_files_for_mode(preserve_processed=True)
+
+    def _refilter_files_for_mode(self, preserve_processed=False):
         mode = self.operation_mode.get()
+        skip_existing = self.skip_existing.get()
+        # 已实际处理完成/失败的文件在选项切换时保持原状态，
+        # 避免仅切换跳过选项就把"日期更改成功"等结果打回待处理。
+        # 试运行状态（DRY_RUN / DRY_RUN_DATE_CHANGED）不保留：它们只是预览，
+        # 选项变化后需按新选项重新判定（否则取消/勾选跳过已有日期后，
+        # 预览仍显示旧结果）。
+        preserve_statuses = (
+            FileStatus.DATE_CHANGED, FileStatus.RENAMED, FileStatus.FAILED)
         for fi in self.files_to_process:
             if not isinstance(fi, dict):
                 continue
@@ -417,6 +438,8 @@ class DateTab:
             if fi.get('manual_rename') or fi.get('manual_edit_date') or \
                     fi.get('status') in (FileStatus.MANUALLY_RENAMED, FileStatus.MANUALLY_EDITED):
                 continue
+            if preserve_processed and fi.get('status') in preserve_statuses:
+                continue
             path = fi.get('path', '')
             if not path:
                 continue
@@ -424,12 +447,8 @@ class DateTab:
             cached = fi.get('original_date')
             existing = self._cached_original_dt(fi) if cached else None
             if mode == "change_date":
-                if existing is not None and existing != datetime.min:
-                    fi['status'] = FileStatus.NO_DATE_NEEDED
-                elif fi.get('new_date'):
-                    fi['status'] = FileStatus.PENDING_DATE_CHANGE
-                else:
-                    fi['status'] = FileStatus.PARSE_FAILED
+                fi['status'] = _classify_change_date(
+                    existing, bool(fi.get('new_date')), skip_existing)
             else:
                 if self.skip_files_with_date.get() and parse_datetime_from_filename(str(path)):
                     fi['status'] = FileStatus.SKIPPED
@@ -863,6 +882,10 @@ class DateTab:
         if not folder:
             messagebox.showwarning(_("警告"), _("请先选择文件夹"))
             return
+        if not os.path.isdir(folder):
+            # 目录不存在/不可访问时直接拦截，避免 os.walk 空结果把列表清空
+            messagebox.showwarning(_("警告"), _("文件不存在: ") + folder)
+            return
         if getattr(self, '_scanning', False):
             return
         if getattr(self, '_processing', False):
@@ -880,13 +903,16 @@ class DateTab:
         self._set_ui_processing_state(True)
         scan_mode = self.operation_mode.get()
         scan_skip_with_date = self.skip_files_with_date.get()
+        scan_skip_existing = self.skip_existing.get()
         thread = threading.Thread(
-            target=self._scan_thread, args=(folder, scan_mode, scan_skip_with_date))
+            target=self._scan_thread,
+            args=(folder, scan_mode, scan_skip_with_date, scan_skip_existing))
         thread.daemon = True
         self.app.register_thread(thread)
         thread.start()
 
-    def _scan_thread(self, folder, scan_mode, scan_skip_with_date):
+    def _scan_thread(self, folder, scan_mode, scan_skip_with_date,
+                     scan_skip_existing=True):
         try:
             self.app.post_to_ui(lambda: self.status_var.set(_("正在扫描文件...")))
             self.app.post_to_ui(lambda: self.progress_var.set(0))
@@ -931,21 +957,30 @@ class DateTab:
                                 lambda c=count, t=total: self.status_var.set(
                                     _("正在扫描文件... ") + str(c) + "/" + str(t)))
 
-                def process_one(fp, mode=scan_mode, skip_with_date=scan_skip_with_date):
+                def process_one(fp, mode=scan_mode, skip_with_date=scan_skip_with_date,
+                                skip_existing=scan_skip_existing):
                     p = Path(fp)
                     parsed = parse_datetime_from_filename(p.name)
-                    # change_date 模式只依据 EXIF/QuickTime 日期判断，
-                    # 避免文件系统创建/修改时间兜底把无 EXIF 日期的文件误标为已有日期
-                    existing = get_existing_datetime(
-                        p, fallback_to_fs=(mode != "change_date"))
+                    # 先只取 EXIF/QuickTime 元数据日期（不带文件系统兜底），
+                    # 避免文件系统创建/修改时间把无 EXIF 日期的文件误标为已有日期
+                    existing = get_existing_datetime(p, fallback_to_fs=False)
+                    if existing is None and p.suffix.lower() not in PIE_SUPPORTED_EXTENSIONS:
+                        # 与处理阶段（date_processor.process_file）判定保持一致：
+                        # RAW(CR3/RAF 等非 TIFF 系)/MKV/AVI 等 exifread/QuickTime
+                        # 读不到日期的格式用 ExifTool 补读，避免预览与处理结果不一致
+                        existing = extract_media_datetime_exiftool(p)
                     if mode == "change_date":
-                        if existing and existing != datetime.min:
-                            status = FileStatus.NO_DATE_NEEDED
-                        elif parsed:
-                            status = FileStatus.PENDING_DATE_CHANGE
-                        else:
-                            status = FileStatus.PARSE_FAILED
+                        status = _classify_change_date(
+                            existing, parsed is not None, skip_existing)
                     else:
+                        if existing is None:
+                            # 重命名模式：无元数据日期时回退文件系统创建/修改时间
+                            existing = get_file_creation_datetime(p)
+                            if existing is None:
+                                try:
+                                    existing = datetime.fromtimestamp(p.stat().st_mtime)
+                                except (OSError, ValueError, OverflowError):
+                                    existing = None
                         if not existing or existing == datetime.min:
                             status = FileStatus.SKIPPED
                         elif skip_with_date and parsed:
@@ -1275,6 +1310,8 @@ class DateTab:
         self.app.post_to_ui(lambda: self.process_btn.config(state=state))
         self.app.post_to_ui(lambda: self.scan_btn.config(state=state))
         self.app.post_to_ui(lambda: self.dry_run_check.config(state=state))
+        self.app.post_to_ui(lambda: self._chk_skip_existing.config(state=state))
+        self.app.post_to_ui(lambda: self._chk_skip_date.config(state=state))
         # 处理期间禁用模式单选按钮，防止 _refilter_files_for_mode 与 worker 并发改写状态
         self.app.post_to_ui(lambda: self._rb_change_date.config(state=state))
         self.app.post_to_ui(lambda: self._rb_rename.config(state=state))
@@ -1331,7 +1368,12 @@ class DateTab:
                 fi['status'] = FileStatus.FAILED
                 fi['status_detail'] = msg
         else:
-            fi['status'] = FileStatus.DRY_RUN_DATE_CHANGED
+            # 试运行与实际执行保持一致：勾选"跳过已有拍摄日期"且文件已有日期时，
+            # 实际执行会被跳过（NO_DATE_NEEDED），试运行也不应显示为"将修改"
+            if skip_existing and fi.get('original_date'):
+                fi['status'] = FileStatus.NO_DATE_NEEDED
+            else:
+                fi['status'] = FileStatus.DRY_RUN_DATE_CHANGED
 
     def _process_single_file_rename(self, fi, dry_run, prefix_val, suffix_val):
         fp = fi['path']
@@ -1371,7 +1413,9 @@ class DateTab:
                             counter += 1
                         except OSError as e:
                             # 真实系统错误（权限/磁盘/跨分区等）：报出实际原因，
-                            # 不再误报为"目标文件已存在"
+                            # 不再误报为"目标文件已存在"；必须置 FAILED 才能计入
+                            # 失败并进入重试轮次（否则被归为跳过且状态仍待重命名）
+                            fi['status'] = FileStatus.FAILED
                             fi['status_detail'] = _("重命名失败: ") + str(e)
                             return
                     if renamed_to is None:
@@ -1620,6 +1664,9 @@ class DateTab:
                 if skipped_no_date:
                     self.app.post_to_ui(lambda: self.log_text.insert(tk.END,
                         _("跳过无法解析日期的文件") + "：" + str(len(skipped_no_date)) + _(" 个\n")))
+                if skipped_not_ready:
+                    self.app.post_to_ui(lambda: self.log_text.insert(tk.END,
+                        _("跳过状态不符的文件") + "：" + str(len(skipped_not_ready)) + _(" 个\n")))
                 self.app.post_to_ui(lambda: self.log_text.see(tk.END))
                 self.app.post_to_ui(lambda: self.progress_var.set(0))
                 self.app.post_to_ui(lambda: self.status_var.set(
@@ -1663,7 +1710,7 @@ class DateTab:
                     self.progress_var.set(100),
                     self.status_var.set(_("进度: ") + str(total) + "/" + str(total))
                 ))
-                self.app.post_to_ui(lambda s=success, f=failed, sk=len(skipped_already) + len(skipped_no_date): (
+                self.app.post_to_ui(lambda s=success, f=failed, sk=len(skipped_already) + len(skipped_no_date) + len(skipped_not_ready): (
                     self.status_var.set(_("进度: ") + str(s + f) + "/" + str(s + f) + _(" 成功: ") + str(s) + _(" 失败: ") + str(f) + _(" 跳过: ") + str(sk))
                 ))
             except Exception as e:

@@ -15,6 +15,7 @@
 
 import os
 import platform
+import re
 import struct
 import shutil
 import tempfile
@@ -203,7 +204,10 @@ class _StayOpenWorker:
                 if not line:
                     raise _PoolExecutionError(_("ExifTool 常驻进程意外退出"))
                 text = line.decode(enc, errors='replace')
-                if '{ready}' in text:
+                # 只有独占一行的 {ready} 才是命令结束标记：元数据值里可能
+                # 恰好包含 "{ready}" 子串（如描述/注释），用 in 判断会提前
+                # 截断 JSON 输出并使后续命令读取错位
+                if text.strip() == '{ready}':
                     break
                 out_parts.append(text)
             # 等待 stderr 守护线程排空本命令的输出：ExifTool 在打印
@@ -932,6 +936,59 @@ def get_exiftool_cached():
         return _exiftool_cache['available'], _exiftool_cache['path']
 
 
+def _parse_exiftool_json(text):
+    """解析 exiftool -j 输出，返回 dict 列表；非法/空输出返回 None"""
+    if not text:
+        return None
+    try:
+        data = json.loads(text)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(data, list):
+        return None
+    return [d for d in data if isinstance(d, dict)]
+
+
+def _run_exiftool_json(targets, timeout=30):
+    """用 exiftool -j -G -n 读取若干文件的元数据（只读）
+
+    优先走常驻进程池（免去每文件启动一次 perl 进程的开销，批量扫描
+    视频/RAW 时提速明显），池执行层故障时回退独立进程模式。
+    返回解析后的 dict 列表；ExifTool 不可用或输出不可解析时返回 None。
+    """
+    available, tool_path = get_exiftool_cached()
+    if not available:
+        return None
+    args = ['-j', '-G', '-n', *targets]
+    pool = None
+    try:
+        pool = _get_pool(tool_path)
+    except Exception:
+        log_exc()
+    if pool is not None:
+        try:
+            stdout_text, _stderr_text = pool.run(args, timeout=timeout)
+            _arm_pool_idle_close()
+            parsed = _parse_exiftool_json(stdout_text)
+            if parsed is not None:
+                return parsed
+            # 池输出不可解析：回退独立进程再试一次（与写入路径策略一致）
+        except _PoolExecutionError:
+            pass
+    try:
+        with _exiftool_semaphore:
+            r = subprocess.run([tool_path, *args],
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               text=True, timeout=timeout,
+                               startupinfo=get_startupinfo(), errors='replace')
+        if r.returncode != 0:
+            return None
+        return _parse_exiftool_json(r.stdout)
+    except Exception:
+        log_exc()
+        return None
+
+
 def _validate_location(location_info):
     """校验 GPS 写入坐标：必须为有限数值且在合法范围内
 
@@ -1095,9 +1152,12 @@ def _run_exiftool(args, file_path, strict=False, external_backup=None,
             pass
 
     restore_ok = False
-    # 记录原始创建时间：失败用备份恢复时 copy2 只带 mtime/atime，
-    # macOS/Windows 的创建时间会丢失，需手动补回
-    orig_crtime = _get_stat(file_path)[2] if os.path.isfile(file_path) else None
+    # 记录原始访问/修改/创建时间：ExifTool -P 只保留修改时间，创建时间在
+    # macOS 上会被新 inode 重置；rename 失败走 tmp 内容覆写（copy2）时连
+    # 修改时间也会变成当前时间。统一在 finally 里恢复三项时间，任何写入
+    # 路径（成功/挽救/备份回滚）都不依赖调用方兜底。
+    orig_times = _get_stat(file_path) if os.path.isfile(file_path) else None
+    orig_crtime = orig_times[2] if orig_times else None
     # 记录原始大小：恢复前校验备份完整性，避免用截断备份覆盖原文件
     orig_size = os.path.getsize(file_path) if os.path.isfile(file_path) else None
     try:
@@ -1151,6 +1211,13 @@ def _run_exiftool(args, file_path, strict=False, external_backup=None,
                 raise
         raise
     finally:
+        # 内容已成功写入（含 tmp 挽救）或已由备份还原：统一恢复文件时间戳，
+        # 避免出现「创建时间还是原值、修改时间变成操作时间」的中间状态。
+        if restore_ok and orig_times is not None and os.path.isfile(file_path):
+            try:
+                _restore_times(file_path, *orig_times)
+            except Exception:
+                log_exc()
         # 仅在成功或备份已被原样恢复时才删除备份；
         # 恢复失败时备份已复制为 .igt_backup_*，此处不应再删。
         # 外部传入的备份由调用方统一管理，此处不删除。
@@ -1253,11 +1320,14 @@ def _execute_exiftool(tool_path, args, file_path, overwrite_in_place=False):
     return run_independent()
 
 
-def _validate_exiftool_result(stdout_text, stderr_text, strict, file_path, tool_path, args):
+def _validate_exiftool_result(stdout_text, stderr_text, strict, file_path, tool_path, args,
+                              retry_command=None):
     """基于输出文本校验 ExifTool 写入结果
 
     常驻池模式没有进程级返回码，用输出文本等价判断：
     "Error" 出现在 stderr 视同原逻辑的 returncode != 0。
+    retry_command 不为 None 时，文件名编码错误重试用该回调执行
+    （供 sidecar 等非 -overwrite 写入路径使用，避免误写源文件）。
 
     Raises:
         Exception: 写入失败（含严格模式下的警告）
@@ -1277,9 +1347,12 @@ def _validate_exiftool_result(stdout_text, stderr_text, strict, file_path, tool_
                             950: 'Big5', 65001: 'UTF8'}.get(
                                 _system_codepage(), 'UTF8' if os.name != 'nt' else 'Latin1')
             try:
-                out2, err2 = _execute_exiftool(
-                    tool_path, ['-charset', 'filename=' + charset_name] + list(args),
-                    file_path)
+                if retry_command is not None:
+                    out2, err2 = retry_command(charset_name)
+                else:
+                    out2, err2 = _execute_exiftool(
+                        tool_path, ['-charset', 'filename=' + charset_name] + list(args),
+                        file_path)
             except Exception:
                 log_exc()
                 raise Exception((stderr or "").strip()[:500])
@@ -1341,26 +1414,56 @@ def update_raw_gps(file_path, location_info):
     _restore_times(file_path, orig_atime, orig_mtime, orig_crtime)
 
 
+def _sidecar_exists_nonempty(sidecar_path):
+    """sidecar 文件是否存在且非空"""
+    try:
+        return os.path.isfile(sidecar_path) and os.path.getsize(sidecar_path) > 0
+    except OSError:
+        return False
+
+
 def _run_exiftool_sidecar(args, src_file_path, sidecar_path):
     """使用 ExifTool 将 XMP 元数据写入 sidecar 文件（不修改源文件本体）
 
-    通过 -o sidecar 把 XMP 输出到独立 sidecar 文件，源 RAW 文件只读不写。
-    与 _run_exiftool 不同：这里源文件被当作"读取源"，产出是新 sidecar，
-    因此不涉及整文件重写、备份或时间戳恢复。
+    sidecar 不存在时用 -o 生成新的纯 XMP 文件；sidecar 已存在
+    （Lightroom/DxO 生成或此前写过 GPS）时就地更新其中的标签，
+    保留已有评级/关键字等元数据。与 _run_exiftool 不同：源 RAW 文件
+    只读不写，不涉及整文件重写、备份或时间戳恢复。
 
     Args:
         args: ExifTool 参数列表（需含 -XMP: 前缀的标签）
-        src_file_path: 源 RAW 文件（仅读取，作为 XMP 上下文来源）
+        src_file_path: 源 RAW 文件（仅读取，作为 XMP 上下文来源；新 sidecar
+            不再以它作为 -o 输入，避免复制无关的结构标签）
         sidecar_path: 输出的 sidecar 文件路径（<src>.xmp）
     """
     available, tool_path = get_exiftool_cached()
     if not available:
         raise Exception(_("ExifTool 不可用，无法处理此文件"))
 
-    # -o sidecar：输出到 sidecar 文件。注意：不能加 -xmp，否则 ExifTool
-    # 会因"无 writable tags"拒绝生成 sidecar（-xmp 会限制输出标签集合）。
-    # 直接用 -o 指定新文件路径即可让 ExifTool 把 XMP: 标签写入新 sidecar。
-    cmd_args = ['-o', sidecar_path, *args, src_file_path]
+    # sidecar 已存在：直接就地更新，保留已有元数据。
+    # 不能继续用 -o：ExifTool 对已存在的输出文件会报 "already exists" 拒绝写入
+    # （此前池路径漏校验导致该失败被静默吞掉，实际未写入任何 GPS）。
+    if os.path.isfile(sidecar_path):
+        if _sidecar_exists_nonempty(sidecar_path):
+            _run_exiftool(args, sidecar_path, strict=True)
+            return
+        # 0 字节残留 sidecar：-o 同样会因文件已存在拒绝写入，先清掉再重新生成
+        try:
+            os.remove(sidecar_path)
+        except OSError:
+            log_exc()
+
+    # sidecar 不存在：-o 生成新的纯 XMP sidecar。
+    # 不把源 RAW 作为输入文件：-o 会把源文件的 TIFF/EXIF 结构标签一并复制进
+    # sidecar（与 GPS 无关且污染 sidecar），清空 GPS 后也无法判断 sidecar
+    # 是否已无有效元数据。不传输入文件时 ExifTool 直接按参数创建 XMP。
+    cmd_args = ['-o', sidecar_path, *args]
+
+    def _sidecar_error(r):
+        return Exception(
+            _("ExifTool 写 sidecar 失败（退出码 ")
+            + str(r.returncode) + "): "
+            + ((r.stderr or "") + (r.stdout or "")).strip()[:400])
 
     def run_independent():
         with _exiftool_semaphore:
@@ -1368,12 +1471,28 @@ def _run_exiftool_sidecar(args, src_file_path, sidecar_path):
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                text=True, timeout=60, startupinfo=get_startupinfo(),
                                errors='replace')
-            if r.returncode != 0:
-                raise Exception(
-                    _("ExifTool 写 sidecar 失败（退出码 ")
-                    + str(r.returncode) + "): "
-                    + ((r.stderr or "") + (r.stdout or "")).strip()[:400])
-            return r.stdout, r.stderr
+        if r.returncode != 0:
+            raise _sidecar_error(r)
+        return r.stdout, r.stderr
+
+    def retry_with_charset(charset_name):
+        with _exiftool_semaphore:
+            r = subprocess.run(
+                [tool_path, '-charset', 'filename=' + charset_name, *cmd_args],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, timeout=60, startupinfo=get_startupinfo(),
+                errors='replace')
+        if r.returncode != 0:
+            raise _sidecar_error(r)
+        return r.stdout, r.stderr
+
+    def check_written():
+        # 兜底：ExifTool 输出无 Error 文本但 sidecar 实际未生成/为空（如输出
+        # 目录被并发删除）时同样判为失败，避免界面把文件计为「已更新」
+        if not _sidecar_exists_nonempty(sidecar_path):
+            raise Exception(
+                _("ExifTool 写 sidecar 失败（退出码 ") + "0): "
+                + _("未生成 sidecar 文件"))
 
     pool = None
     try:
@@ -1382,14 +1501,22 @@ def _run_exiftool_sidecar(args, src_file_path, sidecar_path):
         log_exc()
     if pool is not None:
         try:
-            result = pool.run(cmd_args, timeout=60)
+            stdout_text, stderr_text = pool.run(cmd_args, timeout=60)
             _arm_pool_idle_close()
-            return result
+            # 池模式没有进程级返回码，必须与独立进程一样做输出校验，
+            # 否则 ExifTool 的业务错误（目录不存在/无权限等）会被静默当成功
+            _validate_exiftool_result(stdout_text, stderr_text, True,
+                                      sidecar_path, tool_path, args,
+                                      retry_command=retry_with_charset)
+            check_written()
+            return
         except _PoolExecutionError:
             pass
     stdout_text, stderr_text = run_independent()
     _validate_exiftool_result(stdout_text, stderr_text, True,
-                              sidecar_path, tool_path, args)
+                              sidecar_path, tool_path, args,
+                              retry_command=retry_with_charset)
+    check_written()
 
 
 def _write_raw_gps_sidecar(file_path, lat, lon, alt):
@@ -1438,6 +1565,8 @@ def update_video_gps(file_path, location_info):
     # 尝试五种不同的写入方法，支持不同视频格式的元数据容器。
     # 只有 lat/lon 参与容器探测；高度单独用 XMP 组补写（见下），
     # 因为 Keys/QuickTime/UserData 组大多不支持 GPSAltitude。
+    # 注意：XMP 坐标本身是带符号值，不存在 XMP:GPSLatitudeRef/GPSLongitudeRef
+    # 标签（ExifTool 报不可写），不能写入这两个 Ref 参数。
     methods = [
         [f'-Keys:GPSCoordinates={lat},{lon}',
          f'-Keys:GPSLatitude={lat}',
@@ -1446,9 +1575,7 @@ def update_video_gps(file_path, location_info):
          f'-QuickTime:GPSLatitude={lat}',
          f'-QuickTime:GPSLongitude={lon}'],
         [f'-XMP:GPSLatitude={lat}',
-         f'-XMP:GPSLongitude={lon}',
-         f'-XMP:GPSLatitudeRef={"N" if lat >= 0 else "S"}',
-         f'-XMP:GPSLongitudeRef={"E" if lon >= 0 else "W"}'],
+         f'-XMP:GPSLongitude={lon}'],
         [f'-UserData:GPSCoordinates={lat},{lon}',
          f'-UserData:GPSLatitude={lat}',
          f'-UserData:GPSLongitude={lon}'],
@@ -1523,9 +1650,7 @@ def update_audio_gps(file_path, location_info):
     orig_atime, orig_mtime, orig_crtime = _get_stat(file_path)
     methods = [
         [f'-XMP:GPSLatitude={lat}',
-         f'-XMP:GPSLongitude={lon}',
-         f'-XMP:GPSLatitudeRef={"N" if lat >= 0 else "S"}',
-         f'-XMP:GPSLongitudeRef={"E" if lon >= 0 else "W"}'],
+         f'-XMP:GPSLongitude={lon}'],
         [f'-GPSLatitude={lat}',
          f'-GPSLongitude={lon}',
          f'-GPSLatitudeRef={"N" if lat >= 0 else "S"}',
@@ -1575,12 +1700,58 @@ def update_audio_gps(file_path, location_info):
 
 
 
+def _has_gps_tag_key(key):
+    """标签键名是否属于 GPS 相关标签（跨组判断，如 EXIF:GPSLatitude）"""
+    return 'GPS' in key
+
+
+def _file_has_gps_tags(file_path):
+    """判断文件是否含 GPS 标签
+
+    读取失败或 ExifTool 不可用时保守返回 True，让调用方走原写入路径
+    （由写入路径给出明确错误），避免静默跳过清理。
+    """
+    md_list = _run_exiftool_json([file_path])
+    if not md_list:
+        return True
+    md = md_list[0]
+    if 'Error' in md:
+        return True
+    return any(_has_gps_tag_key(k) for k in md)
+
+
+def _clear_sidecar_gps(sidecar):
+    """清除 RAW sidecar 中的 GPS 标签，保留其它元数据
+
+    只清 GPS 标签（-XMP:GPS*=），不再整文件删除 sidecar，避免丢失
+    Lightroom/DxO 写入的评级、关键字等元数据；仅当清完 GPS 后 sidecar
+    已无任何有效元数据时才删除该文件。
+    """
+    _run_exiftool(['-XMP:GPS*='], sidecar)
+    md_list = _run_exiftool_json([sidecar])
+    if not md_list:
+        # 无法确认是否还有其它元数据：保留 sidecar 更安全
+        return
+    for md in md_list:
+        for key in md:
+            if key.startswith(('SourceFile', 'ExifTool:', 'System:', 'File:',
+                               'Composite:', 'XMP:XMPToolkit')):
+                continue
+            return  # 仍有其它元数据，保留 sidecar
+    try:
+        os.remove(sidecar)
+    except OSError:
+        log_exc()
+
+
 @_synchronized_file
 def remove_gps_info(file_path):
     """从文件中移除所有 GPS 信息
 
     根据文件类型选择移除方法：
-      - RAW/视频/音频：使用 ExifTool 清除所有 GPS 相关标签
+      - RAW：本体含 GPS 时用 ExifTool 就地清除（overwrite_in_place），
+        并清除 <file>.xmp sidecar 中的 GPS 标签（保留其它元数据）
+      - 视频/音频：使用 ExifTool 清除所有 GPS 相关标签
       - 图像：使用 piexif 清空 GPS IFD 数据
 
     Args:
@@ -1589,17 +1760,20 @@ def remove_gps_info(file_path):
     orig_atime, orig_mtime, orig_crtime = _get_stat(file_path)
     ext = os.path.splitext(file_path)[1].lower()
 
-    if ext in RAW_EXTENSIONS or ext in VIDEO_EXTENSIONS or ext in AUDIO_EXTENSIONS:
-        _run_exiftool(['-GPS*=', '-XMP:GPS*='], file_path)
+    if ext in RAW_EXTENSIONS:
+        # RAW 本体：仅当本体确实含 GPS 标签时才改写（避免无谓重写 RAW）；
+        # 用 overwrite_in_place=True（复制覆盖）尽量保留文件结构与属性，
+        # 避免 -overwrite_original 整文件重写导致相机读不回
+        if _file_has_gps_tags(file_path):
+            _run_exiftool(['-GPS*=', '-XMP:GPS*='], file_path,
+                          overwrite_in_place=True)
         # RAW 的 GPS 可能写入在 <file>.xmp sidecar（无论当前写入方式，
-        # 历史 sidecar 都应一并删除，否则清除不彻底）
-        if ext in RAW_EXTENSIONS:
-            sidecar = file_path + '.xmp'
-            if os.path.isfile(sidecar):
-                try:
-                    os.remove(sidecar)
-                except OSError:
-                    log_exc()
+        # 历史 sidecar 都应一并清除 GPS）：只清 GPS 标签，保留其它元数据
+        sidecar = file_path + '.xmp'
+        if os.path.isfile(sidecar):
+            _clear_sidecar_gps(sidecar)
+    elif ext in VIDEO_EXTENSIONS or ext in AUDIO_EXTENSIONS:
+        _run_exiftool(['-GPS*=', '-XMP:GPS*='], file_path)
     else:
         try:
             temp_path = _piexif_temp_path(file_path, ext)
@@ -1924,17 +2098,31 @@ def extract_pil_gps(file_path):
     return None, None, None
 
 
+def _is_tiff_based_file(file_path):
+    """判断文件是否为 TIFF 系容器（头两字节 II/MM）
+
+    exifread/PIL 只能解析 TIFF/JPEG/PNG/WebP/HEIC；TIFF 系 RAW（NEF/CR2/
+    ARW/DNG/ORF/RW2 等）可被 exifread 解析，非 TIFF 系（CR3/RAF/X3F/MRW/
+    R3D 等）无法解析，只能靠 ExifTool 读取本体元数据。
+    """
+    try:
+        with open(file_path, 'rb') as f:
+            return f.read(2) in (b'II', b'MM')
+    except OSError:
+        return False
+
+
 def extract_raw_gps_with_exiftool(file_path):
-    """使用 ExifTool 从 RAW 文件的 XMP sidecar 提取 GPS
+    """使用 ExifTool 从 RAW 文件本体或 XMP sidecar 提取 GPS
 
     RAW 若采用 XMP sidecar 方式写过，GPS 存在 <file>.xmp 中且 RAW 本体
-    不变。ExifTool 默认不会在读取 RAW 时自动合并旁边的 sidecar，因此这里
-    直接读 sidecar 文件本身（几 KB，远快于读整个 RAW）。
+    不变。优先读 sidecar（几 KB，远快于读整个 RAW）；非 TIFF 系 RAW
+    （CR3/RAF/X3F 等）exifread 无法解析本体，仍需读本体（直接写入模式
+    或相机自带 GPS）。
 
-    性能：本函数仅在「exifread + PIL 都读不到本体 GPS」时被扫描器调用，
-    此时若 sidecar 也不存在，则既无 sidecar GPS、本体 GPS 也已被确认没有，
-    直接返回 None（避免为每个无 GPS 的 RAW 启动一次 ExifTool 子进程）。
-    仅当 sidecar 存在时才启动 ExifTool 读它。
+    性能：TIFF 系 RAW（exifread 已确认本体读不到 GPS）且 sidecar 不存在
+    时直接返回 None，避免为每个无 GPS 的 RAW 启动 ExifTool。只读调用走
+    常驻进程池，省去每文件启动一次 perl 进程的开销。
 
     Args:
         file_path: RAW 文件路径
@@ -1942,79 +2130,66 @@ def extract_raw_gps_with_exiftool(file_path):
     Returns:
         tuple: (纬度, 经度, 高度)，失败返回 (None, None, None)
     """
-    # 短路：sidecar 不存在时，本体 GPS 已被上层确认读不到，无需再启动 ExifTool
     sidecar = file_path + '.xmp'
-    if not os.path.isfile(sidecar):
+    has_sidecar = os.path.isfile(sidecar)
+    tiff_based = _is_tiff_based_file(file_path)
+    # 短路：本体为 TIFF 系（exifread 已确认读不到 GPS）且无 sidecar；
+    # 非 TIFF 系 RAW 的 GPS 只能由 ExifTool 读取，不能短路
+    if not has_sidecar and tiff_based:
         return None, None, None
 
-    available, tool_path = get_exiftool_cached()
-    if not available:
+    targets = []
+    if has_sidecar:
+        targets.append(sidecar)
+    if not tiff_based:
+        targets.append(file_path)
+    md_list = _run_exiftool_json(targets)
+    if not md_list:
         return None, None, None
 
-    targets = [sidecar]
-
-    try:
-        with _exiftool_semaphore:
-            r = subprocess.run([tool_path, '-j', '-G', '-n', *targets],
-                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                               text=True, timeout=30, startupinfo=get_startupinfo(),
-                               errors='replace')
-        if r.returncode != 0:
-            return None, None, None
-        try:
-            md_list = json.loads(r.stdout)
-        except (ValueError, TypeError):
-            return None, None, None
-        if not isinstance(md_list, list) or not md_list:
-            return None, None, None
-        lat = lon = alt = None
-        # 遍历所有返回对象（可能含 sidecar 与 RAW 本体两条），
-        # 取第一个能解析出经纬度的对象
-        for md in md_list:
-            if not isinstance(md, dict):
+    lat = lon = alt = None
+    # 遍历所有返回对象（可能含 sidecar 与 RAW 本体两条），
+    # 取第一个能解析出经纬度的对象
+    for md in md_list:
+        if lat is not None and lon is not None:
+            break
+        if 'Composite:GPSLatitude' in md and 'Composite:GPSLongitude' in md:
+            try:
+                lat = float(md['Composite:GPSLatitude'])
+                lon = float(md['Composite:GPSLongitude'])
+            except Exception:
+                log_exc()
                 continue
-            if lat is not None and lon is not None:
-                break
-            if 'Composite:GPSLatitude' in md and 'Composite:GPSLongitude' in md:
-                try:
-                    lat = float(md['Composite:GPSLatitude'])
-                    lon = float(md['Composite:GPSLongitude'])
-                except Exception:
-                    log_exc()
-                    continue
-            elif 'XMP:GPSLatitude' in md and 'XMP:GPSLongitude' in md:
-                try:
-                    lat = float(md['XMP:GPSLatitude'])
-                    lon = float(md['XMP:GPSLongitude'])
-                except Exception:
-                    log_exc()
-                    continue
-            elif 'EXIF:GPSLatitude' in md and 'EXIF:GPSLongitude' in md:
-                try:
-                    lat = float(md['EXIF:GPSLatitude'])
-                    lon = float(md['EXIF:GPSLongitude'])
-                except Exception:
-                    log_exc()
-                    continue
-            if 'Composite:GPSAltitude' in md:
-                try:
-                    alt = float(md['Composite:GPSAltitude'])
-                except Exception:
-                    log_exc()
-            elif 'XMP:GPSAltitude' in md:
-                try:
-                    alt = float(md['XMP:GPSAltitude'])
-                except Exception:
-                    log_exc()
-            elif 'EXIF:GPSAltitude' in md:
-                try:
-                    alt = float(md['EXIF:GPSAltitude'])
-                except Exception:
-                    log_exc()
-        return lat, lon, alt
-    except Exception:
-        log_exc()
-        return None, None, None
+        elif 'XMP:GPSLatitude' in md and 'XMP:GPSLongitude' in md:
+            try:
+                lat = float(md['XMP:GPSLatitude'])
+                lon = float(md['XMP:GPSLongitude'])
+            except Exception:
+                log_exc()
+                continue
+        elif 'EXIF:GPSLatitude' in md and 'EXIF:GPSLongitude' in md:
+            try:
+                lat = float(md['EXIF:GPSLatitude'])
+                lon = float(md['EXIF:GPSLongitude'])
+            except Exception:
+                log_exc()
+                continue
+        if 'Composite:GPSAltitude' in md:
+            try:
+                alt = float(md['Composite:GPSAltitude'])
+            except Exception:
+                log_exc()
+        elif 'XMP:GPSAltitude' in md:
+            try:
+                alt = float(md['XMP:GPSAltitude'])
+            except Exception:
+                log_exc()
+        elif 'EXIF:GPSAltitude' in md:
+            try:
+                alt = float(md['EXIF:GPSAltitude'])
+            except Exception:
+                log_exc()
+    return lat, lon, alt
 
 
 _DATE_TAG_KEYS = (
@@ -2032,6 +2207,7 @@ def extract_media_datetime_exiftool(file_path):
     exifread/QuickTime 二进制解析覆盖不了 RAW、HEIC、WebP、MKV/AVI 等
     容器；「跳过已有日期」等需要准确判断文件是否已有拍摄日期的场景
     必须依赖 ExifTool 读取，否则会把已有日期的文件误判为无日期而覆盖。
+    只读调用走常驻进程池，避免每文件启动一次 perl 进程。
 
     Args:
         file_path: 文件路径
@@ -2039,21 +2215,11 @@ def extract_media_datetime_exiftool(file_path):
     Returns:
         datetime or None: 读取失败或 ExifTool 不可用时返回 None
     """
-    available, tool_path = get_exiftool_cached()
-    if not available:
+    md_list = _run_exiftool_json([file_path])
+    if not md_list:
         return None
+    md = md_list[0]
     try:
-        with _exiftool_semaphore:
-            r = subprocess.run([tool_path, '-j', '-G', '-n', file_path],
-                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                               text=True, timeout=30, startupinfo=get_startupinfo(),
-                               errors='replace')
-        if r.returncode != 0:
-            return None
-        md_list = json.loads(r.stdout)
-        if not isinstance(md_list, list) or not md_list or not isinstance(md_list[0], dict):
-            return None
-        md = md_list[0]
         for key in _DATE_TAG_KEYS:
             if key in md and md[key]:
                 parsed, had_tz = _parse_video_time_detailed(str(md[key]))
@@ -2064,9 +2230,36 @@ def extract_media_datetime_exiftool(file_path):
                         utc_dt = parsed.replace(tzinfo=timezone.utc)
                         parsed = utc_dt.astimezone().replace(tzinfo=None)
                     return parsed
-    except (ValueError, TypeError, OSError, subprocess.SubprocessError):
+    except (ValueError, TypeError, OSError):
         log_exc()
     return None
+
+
+def _parse_gps_coordinates(value):
+    """解析 QuickTime/Keys/UserData 的 GPSCoordinates 值，返回 (lat, lon)
+
+    兼容逗号/空格分隔：ExifTool -n 输出为空格分隔（如 "39.9 116.4"），
+    部分容器/旧版本输出为逗号分隔（如 "39.9,116.4"）；第三段为高度，忽略。
+    无分隔符的 ISO 6709 紧凑格式（如 "+39.9000+116.4000+050.000/"）也能解析。
+    解析失败返回 (None, None)。
+    """
+    if value is None:
+        return None, None
+    if isinstance(value, (list, tuple)):
+        parts = list(value)
+    else:
+        text = str(value).strip()
+        parts = [p for p in re.split(r'[,\s]+', text) if p]
+        if len(parts) < 2:
+            iso = re.findall(r'[+-]\d+(?:\.\d+)?', text)
+            if len(iso) >= 2:
+                parts = iso
+    try:
+        if len(parts) >= 2:
+            return float(parts[0]), float(parts[1])
+    except (TypeError, ValueError):
+        log_exc()
+    return None, None
 
 
 def extract_video_gps_with_exiftool(file_path):
@@ -2074,6 +2267,7 @@ def extract_video_gps_with_exiftool(file_path):
 
     ExifTool 以 JSON 格式输出所有元数据，从中提取 GPS 坐标和创建时间。
     尝试多种可能的标签路径（QuickTime、XMP、Keys、UserData 等）。
+    只读调用走常驻进程池，避免每帧/每文件启动一次 perl 进程。
 
     Args:
         file_path: 视频文件路径
@@ -2081,28 +2275,11 @@ def extract_video_gps_with_exiftool(file_path):
     Returns:
         tuple: (纬度, 经度, 高度, 时间)，失败返回 (None, None, None, None)
     """
-    available, tool_path = get_exiftool_cached()
-    if not available:
+    md_list = _run_exiftool_json([file_path])
+    if not md_list:
         return None, None, None, None
 
-    tool = tool_path
-    cmd = [tool, '-j', '-G', '-n', file_path]
-
     try:
-        with _exiftool_semaphore:
-            r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              text=True, timeout=30, startupinfo=get_startupinfo(),
-                              errors='replace')
-        if r.returncode != 0:
-            return None, None, None, None
-
-        try:
-            md_list = json.loads(r.stdout)
-        except (ValueError, TypeError):
-            # 空输出/非 JSON 输出（如损坏视频）→ 无法提取，返回 None 而非崩溃
-            return None, None, None, None
-        if not isinstance(md_list, list) or not md_list or not isinstance(md_list[0], dict):
-            return None, None, None, None
         md = md_list[0]
         lat = lon = alt = None
         video_time = None
@@ -2134,44 +2311,29 @@ def extract_video_gps_with_exiftool(file_path):
                 lon = float(md['Composite:GPSLongitude'])
             except Exception:
                 log_exc()
-        elif 'QuickTime:GPSCoordinates' in md:
-            try:
-                c = md['QuickTime:GPSCoordinates'].split(',')
-                if len(c) >= 2:
-                    lat, lon = float(c[0]), float(c[1])
-            except Exception:
-                log_exc()
-        elif 'XMP:GPSLatitude' in md and 'XMP:GPSLongitude' in md:
+        if lat is None and 'QuickTime:GPSCoordinates' in md:
+            lat, lon = _parse_gps_coordinates(md['QuickTime:GPSCoordinates'])
+        if lat is None and 'XMP:GPSLatitude' in md and 'XMP:GPSLongitude' in md:
             try:
                 lat, lon = float(md['XMP:GPSLatitude']), float(md['XMP:GPSLongitude'])
             except Exception:
                 log_exc()
-        elif 'Keys:GPSCoordinates' in md:
-            try:
-                c = md['Keys:GPSCoordinates'].split(',')
-                if len(c) >= 2:
-                    lat, lon = float(c[0]), float(c[1])
-            except Exception:
-                log_exc()
-        elif 'UserData:GPSCoordinates' in md:
-            try:
-                c = md['UserData:GPSCoordinates'].split(',')
-                if len(c) >= 2:
-                    lat, lon = float(c[0]), float(c[1])
-            except Exception:
-                log_exc()
+        if lat is None and 'Keys:GPSCoordinates' in md:
+            lat, lon = _parse_gps_coordinates(md['Keys:GPSCoordinates'])
+        if lat is None and 'UserData:GPSCoordinates' in md:
+            lat, lon = _parse_gps_coordinates(md['UserData:GPSCoordinates'])
 
         if 'Composite:GPSAltitude' in md:
             try:
                 alt = float(md['Composite:GPSAltitude'])
             except Exception:
                 log_exc()
-        elif 'XMP:GPSAltitude' in md:
+        if alt is None and 'XMP:GPSAltitude' in md:
             try:
                 alt = float(md['XMP:GPSAltitude'])
             except Exception:
                 log_exc()
-        elif 'QuickTime:GPSAltitude' in md:
+        if alt is None and 'QuickTime:GPSAltitude' in md:
             try:
                 alt = float(md['QuickTime:GPSAltitude'])
             except Exception:

@@ -5,11 +5,64 @@
 """
 
 import os
+import re
 import sys
 import platform
 import subprocess
+import urllib.parse
 from utils.i18n import _
 from utils.logging_utils import log_exc
+
+
+def parse_dropped_paths(data):
+    """把 Tk 拖放事件数据解析为本地路径列表
+
+    tkdnd 的 DND_FILES 数据在不同平台格式不同：
+      - macOS/Windows 常见 `{/路径 含空格}` 或 `C:\\路径` 列表；
+      - Linux/xdnd 可能是 `file:///路径%20带空格`（percent 编码）URI，
+        或 `{file://localhost/...}` 形式；
+      - 普通路径含字面 `%` 字符时不能做 percent 解码。
+
+    返回解码后的路径字符串列表（保持原顺序），调用方按需判断
+    `os.path.isdir`/`os.path.exists`。
+
+    Args:
+        data: event.data 字符串
+
+    Returns:
+        list[str]: 路径列表
+    """
+    raw = (data or '').strip()
+    if not raw:
+        return []
+    candidates = re.findall(r'\{([^}]*)\}', raw)
+    if not candidates:
+        candidates = re.findall(r'"([^"]*)"', raw)
+    if not candidates:
+        candidates = [raw.strip().strip('"\'')]
+
+    paths = []
+    for item in candidates:
+        p = item.strip().strip('"\'')
+        if not p:
+            continue
+        if p.lower().startswith('file:'):
+            try:
+                parsed = urllib.parse.urlparse(p)
+                path = urllib.parse.unquote(parsed.path)
+                netloc = parsed.netloc
+                if netloc and netloc.lower() != 'localhost':
+                    # UNC 路径（file://server/share/...）
+                    path = '//' + netloc + path
+                elif os.name == 'nt' and re.match(r'^/[A-Za-z]:', path):
+                    # Windows 盘符 URI：file:///C:/... → C:/...
+                    path = path[1:]
+                if path:
+                    p = path
+            except Exception:
+                pass
+        paths.append(p)
+    return paths
 
 
 def _thread_is_alive(t):

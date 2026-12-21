@@ -227,12 +227,18 @@ def generate_statistics(a_list, b_list, gps_data,
     if gps_data:
         stats += "\n" + _("GPX轨迹数据统计:") + "\n"
         stats += INDENT + _("轨迹点总数: ") + str(len(gps_data)) + "\n"
-        times = [to_local_naive(_get_val(p, 'datetime')) for p in gps_data if _get_val(p, 'datetime')]
+        times = []
+        for p in gps_data:
+            t = to_local_naive(_get_val(p, 'datetime'))
+            # 排除清空日期后的哨兵值 datetime.min（0001-01-01），
+            # 否则时间跨度/时长会显示为 0001 年
+            if t is not None and t != datetime.min:
+                times.append(t)
         if times:
             min_t, max_t = min(times), max(times)
             stats += INDENT + _("时间跨度: ") + min_t.strftime('%Y-%m-%d %H:%M:%S') + _(" 到 ") + max_t.strftime('%Y-%m-%d %H:%M:%S') + "\n"
             duration = max_t - min_t
-            stats += INDENT + _("时间跨度: ") + str(duration.days) + _(" 天 ") + str(duration.seconds // 3600) + _(" 小时 ") + str((duration.seconds % 3600) // 60) + _(" 分钟") + "\n"
+            stats += INDENT + _("时长: ") + str(duration.days) + _(" 天 ") + str(duration.seconds // 3600) + _(" 小时 ") + str((duration.seconds % 3600) // 60) + _(" 分钟") + "\n"
 
     all_items = a_list + b_list
 
@@ -255,7 +261,11 @@ def generate_statistics(a_list, b_list, gps_data,
             alts.append(alt)
         dt = _get_val(item, 'dt')
         if dt:
-            with_time.append(to_local_naive(dt))
+            dt = to_local_naive(dt)
+            # 清空拍摄日期后的哨兵值（datetime.min）不计入"有时间信息"，
+            # 避免"最早时间"输出 0001-01-01
+            if dt is not None and dt != datetime.min:
+                with_time.append(dt)
         total_size += _get_val(item, 'file_size') or 0
 
     for ext, count in sorted(file_types.items()):

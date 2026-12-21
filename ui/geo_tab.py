@@ -4,7 +4,6 @@ import tkinter as tk
 from tkinter import ttk, filedialog
 from ui import custom_msgbox as messagebox
 import os
-import platform as _platform
 import threading
 import urllib.parse
 import json
@@ -19,8 +18,8 @@ from services.export_service import (
 )
 from utils.i18n import _
 from utils.logging_utils import log_exc
-from utils.platform_utils import _thread_is_alive
-from utils.exif_utils import get_raw_write_sidecar, set_raw_write_sidecar
+from utils.platform_utils import _thread_is_alive, parse_dropped_paths
+from utils.exif_utils import set_raw_write_sidecar
 try:
     from tkinterdnd2 import DND_FILES
 except ImportError:
@@ -52,6 +51,21 @@ def _save_raw_write_mode(sidecar):
             json.dump({'sidecar': bool(sidecar)}, f)
     except Exception:
         pass
+
+
+def _location_map_label(file_info):
+    """地图标注文字：优先使用具体文件名，取不到时回退到通用名称"""
+    def _pick(key):
+        if isinstance(file_info, dict):
+            return file_info.get(key)
+        return getattr(file_info, key, None)
+
+    name = _pick('filename') or _pick('name') or _pick('source_file')
+    if not name:
+        path = _pick('path')
+        if path:
+            name = os.path.basename(path)
+    return str(name) if name else _("图像拍摄位置")
 
 
 class GeoTab:
@@ -263,24 +277,7 @@ class GeoTab:
             self.geo_selected_directory.set(folder)
 
     def _on_folder_drop(self, event):
-        import re as _re
-        raw = event.data.strip()
-        candidates = _re.findall(r'\{([^}]*)\}', raw)
-        if not candidates:
-            candidates = _re.findall(r'"([^"]*)"', raw)
-        if not candidates:
-            candidates = [raw.strip().strip('"\'')]
-        for p in candidates:
-            p = p.strip().strip('"\'')
-            if p.startswith('file://localhost/'):
-                p = p[17:]
-            elif p.startswith('file:///'):
-                p = p[8:]
-            elif p.startswith('file:'):
-                p = p[5:]
-            # file:// URI 中的空格/非 ASCII 是 percent 编码的（Linux/xdnd），
-            # 不解码会让合法路径被判为不存在而被静默忽略
-            p = urllib.parse.unquote(p)
+        for p in parse_dropped_paths(getattr(event, 'data', '')):
             if os.path.isdir(p):
                 self.geo_selected_directory.set(p)
                 return
@@ -297,6 +294,9 @@ class GeoTab:
         self.process_btn.config(state=state)
         self._btn_show.config(state=state)
         self._btn_export.config(state=state)
+        # 处理期间禁用 RAW 写入方式下拉框：切换会让同一批次混用
+        # sidecar/直接写入两种策略，导致部分 RAW 写入方式与预期不符
+        self._raw_write_combo.config(state="disabled" if processing else "readonly")
         if processing:
             return
         # 只清除"自己"的线程状态，避免旧线程的结束回调误清新线程状态。
@@ -334,6 +334,11 @@ class GeoTab:
         folder = self.geo_selected_directory.get()
         if not folder:
             messagebox.showwarning(_("提示"), _("请先选择一个文件夹"))
+            return
+        if not os.path.isdir(folder):
+            # 目录不存在/不可访问时直接拦截：避免扫描返回空结果后
+            # 在 extract_image_info 里把已提取的旧数据静默清空
+            messagebox.showwarning(_("提示"), _("文件不存在: ") + folder)
             return
         # 全局互斥：日期页等其它任务进行中时禁止启动
         if not self.app.acquire_processing():
@@ -433,6 +438,10 @@ class GeoTab:
         return funcs.get(msg_type, messagebox.showinfo)(title, message, parent=parent)
 
     def extract_image_info(self, folder, only_wpd=False):
+        if not os.path.isdir(folder):
+            self.root_after(lambda f=folder: self.show_messagebox(
+                "warning", _("警告"), _("文件不存在: ") + str(f)))
+            return
         self.root_after(lambda: self.result_text.config(state='normal'))
         self.root_after(lambda: self.result_text.insert(tk.END, "\n" + _("提取信息中...") + "\n"))
         self.root_after(lambda: self.result_text.see(tk.END))
@@ -630,29 +639,28 @@ class GeoTab:
             return
         import webbrowser
         from config import AMAP_URL, BMAP_URL, TMAP_URL, APPLE_MAPS_URL
+        from utils.coord_utils import wgs84_to_gcj02, wgs84_to_bd09
         lat, lon = file_info.latitude, file_info.longitude
-        system = _platform.system()
-        map_label = urllib.parse.quote(_("图像拍摄位置"))
+        # 照片 EXIF 坐标为 WGS84；高德/腾讯/Apple 地图（中国大陆）使用 GCJ-02，
+        # 百度地图使用 BD-09。海外及港澳台坐标转换函数会原样返回。
+        gcj_lat, gcj_lon = wgs84_to_gcj02(lat, lon)
+        bd_lat, bd_lon = wgs84_to_bd09(lat, lon)
+        map_label = urllib.parse.quote(_location_map_label(file_info))
 
-        if system == "Windows":
-            urls = [
-                APPLE_MAPS_URL.format(lat=lat, lon=lon),
-                AMAP_URL.format(lon=lon, lat=lat, name=map_label),
-                BMAP_URL.format(lat=lat, lon=lon, name=map_label),
-                TMAP_URL.format(lat=lat, lon=lon, name=map_label),
-            ]
-        elif system == "Darwin":
-            urls = [
-                APPLE_MAPS_URL.format(lat=lat, lon=lon),
-                AMAP_URL.format(lon=lon, lat=lat, name=map_label),
-                BMAP_URL.format(lat=lat, lon=lon, name=map_label),
-            ]
-        else:
-            urls = [
-                APPLE_MAPS_URL.format(lat=lat, lon=lon),
-                AMAP_URL.format(lon=lon, lat=lat, name=map_label),
-                BMAP_URL.format(lat=lat, lon=lon, name=map_label),
-            ]
+        # 以原程序 Windows 下的网站与顺序为准，Windows / macOS 保持完全一致：
+        # Apple 地图 → 高德地图 → 百度地图 → 腾讯地图 → OpenStreetMap
+        # （照片 EXIF 坐标为 WGS84；Apple / 高德 / 腾讯按 GCJ-02 传参，
+        # 百度按 BD-09 传参，OSM 使用原始 WGS84；标注文字均使用文件名）
+        apple_url = APPLE_MAPS_URL.format(lat=gcj_lat, lon=gcj_lon, name=map_label)
+        amap_url = AMAP_URL.format(lon=gcj_lon, lat=gcj_lat, name=map_label)
+        bmap_url = BMAP_URL.format(lat=bd_lat, lon=bd_lon, name=map_label)
+        urls = [
+            apple_url,
+            amap_url,
+            bmap_url,
+            TMAP_URL.format(lat=gcj_lat, lon=gcj_lon, name=map_label),
+        ]
+        # OpenStreetMap 使用原始 WGS84 坐标，无需转换
         urls.append(f"https://www.openstreetmap.org/?mlat={lat}&mlon={lon}#map=15/{lat}/{lon}")
 
         for url in urls:

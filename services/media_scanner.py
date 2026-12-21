@@ -129,18 +129,19 @@ def scan_folder(folder_path, progress_callback=None, only_process_with_date=Fals
             done += 1
             try:
                 info = fut.result()
+                # 如果设置了只处理有日期的文件，跳过无日期的
+                if only_process_with_date and info.dt is None:
+                    skipped_count += 1
+                # 根据是否有 GPS 信息分类
+                elif info.latitude is not None and info.longitude is not None:
+                    a_list.append(info)
+                else:
+                    b_list.append(info)
             except Exception:
                 log_exc()
-                continue
-            # 如果设置了只处理有日期的文件，跳过无日期的
-            if only_process_with_date and info.dt is None:
-                skipped_count += 1
-                continue
-            # 根据是否有 GPS 信息分类
-            if info.latitude is not None and info.longitude is not None:
-                a_list.append(info)
-            else:
-                b_list.append(info)
+            # 无论正常处理、跳过还是提取异常，都要推进进度/日志回调：
+            # 旧实现跳过/异常分支提前 continue，末尾连续跳过时进度条会停在
+            # <100%（例如最后 9 个文件被跳过），日志也不刷新
             pct = int(done / total * 100)
             if progress_callback and (done % 10 == 0 or done == total):
                 progress_callback(pct)
