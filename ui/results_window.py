@@ -551,6 +551,20 @@ class ResultsWindow:
             self.progress_bar['value'] = 25
             pulse_progress(self.window, self.progress_bar, self.progress_label,
                            _("已将 ") + str(success) + _(" 个文件移至回收站"))
+            # 失败时给出具体原因：此前仅显示成功数，失败文件留在列表里
+            # 却没有提示，容易被误认为「删除没生效」
+            if failed:
+                try:
+                    lines = [str(p) + " - " + str(err) for p, err in failed[:10]]
+                    if len(failed) > 10:
+                        lines.append("...")
+                    messagebox.showwarning(
+                        _("警告"),
+                        _("已将 ") + str(success) + _(" 个文件移至回收站") + "\n\n"
+                        + _("失败: ") + "\n".join(lines),
+                        parent=self.window)
+                except Exception:
+                    log_exc()
         finally:
             self.app.release_processing()
 

@@ -14,7 +14,7 @@ icon_dir = os.path.join(app_dir, 'icons')
 exiftool_dir = os.path.join(app_dir, 'exiftool')
 
 # 从 __init__.py 动态读取版本号，避免发版时遗漏同步 spec 里的版本号
-_app_version = '3.1.11'
+_app_version = '3.1.12'
 try:
     _init_path = os.path.join(app_dir, '__init__.py')
     with open(_init_path, 'r', encoding='utf-8') as _f:

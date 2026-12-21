@@ -108,28 +108,61 @@ def _windows_recycle(file_paths):
 
 
 def _macos_trash(file_paths):
-    """macOS 垃圾箱操作（通过 AppleScript 调用 Finder）
+    """macOS 垃圾箱操作
 
-    使用 osascript 命令告诉 Finder 将文件移到废纸篓。
+    优先调用 Foundation（PyObjC）的 NSFileManager.trashItemAtURL:resultingItemURL:error:：
+    这是系统级移入废纸篓 API，返回真实错误原因，不依赖 Finder 自动化授权。
+    原先用 AppleScript ``(POSIX file "..." as POSIX file)`` 在 Finder 的 tell 块内
+    会报 -1700「不能将 file 转换为 POSIX file」导致全部删除失败。
+    PyObjC 不可用时回退到语法正确的 osascript（POSIX file 不再二次强制转换）。
     """
     success_count = 0
     failed = []
+
+    fm = None
+    NSURL = None
+    try:
+        from Foundation import NSFileManager, NSURL as _NSURL
+        fm = NSFileManager.defaultManager()
+        NSURL = _NSURL
+    except Exception:
+        fm = None
+
     for fp in file_paths:
         if not os.path.exists(fp):
             failed.append((fp, _("文件不存在")))
             continue
+        posix_path = os.path.abspath(fp)
+
+        if fm is not None:
+            try:
+                ok, _resulting, err = fm.trashItemAtURL_resultingItemURL_error_(
+                    NSURL.fileURLWithPath_(posix_path), None, None)
+                if ok or not os.path.exists(posix_path):
+                    success_count += 1
+                    continue
+                err_msg = ""
+                try:
+                    if err is not None:
+                        err_msg = err.localizedDescription()
+                except Exception:
+                    pass
+                failed.append((fp, err_msg or _("失败")))
+            except Exception as e:
+                failed.append((fp, str(e)))
+            continue
+
         try:
-            posix_path = os.path.abspath(fp)
             # AppleScript 字符串必须使用双引号（shlex.quote 的 POSIX 单引号会导致语法错误），
             # 需要转义路径中可能存在的双引号与反斜杠
             safe_path = posix_path.replace('\\', '\\\\').replace('"', '\\"')
             result = subprocess.run(
                 ['osascript', '-e',
-                 'tell application "Finder" to delete (POSIX file "' + safe_path + '" as POSIX file)'],
+                 'tell application "Finder" to delete (POSIX file "' + safe_path + '")'],
                 capture_output=True, text=True, timeout=15,
                 errors='replace', encoding='utf-8'
             )
-            if result.returncode == 0:
+            if result.returncode == 0 and not os.path.exists(posix_path):
                 success_count += 1
             else:
                 failed.append((fp, result.stderr.strip() or _("osascript 执行失败")))
