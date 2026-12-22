@@ -26,6 +26,7 @@ import threading
 import atexit
 import time
 import functools
+import hashlib
 from collections import deque
 from datetime import datetime, timezone, timedelta
 
@@ -34,7 +35,7 @@ from PIL import Image
 from PIL.ExifTags import TAGS, GPSTAGS
 import piexif
 from utils.i18n import _
-from utils.logging_utils import log_exc
+from utils.logging_utils import log_exc, log_warning
 
 from config import RAW_EXTENSIONS, VIDEO_EXTENSIONS, AUDIO_EXTENSIONS, RAW_XMP_SIDECAR
 from utils.platform_utils import get_startupinfo, get_app_dir
@@ -91,9 +92,14 @@ def _per_file_lock(file_path):
 
 
 def _synchronized_file(func):
-    """装饰公开写入口：对同一文件的写入加 per-file 锁"""
+    """装饰公开写入口：对同一文件的写入加 per-file 锁
+
+    库边界统一用 os.fspath 归一化路径：调用方传入 pathlib.Path 时，
+    后续按 str 处理的路径拼接 / 常驻池参数检查不会抛 TypeError。
+    """
     @functools.wraps(func)
     def wrapper(file_path, *args, **kwargs):
+        file_path = os.fspath(file_path)
         with _per_file_lock(file_path):
             return func(file_path, *args, **kwargs)
     return wrapper
@@ -241,6 +247,10 @@ class _StayOpenWorker:
         """
         with self.lock:
             enc = f'cp{self.code_page}' if os.name == 'nt' else 'utf-8'
+            # stay_open 协议按行传参：先兜底把 Path 等路径对象归一化为 str，
+            # 否则下面的 `ch in a` 会抛 TypeError（Path 不可迭代）
+            args = [os.fspath(a) if isinstance(a, os.PathLike) else a
+                    for a in args]
             # stay_open 协议按行传参：参数值含换行/回车会被 ExifTool
             # 解析为额外参数行（POSIX 文件名可合法包含换行，属于注入面）；
             # 系统代码页无法编码的字符若用 errors='replace' 会静默写错路径。
@@ -959,6 +969,8 @@ def _run_exiftool_json(targets, timeout=30):
     available, tool_path = get_exiftool_cached()
     if not available:
         return None
+    # 库边界归一化：允许调用方传 pathlib.Path
+    targets = [os.fspath(t) for t in targets]
     args = ['-j', '-G', '-n', *targets]
     pool = None
     try:
@@ -1055,9 +1067,12 @@ def update_image_gps(file_path, location_info):
     ext = os.path.splitext(file_path)[1].lower()
 
     # 同目录临时副本 + os.replace 原子替换；同目录不可写时抛错，
-    # 由 except 分支回退 ExifTool（其写前备份与恢复路径更安全）
-    temp_path = _piexif_temp_path(file_path, ext)
+    # 由 except 分支回退 ExifTool（其写前备份与恢复路径更安全）。
+    # _piexif_temp_path 本身也必须在 try 内：目录只读/配额满/权限限制时
+    # mkstemp 会直接抛异常，若不捕获就会跳过 ExifTool 回退直接失败
+    temp_path = None
     try:
+        temp_path = _piexif_temp_path(file_path, ext)
         shutil.copy2(file_path, temp_path)
         exif_dict = piexif.load(temp_path)
 
@@ -1093,11 +1108,87 @@ def update_image_gps(file_path, location_info):
         log_exc()
         _write_gps_with_exiftool(file_path, location_info, orig_atime, orig_mtime, orig_crtime)
     finally:
-        if os.path.exists(temp_path):
-            try:
-                os.remove(temp_path)
-            except OSError:
-                pass
+        if temp_path and os.path.exists(temp_path):
+            _safe_remove(temp_path)
+
+
+_SIG_HASH_CHUNK = 64 * 1024
+
+
+def _file_state_sig(file_path):
+    """文件状态签名（大小/时间/inode + 首尾内容摘要），判断写入失败后文件是否被改动
+
+    仅靠 stat 元数据在 Windows 的 -overwrite_original_in_place 与 -P 组合下
+    不可靠：ExifTool 就地覆写文件，inode/大小/修改时间可能全部不变
+    （FAT/exFAT 时间戳粒度粗），会被误判为"未改动"而跳过恢复。追加首尾各
+    64KiB 的 SHA-1 内容摘要兜底；读取失败返回 None，调用方按"文件可能已被
+    改动"保守处理。
+    """
+    try:
+        st = os.stat(file_path)
+        h = hashlib.sha1()
+        with open(file_path, 'rb') as f:
+            h.update(f.read(_SIG_HASH_CHUNK))
+            tail_offset = st.st_size - _SIG_HASH_CHUNK
+            if tail_offset > 0:
+                # 只多读末尾一段（小文件已全部读过，不重复读）
+                f.seek(tail_offset)
+                h.update(f.read(_SIG_HASH_CHUNK))
+        digest = h.hexdigest()
+    except OSError:
+        return None
+    return (st.st_size, st.st_mtime_ns,
+            getattr(st, 'st_ctime_ns', None),
+            getattr(st, 'st_ino', None),
+            digest)
+
+
+def _safe_remove(path):
+    """删除临时/备份文件；任何异常都不向上抛出，只记一条警告日志。
+
+    删除备份或 _exiftool_tmp 属于写入完成后的收尾动作：某些环境（沙箱、
+    安全软件、权限策略）可能拦截删除并抛出非 OSError 的异常。清理失败
+    只留下残留文件，不应把已经成功写入的成果判为失败，也不应中断整批
+    处理流程，因此这里统一捕获 Exception 并告警，由用户择机手动清理。
+    """
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        log_warning(f"临时/备份文件删除失败（可手动清理）: {path} - {e}")
+
+
+def _restore_from_backup(backup_path, file_path, consume_backup=False):
+    """用备份文件原子恢复原文件（替代 shutil.copy2 直接覆盖的截断窗口）
+
+    consume_backup=True（备份归本次调用所有）时：备份与原文件同卷可直接
+    os.replace 原子替换（零拷贝），跨卷退回复制到目标同目录临时文件再
+    os.replace。consume_backup=False（调用方共享的 external_backup）时备份
+    必须保留：先复制到目标同目录临时文件，校验大小后 os.replace，原文件在
+    任何时刻都是完整文件，不会被截断成半个。
+    """
+    backup_path = os.fspath(backup_path)
+    file_path = os.fspath(file_path)
+    if consume_backup:
+        try:
+            os.replace(backup_path, file_path)
+            return
+        except OSError:
+            pass  # 跨卷（EXDEV）等：退回复制后原子替换
+    base_dir = os.path.dirname(os.path.abspath(file_path))
+    ext = os.path.splitext(file_path)[1] or '.bin'
+    fd, tmp_path = tempfile.mkstemp(prefix='.igt_restore_', suffix=ext,
+                                    dir=base_dir)
+    os.close(fd)
+    try:
+        shutil.copy2(backup_path, tmp_path)
+        if os.path.getsize(tmp_path) != os.path.getsize(backup_path):
+            raise IOError(_("恢复文件大小与备份不一致"))
+        os.replace(tmp_path, file_path)
+    except Exception:
+        _safe_remove(tmp_path)
+        raise
 
 
 def _run_exiftool(args, file_path, strict=False, external_backup=None,
@@ -1130,6 +1221,7 @@ def _run_exiftool(args, file_path, strict=False, external_backup=None,
     Raises:
         Exception: ExifTool 不可用或运行失败
     """
+    file_path = os.fspath(file_path)
     available, tool_path = get_exiftool_cached()
     if not available:
         raise Exception(_("ExifTool 不可用，无法处理此文件"))
@@ -1144,12 +1236,9 @@ def _run_exiftool(args, file_path, strict=False, external_backup=None,
     # 并报 "Temporary file already exists"；程序内同一文件写入是串行的，
     # 残留只能来自被强杀/崩溃的旧进程，删除后可继续正常写入。
     if os.path.isfile(file_path):
-        try:
-            stale_tmp = file_path + '_exiftool_tmp'
-            if os.path.exists(stale_tmp):
-                os.remove(stale_tmp)
-        except OSError:
-            pass
+        stale_tmp = f"{file_path}_exiftool_tmp"
+        if os.path.exists(stale_tmp):
+            _safe_remove(stale_tmp)
 
     restore_ok = False
     # 记录原始访问/修改/创建时间：ExifTool -P 只保留修改时间，创建时间在
@@ -1160,6 +1249,9 @@ def _run_exiftool(args, file_path, strict=False, external_backup=None,
     orig_crtime = orig_times[2] if orig_times else None
     # 记录原始大小：恢复前校验备份完整性，避免用截断备份覆盖原文件
     orig_size = os.path.getsize(file_path) if os.path.isfile(file_path) else None
+    # 记录写入前文件状态签名：失败后据此判断原文件是否真的被改动，
+    # 未改动时跳过整文件回滚（视频/音频多方法依次失败时避免反复整文件复制）
+    orig_sig = _file_state_sig(file_path) if os.path.isfile(file_path) else None
     try:
         stdout_text, stderr_text = _execute_exiftool(
             tool_path, args, file_path, overwrite_in_place=overwrite_in_place)
@@ -1172,7 +1264,7 @@ def _run_exiftool(args, file_path, strict=False, external_backup=None,
         # 失败）或已被 ExifTool 删除（unlink 成功后第二次 rename 仍失败），
         # 两种情形统一用内容覆写把新数据落盘，完成最后一步。
         # 注意：进入本函数前已删除上次残留的 tmp，此处 tmp 必为本次产物。
-        tmp_path = file_path + '_exiftool_tmp'
+        tmp_path = f"{file_path}_exiftool_tmp"
         if 'renaming temporary' in str(write_err) and os.path.isfile(tmp_path):
             try:
                 if os.path.getsize(tmp_path) == 0:
@@ -1183,25 +1275,37 @@ def _run_exiftool(args, file_path, strict=False, external_backup=None,
                 return
             except Exception:
                 log_exc()
-        # 任何失败路径：用备份恢复原文件，然后重新抛出
+        # 任何失败路径：用备份恢复原文件，然后重新抛出。
+        # 若失败后文件状态签名与写入前完全一致，说明 ExifTool 没有改动
+        # 原文件（常见于容器不支持该标签 / 只读校验失败），跳过整文件恢复，
+        # 避免 1GB 级视频在多个方法依次失败时被反复整文件复制。
         restore_ok = False
+        file_touched = (orig_sig is None
+                        or _file_state_sig(file_path) != orig_sig)
         if backup_path and os.path.exists(backup_path):
-            try:
-                # 0 字节/截断的备份（如复制被中断）覆盖回去会毁掉当前文件；
-                # 此时 ExifTool 写入通常未生效，原文件多半仍完好，跳过恢复更安全
-                if orig_size is not None and \
-                        os.path.getsize(backup_path) != orig_size:
-                    raise IOError(_("备份文件不完整，跳过恢复以保护当前文件"))
-                shutil.copy2(backup_path, file_path)
-                _set_creation_time(file_path, orig_crtime)
+            if not file_touched:
+                # 原文件未被改动，本已完好；标记为已恢复以便清理本次备份
                 restore_ok = True
-            except Exception:
-                log_exc()
+            else:
+                try:
+                    # 0 字节/截断的备份（如复制被中断）覆盖回去会毁掉当前文件；
+                    # 此时 ExifTool 写入通常未生效，原文件多半仍完好，跳过恢复更安全
+                    if orig_size is not None and \
+                            os.path.getsize(backup_path) != orig_size:
+                        raise IOError(_("备份文件不完整，跳过恢复以保护当前文件"))
+                    # 原子恢复（避免 copy2 直接覆盖原文件造成截断窗口）；
+                    # 本次独享的备份可直接 rename 消费，共享备份保持原样
+                    _restore_from_backup(backup_path, file_path,
+                                         consume_backup=owns_backup)
+                    _set_creation_time(file_path, orig_crtime)
+                    restore_ok = True
+                except Exception:
+                    log_exc()
         # 恢复失败时绝不删除备份：备份是此时唯一的原始副本，删了会永久丢失数据。
         # 将其复制为 原文件名.igt_backup_<时间戳> 保留在原文件同目录，
         # 并在异常信息中附上备份路径，便于用户手动找回。
         if backup_path and os.path.exists(backup_path) and not restore_ok:
-            keep_name = file_path + '.igt_backup_' + _now_str()
+            keep_name = f"{file_path}.igt_backup_{_now_str()}"
             try:
                 shutil.copy2(backup_path, keep_name)
                 raise Exception(
@@ -1222,10 +1326,7 @@ def _run_exiftool(args, file_path, strict=False, external_backup=None,
         # 恢复失败时备份已复制为 .igt_backup_*，此处不应再删。
         # 外部传入的备份由调用方统一管理，此处不删除。
         if owns_backup and backup_path and os.path.exists(backup_path) and restore_ok:
-            try:
-                os.remove(backup_path)
-            except OSError:
-                pass
+            _safe_remove(backup_path)
 
 
 def _make_backup(file_path):
@@ -1234,6 +1335,7 @@ def _make_backup(file_path):
     复制完成后校验备份大小与源文件一致——进程被杀/磁盘满/权限拦截
     可能留下 0 字节或截断的备份，用它恢复会毁掉原文件。
     """
+    file_path = os.fspath(file_path)
     ext = os.path.splitext(file_path)[1] or '.bin'
     base_dir = os.path.dirname(os.path.abspath(file_path))
     src_size = os.path.getsize(file_path)
@@ -1249,10 +1351,7 @@ def _make_backup(file_path):
             return backup_path
         except Exception:
             if backup_path:
-                try:
-                    os.remove(backup_path)
-                except OSError:
-                    pass
+                _safe_remove(backup_path)
             tried.append(str(d or _("系统临时目录")))
             continue
     # 备份失败（如磁盘满/权限）时中止写入，避免无备份覆盖原文件
@@ -1282,6 +1381,7 @@ def _execute_exiftool(tool_path, args, file_path, overwrite_in_place=False):
     overwrite_in_place=True 时使用 -overwrite_original_in_place（复制 tmp
     覆盖，保留文件属性与硬链接），对 RAW 等敏感格式更安全。
     """
+    file_path = os.fspath(file_path)
     overwrite_flag = '-overwrite_original_in_place' if overwrite_in_place \
         else '-overwrite_original'
     cmd_args = [overwrite_flag, '-P', *args, file_path]
@@ -1436,6 +1536,8 @@ def _run_exiftool_sidecar(args, src_file_path, sidecar_path):
             不再以它作为 -o 输入，避免复制无关的结构标签）
         sidecar_path: 输出的 sidecar 文件路径（<src>.xmp）
     """
+    src_file_path = os.fspath(src_file_path)
+    sidecar_path = os.fspath(sidecar_path)
     available, tool_path = get_exiftool_cached()
     if not available:
         raise Exception(_("ExifTool 不可用，无法处理此文件"))
@@ -1448,10 +1550,7 @@ def _run_exiftool_sidecar(args, src_file_path, sidecar_path):
             _run_exiftool(args, sidecar_path, strict=True)
             return
         # 0 字节残留 sidecar：-o 同样会因文件已存在拒绝写入，先清掉再重新生成
-        try:
-            os.remove(sidecar_path)
-        except OSError:
-            log_exc()
+        _safe_remove(sidecar_path)
 
     # sidecar 不存在：-o 生成新的纯 XMP sidecar。
     # 不把源 RAW 作为输入文件：-o 会把源文件的 TIFF/EXIF 结构标签一并复制进
@@ -1529,7 +1628,8 @@ def _write_raw_gps_sidecar(file_path, lat, lon, alt):
     不存在 GPSLatitudeRef/GPSLongitudeRef 标签；高度仍用
     GPSAltitude（正值）+ GPSAltitudeRef（0=海平面以上，1=以下）。
     """
-    sidecar = file_path + '.xmp'
+    file_path = os.fspath(file_path)
+    sidecar = f"{file_path}.xmp"
     # XMP GPS 采用带符号坐标，南纬/西经直接写负值
     args = [
         f'-XMP:GPSLatitude={lat}',
@@ -1590,14 +1690,17 @@ def update_video_gps(file_path, location_info):
     backup_path = _make_backup(file_path)
     try:
         success = False
+        last_err = None
         for method in methods:
             try:
                 _run_exiftool(method, file_path, strict=True,
                               external_backup=backup_path)
                 success = True
                 break
-            except Exception:
-                log_exc()
+            except Exception as e:
+                # 单个方法失败很常见（容器不支持该标签组）：不逐条打堆栈，
+                # 全部方法失败后在下面记一行 warning 摘要
+                last_err = e
                 continue
 
         # 高度独立补写：只有 XMP 组（及标准 GPS 组）支持 GPSAltitude，
@@ -1627,13 +1730,11 @@ def update_video_gps(file_path, location_info):
         if success:
             _restore_times(file_path, orig_atime, orig_mtime, orig_crtime)
         else:
+            log_warning(f"所有GPS写入方法均失败: {file_path} - {last_err}")
             raise Exception(_("所有GPS写入方法均失败，不支持的视频文件格式"))
     finally:
         if backup_path and os.path.exists(backup_path):
-            try:
-                os.remove(backup_path)
-            except OSError:
-                pass
+            _safe_remove(backup_path)
 
 
 @_synchronized_file
@@ -1661,14 +1762,17 @@ def update_audio_gps(file_path, location_info):
     backup_path = _make_backup(file_path)
     try:
         success = False
+        last_err = None
         for method in methods:
             try:
                 _run_exiftool(method, file_path, strict=True,
                               external_backup=backup_path)
                 success = True
                 break
-            except Exception:
-                log_exc()
+            except Exception as e:
+                # 单个方法失败很常见（容器不支持该标签组）：不逐条打堆栈，
+                # 全部方法失败后在下面记一行 warning 摘要
+                last_err = e
                 continue
 
         # 高度独立补写（音频同视频：XMP 组支持 GPSAltitude）
@@ -1690,13 +1794,11 @@ def update_audio_gps(file_path, location_info):
         if success:
             _restore_times(file_path, orig_atime, orig_mtime, orig_crtime)
         else:
+            log_warning(f"所有GPS写入方法均失败: {file_path} - {last_err}")
             raise Exception(_("所有GPS写入方法均失败，不支持的音频文件格式"))
     finally:
         if backup_path and os.path.exists(backup_path):
-            try:
-                os.remove(backup_path)
-            except OSError:
-                pass
+            _safe_remove(backup_path)
 
 
 
@@ -1738,10 +1840,7 @@ def _clear_sidecar_gps(sidecar):
                                'Composite:', 'XMP:XMPToolkit')):
                 continue
             return  # 仍有其它元数据，保留 sidecar
-    try:
-        os.remove(sidecar)
-    except OSError:
-        log_exc()
+    _safe_remove(sidecar)
 
 
 @_synchronized_file
@@ -1769,12 +1868,13 @@ def remove_gps_info(file_path):
                           overwrite_in_place=True)
         # RAW 的 GPS 可能写入在 <file>.xmp sidecar（无论当前写入方式，
         # 历史 sidecar 都应一并清除 GPS）：只清 GPS 标签，保留其它元数据
-        sidecar = file_path + '.xmp'
+        sidecar = f"{file_path}.xmp"
         if os.path.isfile(sidecar):
             _clear_sidecar_gps(sidecar)
     elif ext in VIDEO_EXTENSIONS or ext in AUDIO_EXTENSIONS:
         _run_exiftool(['-GPS*=', '-XMP:GPS*='], file_path)
     else:
+        piexif_ok = False
         try:
             temp_path = _piexif_temp_path(file_path, ext)
         except Exception:
@@ -1788,22 +1888,31 @@ def remove_gps_info(file_path):
             exif_dict["GPS"] = {}
             piexif.insert(piexif.dump(exif_dict), temp_path)
             os.replace(temp_path, file_path)
+            piexif_ok = True
         except Exception:
             log_exc()
             _run_exiftool(['-GPS*=', '-XMP:GPS*='], file_path)
         finally:
             if os.path.exists(temp_path):
-                try:
-                    os.remove(temp_path)
-                except OSError:
-                    pass
+                _safe_remove(temp_path)
         # piexif 只清 EXIF GPS IFD；部分文件（视频转存、相机直写 XMP）
-        # 同时在 XMP 组存有 GPS 坐标，补一次 XMP 清理避免删除不彻底。
-        # ExifTool 不可用时忽略（EXIF GPS 已清除，XMP 残留不影响读取优先级）
-        try:
-            _run_exiftool(['-XMP:GPS*='], file_path)
-        except Exception:
-            log_exc()
+        # 同时在 XMP 组存有 GPS 坐标。仅在确实存在 XMP GPS 标签时才补一次
+        # XMP 清理：普通图像不再做无谓的 ExifTool 整文件重写，
+        # ExifTool 不可用或探测失败时仅记一行 warning（不再每文件刷 traceback 日志）
+        if piexif_ok:
+            try:
+                md_list = _run_exiftool_json([file_path])
+                if not md_list:
+                    # ExifTool 不可用或探测失败：无法确认 XMP 组是否残留 GPS，
+                    # 记录一行 warning 便于排查（旧实现尝试清理失败也会留痕），
+                    # 同时不影响成功探测且无 XMP GPS 时的零调用零日志
+                    log_warning(
+                        f"无法探测 XMP GPS（ExifTool 不可用或读取失败），可能残留 XMP GPS: {file_path}")
+                elif any(k.startswith('XMP') and _has_gps_tag_key(k)
+                         for k in md_list[0]):
+                    _run_exiftool(['-XMP:GPS*='], file_path)
+            except Exception:
+                log_exc()
 
     _restore_times(file_path, orig_atime, orig_mtime, orig_crtime)
 
@@ -1822,9 +1931,11 @@ def update_image_date(file_path, new_datetime):
     orig_atime, orig_mtime, orig_crtime = _get_stat(file_path)
     ext = os.path.splitext(file_path)[1].lower()
 
-    # 同目录临时副本 + os.replace 原子替换（见 update_image_gps 说明）
-    temp_path = _piexif_temp_path(file_path, ext)
+    # 同目录临时副本 + os.replace 原子替换（见 update_image_gps 说明）；
+    # 临时文件创建纳入 try，失败时同样回退 ExifTool
+    temp_path = None
     try:
+        temp_path = _piexif_temp_path(file_path, ext)
         shutil.copy2(file_path, temp_path)
         exif_dict = piexif.load(temp_path)
 
@@ -1844,11 +1955,8 @@ def update_image_date(file_path, new_datetime):
         log_exc()
         _write_date_with_exiftool(file_path, new_datetime, orig_atime, orig_mtime, orig_crtime)
     finally:
-        if os.path.exists(temp_path):
-            try:
-                os.remove(temp_path)
-            except OSError:
-                pass
+        if temp_path and os.path.exists(temp_path):
+            _safe_remove(temp_path)
 
 
 def _write_date_with_exiftool(file_path, new_datetime, orig_atime, orig_mtime, orig_crtime):
@@ -1889,26 +1997,27 @@ def update_video_date(file_path, new_datetime):
     backup_path = _make_backup(file_path)
     try:
         success = False
+        last_err = None
         for method in methods:
             try:
                 _run_exiftool(method, file_path, strict=True,
                               external_backup=backup_path)
                 success = True
                 break
-            except Exception:
-                log_exc()
+            except Exception as e:
+                # 单个方法失败很常见（容器不支持该标签组）：不逐条打堆栈，
+                # 全部方法失败后在下面记一行 warning 摘要
+                last_err = e
                 continue
 
         if success:
             _restore_times(file_path, orig_atime, orig_mtime, orig_crtime)
         else:
+            log_warning(f"所有日期写入方法均失败: {file_path} - {last_err}")
             raise Exception(_("所有日期写入方法均失败，不支持的视频文件格式"))
     finally:
         if backup_path and os.path.exists(backup_path):
-            try:
-                os.remove(backup_path)
-            except OSError:
-                pass
+            _safe_remove(backup_path)
 
 
 @_synchronized_file
@@ -1928,26 +2037,27 @@ def update_audio_date(file_path, new_datetime):
     backup_path = _make_backup(file_path)
     try:
         success = False
+        last_err = None
         for method in methods:
             try:
                 _run_exiftool(method, file_path, strict=True,
                               external_backup=backup_path)
                 success = True
                 break
-            except Exception:
-                log_exc()
+            except Exception as e:
+                # 单个方法失败很常见（容器不支持该标签组）：不逐条打堆栈，
+                # 全部方法失败后在下面记一行 warning 摘要
+                last_err = e
                 continue
 
         if success:
             _restore_times(file_path, orig_atime, orig_mtime, orig_crtime)
         else:
+            log_warning(f"所有日期写入方法均失败: {file_path} - {last_err}")
             raise Exception(_("所有日期写入方法均失败，不支持的音频文件格式"))
     finally:
         if backup_path and os.path.exists(backup_path):
-            try:
-                os.remove(backup_path)
-            except OSError:
-                pass
+            _safe_remove(backup_path)
 
 
 @_synchronized_file
@@ -2077,11 +2187,17 @@ def extract_pil_gps(file_path):
                         latv, lonv = gps_data['GPSLatitude'], gps_data['GPSLongitude']
                         lat = float(latv[0]) + float(latv[1]) / 60 + float(latv[2]) / 3600
                         lon = float(lonv[0]) + float(lonv[1]) / 60 + float(lonv[2]) / 3600
-                        # Pillow 对部分文件返回 bytes（如 b'S'），统一转 str 再比较，
-                        # 否则南纬/西经会因 b'S' != 'S' 被误判为北纬/东经
-                        if str(gps_data.get('GPSLatitudeRef', 'N')).upper() == 'S':
+                        # Pillow 对部分文件返回 bytes（如 b'S'），必须先解码再比较；
+                        # 直接 str(b'S') 得到 "b'S'" 永不等于 'S'，会丢失南纬/西经符号
+                        lat_ref = gps_data.get('GPSLatitudeRef', 'N')
+                        if isinstance(lat_ref, bytes):
+                            lat_ref = lat_ref.decode('ascii', errors='ignore')
+                        if str(lat_ref).strip().upper() == 'S':
                             lat = -lat
-                        if str(gps_data.get('GPSLongitudeRef', 'E')).upper() == 'W':
+                        lon_ref = gps_data.get('GPSLongitudeRef', 'E')
+                        if isinstance(lon_ref, bytes):
+                            lon_ref = lon_ref.decode('ascii', errors='ignore')
+                        if str(lon_ref).strip().upper() == 'W':
                             lon = -lon
                     if 'GPSAltitude' in gps_data:
                         v = gps_data['GPSAltitude']
@@ -2090,7 +2206,10 @@ def extract_pil_gps(file_path):
                             alt = float(v[0]) / den if den != 0 else None
                         else:
                             alt = float(v)
-                        if alt is not None and gps_data.get('GPSAltitudeRef', 0) == 1:
+                        alt_ref = gps_data.get('GPSAltitudeRef', 0)
+                        if isinstance(alt_ref, bytes):
+                            alt_ref = alt_ref[0] if alt_ref else 0
+                        if alt is not None and alt_ref == 1:
                             alt = -alt
                     return lat, lon, alt
     except Exception:
@@ -2130,7 +2249,8 @@ def extract_raw_gps_with_exiftool(file_path):
     Returns:
         tuple: (纬度, 经度, 高度)，失败返回 (None, None, None)
     """
-    sidecar = file_path + '.xmp'
+    file_path = os.fspath(file_path)
+    sidecar = f"{file_path}.xmp"
     has_sidecar = os.path.isfile(sidecar)
     tiff_based = _is_tiff_based_file(file_path)
     # 短路：本体为 TIFF 系（exifread 已确认读不到 GPS）且无 sidecar；
@@ -2215,6 +2335,7 @@ def extract_media_datetime_exiftool(file_path):
     Returns:
         datetime or None: 读取失败或 ExifTool 不可用时返回 None
     """
+    file_path = os.fspath(file_path)
     md_list = _run_exiftool_json([file_path])
     if not md_list:
         return None
@@ -2275,6 +2396,7 @@ def extract_video_gps_with_exiftool(file_path):
     Returns:
         tuple: (纬度, 经度, 高度, 时间)，失败返回 (None, None, None, None)
     """
+    file_path = os.fspath(file_path)
     md_list = _run_exiftool_json([file_path])
     if not md_list:
         return None, None, None, None

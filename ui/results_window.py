@@ -23,6 +23,17 @@ from utils.media_utils import format_gps_coord
 from utils.datetime_utils import to_local_naive
 
 
+def _location_search_text(latitude, longitude):
+    """位置搜索匹配文本
+
+    同时覆盖表格「位置」列显示格式 "(lat, lon)" 与紧凑格式 "lat,lon"，
+    用户照显示文本复制/粘贴或直接输入紧凑坐标都能命中。
+    """
+    lat_s = format_gps_coord(latitude)
+    lon_s = format_gps_coord(longitude)
+    return f"({lat_s}, {lon_s})\n{lat_s},{lon_s}"
+
+
 class ResultsWindow:
     """处理结果展示窗口"""
 
@@ -307,7 +318,8 @@ class ResultsWindow:
                         if text in item.dt.strftime('%Y-%m-%d %H:%M:%S').lower():
                             match = True
                     if search_loc.get() and item.latitude is not None:
-                        if text in f"{format_gps_coord(item.latitude)},{format_gps_coord(item.longitude)}":
+                        if text in _location_search_text(
+                                item.latitude, item.longitude):
                             match = True
                     if match:
                         filtered_data.append(item)
@@ -470,7 +482,8 @@ class ResultsWindow:
             return
 
         if not messagebox.askyesno(_("确认删除"),
-                                    _("确定要从序列中删除 ") + str(len(items)) + _(" 个文件吗？")):
+                                    _("确定要从序列中删除 ") + str(len(items)) + _(" 个文件吗？"),
+                                    parent=self.window):
             return
 
         with self.app.lock:
@@ -499,7 +512,7 @@ class ResultsWindow:
             msg = _("确定要将这 ") + str(count) + _(" 个文件移至回收站吗？")
         else:
             msg = _("确定要将这个文件移至回收站吗？")
-        if not messagebox.askyesno(_("确认移至回收站"), msg):
+        if not messagebox.askyesno(_("确认移至回收站"), msg, parent=self.window):
             return
 
         # 全局互斥：防止与后台 GEO/日期处理正写盘时移动文件导致数据损坏
@@ -598,6 +611,13 @@ class ResultsWindow:
                     except Exception:
                         log_exc()
 
+            # 结果窗口打开时 GPX 为空（未建树）而后续扫描得到轨迹点：
+            # 重建 GPX 页，使空态提示切换为轨迹点列表
+            if self._tab_trees.get('gpx') is None and gps_data:
+                try:
+                    self._rebuild_gpx_tab()
+                except Exception:
+                    log_exc()
             gpx_tree = self._tab_trees.get('gpx')
             if gpx_tree:
                 try:
@@ -619,6 +639,15 @@ class ResultsWindow:
                         gpx_tree.insert('', 'end', values=(i + 1, src, time_str, lat_str, lon_str, alt_str))
                 except Exception:
                     log_exc()
+                # 工具栏「共 N 个轨迹点」随数据同步（此前只在删除轨迹点时更新，
+                # 重新扫描/编辑/清空后标签停留在旧值）
+                count_label = getattr(self, '_gpx_count_label', None)
+                if count_label is not None:
+                    try:
+                        count_label.config(
+                            text=_("共 ") + str(len(gps_data)) + _(" 个轨迹点"))
+                    except Exception:
+                        log_exc()
 
             stats_text = self._tab_trees.get('stats')
             if stats_text:
@@ -641,12 +670,34 @@ class ResultsWindow:
             # 刷新失败时保留窗口，避免丢失用户当前视图；
             # 不销毁窗口也不清空 result_window，后续刷新或用户操作仍可继续
 
-    def _setup_gpx_tab(self, notebook):
+    def _rebuild_gpx_tab(self):
+        """空态 GPX 页在后续有轨迹数据时原地重建（替换空态提示为轨迹表格）"""
+        idx = self._tab_indices.get('gpx')
+        if idx is None or idx >= len(self.notebook.tabs()):
+            return
+        old_frame = self.notebook.nametowidget(self.notebook.tabs()[idx])
+        self.notebook.forget(idx)
+        try:
+            self._setup_gpx_tab(self.notebook, index=idx)
+        finally:
+            try:
+                old_frame.destroy()
+            except Exception:
+                log_exc()
+
+    def _setup_gpx_tab(self, notebook, index=None):
         frame = ttk.Frame(notebook)
         frame._tab_type = 'gpx'
-        notebook.add(frame, text=_("GPX轨迹数据 (") + str(len(self.app.gps_data)) + _(")"))
+        gpx_tab_title = _("GPX轨迹数据 (") + str(len(self.app.gps_data)) + _(")")
+        if index is None:
+            notebook.add(frame, text=gpx_tab_title)
+        else:
+            notebook.insert(index, frame, text=gpx_tab_title)
+        self._tab_frames['gpx'] = frame
 
         if not self.app.gps_data:
+            if getattr(self, '_gpx_count_label', None) is not None:
+                self._gpx_count_label = None
             ttk.Label(frame, text=_("没有GPX轨迹数据\n\n请确保所选文件夹中包含.gpx格式的轨迹文件"),
                      font=('', 12), justify=tk.CENTER).pack(expand=True)
             return
@@ -786,27 +837,35 @@ class ResultsWindow:
         text = f"{lon}, {lat}" + (f", {alt}" if alt is not None else "")
         self.app.root.clipboard_clear()
         self.app.root.clipboard_append(text)
-        messagebox.showinfo(_("已复制"), _("坐标已复制到剪贴板:\n") + text)
+        messagebox.showinfo(_("已复制"), _("坐标已复制到剪贴板:\n") + text,
+                            parent=self.window)
 
     def _export_gpx_point(self, point):
         from tkinter import filedialog
         fp = filedialog.asksaveasfilename(
             title=_("导出轨迹点为GPX航点"),
             defaultextension=".gpx",
-            filetypes=[(_("GPX文件"), "*.gpx"), (_("所有文件"), "*.*")])
+            filetypes=[(_("GPX文件"), "*.gpx"), (_("所有文件"), "*.*")],
+            parent=self.window)
         if not fp:
             return
         try:
             from utils.gpx_utils import create_gpx_element, prettify_xml
             pts = [point] if not isinstance(point, list) else point
+            # 轨迹点字典的来源文件键为 source_file，GPX 航点命名取 filename，
+            # 不映射会导致导出的 wpt 名称全部退化为 "Point"
+            pts = [dict(p, filename=p.get('filename') or p.get('source_file') or '')
+                   for p in pts if isinstance(p, dict)]
             root = create_gpx_element(pts, _("图像位置信息导出"))
             with open(fp, 'w', encoding='utf-8', newline='') as f:
                 f.write('<?xml version="1.0" encoding="UTF-8"?>\n')
                 f.write(prettify_xml(root))
-            messagebox.showinfo(_("导出成功"), _("已导出到:\n") + fp)
+            messagebox.showinfo(_("导出成功"), _("已导出到:\n") + fp,
+                                parent=self.window)
         except Exception:
             log_exc()
-            messagebox.showerror(_("导出失败"), _("导出过程中发生错误，请检查文件路径和权限。"))
+            messagebox.showerror(_("导出失败"), _("导出过程中发生错误，请检查文件路径和权限。"),
+                                 parent=self.window)
 
     def _show_gpx_stats(self, points):
         count = len(points)
@@ -824,13 +883,14 @@ class ResultsWindow:
             lines.append(_("经度范围: ") + f"{min(lons):.8f}" + _(" 到 ") + f"{max(lons):.8f}")
         if alts:
             lines.append(_("高度范围: ") + f"{min(alts):.2f}" + _(" 到 ") + f"{max(alts):.2f}" + _(" 米"))
-        messagebox.showinfo(_("轨迹点统计"), "\n".join(lines))
+        messagebox.showinfo(_("轨迹点统计"), "\n".join(lines), parent=self.window)
 
     def _remove_gpx_points(self, tree, selected_items, gpx_state):
         gpx_data_list = gpx_state['data']
         indices = gpx_state['indices']
         count = len(selected_items)
-        if not messagebox.askyesno(_("确认删除"), _("确定要从列表中删除这 ") + str(count) + _(" 个轨迹点吗？\n（不会删除原始 GPX 文件）")):
+        if not messagebox.askyesno(_("确认删除"), _("确定要从列表中删除这 ") + str(count) + _(" 个轨迹点吗？\n（不会删除原始 GPX 文件）"),
+                                   parent=self.window):
             return
         # 按行号定位选中项：树项存在即行号有效，行号对应 gpx_state 中的
         # data/indices。同时间同坐标的多个点（如停车记录）按键值匹配会

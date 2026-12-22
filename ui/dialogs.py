@@ -153,8 +153,7 @@ def _extract_coords_from_url(content):
         qs = parse_qs(parsed.query)
     except Exception:
         return None
-    if not qs:
-        return None
+    host = (parsed.hostname or '').lower()
 
     # OSM：经纬度分两个参数
     mlat = qs.get('mlat', [None])[0]
@@ -168,7 +167,6 @@ def _extract_coords_from_url(content):
             pass
 
     # 规划云坐标拾取器地址栏：?xy=经度,纬度（经度在前、GCJ-02）
-    host = (parsed.hostname or '').lower()
     if 'guihuayun.com' in host:
         for val in qs.get('xy', []):
             v = str(val).strip().strip('"\'')
@@ -206,6 +204,38 @@ def _extract_coords_from_url(content):
                 return (lat_s, lon_s, alt_s)
             if -90 <= b <= 90 and -180 <= a <= 180:
                 return (lon_s, lat_s, alt_s)
+
+    # Google 地图路径坐标：/@lat,lon,<缩放>z、/place/lat,lon、
+    # data=...!3d<lat>!4d<lon>。第三个数是缩放级别而非高度，必须忽略；
+    # 否则会落入后续三元组正则，把 "15z" 的数字当成海拔写入。
+    is_google = ('google.' in host
+                 or bool(re.match(r'^(?:www\.|maps\.)?google\.', raw, re.I)))
+    if is_google:
+        path = parsed.path or ''
+        gm = re.search(
+            r'@(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)', path)
+        if gm:
+            a, b = float(gm.group(1)), float(gm.group(2))
+            if -90 <= a <= 90 and -180 <= b <= 180:
+                return (gm.group(1), gm.group(2), None)
+        gm = re.search(
+            r'/place/(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)', path)
+        if gm:
+            a, b = float(gm.group(1)), float(gm.group(2))
+            if -90 <= a <= 90 and -180 <= b <= 180:
+                return (gm.group(1), gm.group(2), None)
+        gm = re.search(
+            r'!3d(-?\d+(?:\.\d+)?)!4d(-?\d+(?:\.\d+)?)', raw)
+        if gm:
+            a, b = float(gm.group(1)), float(gm.group(2))
+            if -90 <= a <= 90 and -180 <= b <= 180:
+                return (gm.group(1), gm.group(2), None)
+        gm = re.search(
+            r'!2d(-?\d+(?:\.\d+)?)!3d(-?\d+(?:\.\d+)?)', raw)
+        if gm:
+            lon_v, lat_v = float(gm.group(1)), float(gm.group(2))
+            if -90 <= lat_v <= 90 and -180 <= lon_v <= 180:
+                return (gm.group(2), gm.group(1), None)
     return None
 
 
@@ -240,31 +270,78 @@ def _parse_coordinates(content):
         r'(-?\d+\.?\d*)\s*[,，;；\s]\s*(-?\d+\.?\d*)\s*[,，;；\s]\s*(-?\d+\.?\d*)',
         content)
     if m3:
-        vals = [float(m3.group(1)), float(m3.group(2)), float(m3.group(3))]
-        # 检查是否符合 (lat, lon, alt) 或 (lon, lat, alt) 组合
-        if -90 <= vals[0] <= 90 and -180 <= vals[1] <= 180:
-            return (m3.group(1), m3.group(2), m3.group(3))
-        if -90 <= vals[1] <= 90 and -180 <= vals[0] <= 180:
-            return (m3.group(2), m3.group(1), m3.group(3))
+        raw3 = m3.group(0)
+        # 纯空格分隔的三个整数（如 "IMG 39 116 2024"）不按三元组解释，
+        # 避免把年份/编号当作高度；小数坐标或带逗号/分号分隔的仍支持
+        if not (all('.' not in m3.group(i) for i in (1, 2, 3))
+                and not any(ch in raw3 for ch in ',，;；')):
+            vals = [float(m3.group(1)), float(m3.group(2)), float(m3.group(3))]
+            # 检查是否符合 (lat, lon, alt) 或 (lon, lat, alt) 组合
+            if -90 <= vals[0] <= 90 and -180 <= vals[1] <= 180:
+                return (m3.group(1), m3.group(2), m3.group(3))
+            if -90 <= vals[1] <= 90 and -180 <= vals[0] <= 180:
+                return (m3.group(2), m3.group(1), m3.group(3))
 
-    nums = re.findall(r'-?\d+\.\d+', content)
+    # 带标签的高度（如 "高度: 50" / "altitude: 50m"）：高度可能是整数，
+    # 无法参与上面的小数配对，单独按标签提取（不猜无标签的第三个数字）
+    alt_labeled = None
+    m_alt = re.search(
+        r'(?:高度|海拔|高程|(?<![A-Za-z])(?:alt(?:itude)?|elev(?:ation)?))'
+        r'\s*[:：=]?\s*(-?\d+(?:\.\d+)?)\s*(?:m|米)?',
+        content, re.IGNORECASE)
+    if m_alt:
+        alt_labeled = m_alt.group(1)
+        # 去掉已识别的高度片段，避免整数坐标分支把高度数字计入坐标候选
+        coord_text = content[:m_alt.start()] + content[m_alt.end():]
+    else:
+        coord_text = content
+
+    nums = re.findall(r'-?\d+\.\d+', coord_text)
+    if len(nums) < 2:
+        # 整数坐标（如 "39, 116" / "纬度: 39 经度: 116"）：只接受明确成对的
+        # 形式——带经纬度标签的数字，或仅由分隔符（逗号/分号/斜杠）相连的
+        # 相邻两整数，或全文恰好只有这两个整数（如 "39 116"）。避免把
+        # "共 39 人 116 元" / "距离 39 公里 116 米" 等含两个无关整数的
+        # 文本误判为坐标
+        int_pair = None
+        m_lat = re.search(
+            r'(?:纬度|(?<![A-Za-z])lat(?:itude)?)\s*[:：=]?\s*'
+            r'(-?\d+(?:\.\d+)?)', coord_text, re.IGNORECASE)
+        m_lon = re.search(
+            r'(?:经度|(?<![A-Za-z])(?:lon(?:gitude)?|lng))\s*[:：=]?\s*'
+            r'(-?\d+(?:\.\d+)?)', coord_text, re.IGNORECASE)
+        if m_lat and m_lon:
+            int_pair = [m_lat.group(1), m_lon.group(1)]
+        if int_pair is None:
+            m_pair = re.search(
+                r'(?<![\d.])(-?\d+)\s*[,，;；/]\s*(-?\d+)(?![\d.])',
+                coord_text)
+            if m_pair:
+                int_pair = [m_pair.group(1), m_pair.group(2)]
+        if int_pair is None:
+            m_pair = re.fullmatch(r'\s*(-?\d+)\s+(-?\d+)\s*', coord_text)
+            if m_pair:
+                int_pair = [m_pair.group(1), m_pair.group(2)]
+        if int_pair:
+            nums = int_pair
     if len(nums) >= 2:
-        floats = [(s, float(s)) for s in nums]
-        lat_candidates = [(s, v) for s, v in floats if -90 <= v <= 90]
-        lon_candidates = [(s, v) for s, v in floats if -180 <= v <= 180]
+        # 带上出现位置索引：同一处数字不能同时充当纬度和经度（如只有
+        # 一个数字的文本），但不同位置的两个相等数字（赤道/本初子午线/
+        # 测试坐标 "30.5, 30.5"、"0.0, 0.0"）应视为合法的一对
+        indexed = [(i, s, float(s)) for i, s in enumerate(nums)]
+        lat_candidates = [(i, s, v) for i, s, v in indexed if -90 <= v <= 90]
+        lon_candidates = [(i, s, v) for i, s, v in indexed if -180 <= v <= 180]
         best = None
         best_len = 0
-        for lat_str, lat_val in lat_candidates:
-            for lon_str, lon_val in lon_candidates:
-                # 同一数字文本既符合纬度又符合经度时视为同一次出现，
-                # 不能用 is 身份比较（依赖 CPython 字符串驻留，不可靠）
-                if lat_str == lon_str:
+        for lat_idx, lat_str, lat_val in lat_candidates:
+            for lon_idx, lon_str, lon_val in lon_candidates:
+                if lat_idx == lon_idx:
                     continue
                 pair_len = len(lat_str) + len(lon_str)
                 if pair_len > best_len:
-                    # 高度仅当存在明确的第三个数且与坐标来自同一片段时才有意义，
-                    # 这里不自动猜测高度，避免粘贴错误数据
-                    best = (str(lat_val), str(lon_val), None)
+                    # 无标签的第三个数不自动猜高度，避免粘贴错误数据；
+                    # 带「高度:」等标签时使用单独提取的高度值
+                    best = (lat_str, lon_str, alt_labeled)
                     best_len = pair_len
         if best:
             return best
@@ -1469,6 +1546,9 @@ class BatchDateEditDialog:
                 log_exc()
         except Exception:
             log_exc()
+            # 加锁后任一异常（如 window.destroy() 抛错）都必须释放全局互斥锁，
+            # 否则后续所有写操作都会被「其他任务正在处理中」永久拒绝
+            self._release_if_acquired()
             try:
                 messagebox.showerror(_("错误"), _("操作失败"), parent=self.window)
             except Exception:

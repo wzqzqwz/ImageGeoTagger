@@ -718,7 +718,8 @@ class GeoTab:
                 (_("文本文件"), "*.txt"), (_("CSV文件"), "*.csv"),
                 (_("JSON文件"), "*.json"),
                 (_("所有文件"), "*.*"),
-            ]
+            ],
+            parent=self.app.root
         )
         if not export_file:
             return

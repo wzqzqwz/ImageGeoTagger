@@ -7,6 +7,7 @@
 支持图像（含 RAW）、视频和音频文件格式。
 """
 
+import os
 from datetime import datetime
 from pathlib import Path
 
@@ -62,15 +63,18 @@ class MediaDateRenamer:
         file_path = Path(file_path)
         if not file_path.exists():
             return False, _("文件不存在: ") + str(file_path), False
+        # exif_utils 的公开接口按 str 路径处理（内部有路径字符串拼接）：
+        # 统一转 str 后再调用，避免 Path + str 的 TypeError 被误报为格式不支持
+        path_str = str(file_path)
 
         # 如果启用了跳过已有日期的选项，检查文件是否已有拍摄日期
         # 只依据 EXIF/QuickTime 日期判断，文件系统时间不算"已有拍摄日期"。
         # RAW/HEIC/WebP/MKV 等格式 exifread/QuickTime 探测不到，
         # 需用 ExifTool 读取（否则已有日期的文件会被误判为无日期而覆盖）
         if skip_existing:
-            dt = get_existing_datetime(file_path, fallback_to_fs=False)
+            dt = get_existing_datetime(path_str, fallback_to_fs=False)
             if dt is None and file_path.suffix.lower() not in PIE_SUPPORTED_EXTENSIONS:
-                dt = extract_media_datetime_exiftool(file_path)
+                dt = extract_media_datetime_exiftool(path_str)
             if dt is not None and dt != datetime.min:
                 return True, _("跳过已有日期数据的文件"), True
 
@@ -87,17 +91,17 @@ class MediaDateRenamer:
         try:
             ext = file_path.suffix.lower()
             if ext in RAW_EXTENSIONS:
-                update_raw_date(file_path, parsed_date)
+                update_raw_date(path_str, parsed_date)
             elif ext in VIDEO_EXTENSIONS:
-                update_video_date(file_path, parsed_date)
+                update_video_date(path_str, parsed_date)
             elif ext in AUDIO_EXTENSIONS:
-                update_audio_date(file_path, parsed_date)
+                update_audio_date(path_str, parsed_date)
             elif ext in PIE_SUPPORTED_EXTENSIONS:
-                update_image_date(file_path, parsed_date)
+                update_image_date(path_str, parsed_date)
             else:
                 # 其余 RAW（如 .3fr/.r3d/.bay/.rsd）未收录进 RAW_EXTENSIONS 列，
                 # 但也无法用 piexif，统一走 ExifTool 路径
-                update_raw_date(file_path, parsed_date)
+                update_raw_date(path_str, parsed_date)
             return True, _("成功更新日期: ") + parsed_date.strftime('%Y:%m:%d %H:%M:%S'), False
         except Exception as e:
             return False, _("处理文件时出错: ") + str(e), False
@@ -113,6 +117,7 @@ def update_file_shooting_date(file_path, new_datetime, file_ext):
         new_datetime: 新的日期时间值
         file_ext: 文件扩展名（小写，带点号，如 .jpg）
     """
+    file_path = os.fspath(file_path)
     ext = file_ext.lower()
     if ext in RAW_EXTENSIONS:
         update_raw_date(file_path, new_datetime)
@@ -134,6 +139,7 @@ def clear_file_shooting_date(file_path, file_ext):
         file_path: 文件路径
         file_ext: 文件扩展名（小写，带点号）
     """
+    file_path = os.fspath(file_path)
     ext = file_ext.lower()
     if ext in VIDEO_EXTENSIONS:
         clear_video_date(file_path)

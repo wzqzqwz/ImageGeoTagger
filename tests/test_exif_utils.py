@@ -1,7 +1,9 @@
 """utils/exif_utils 核心纯函数单元测试"""
 import os
 import platform
+import shutil
 from datetime import datetime, timezone
+from pathlib import Path
 
 import pytest
 
@@ -556,3 +558,466 @@ class TestXmpWriteArgs:
         assert any(a == '-XMP:GPSLatitude=1.0' for a in flat)
         assert not any('GPSLatitudeRef' in a or 'GPSLongitudeRef' in a
                        for a in flat if a.startswith('-XMP:'))
+
+
+class TestPathInputsAndAtomicRestore:
+    """P1-1/P2-2/P3-4/P3-5 回归：Path 入参、原子恢复、跳过无谓恢复、XMP 探测"""
+
+    def test_extract_media_datetime_accepts_path(self, monkeypatch):
+        import utils.exif_utils as eu
+        seen = []
+
+        def fake_json(targets, timeout=30):
+            seen.append(list(targets))
+            return [{'EXIF:DateTimeOriginal': '2021:05:06 07:08:09'}]
+
+        monkeypatch.setattr(eu, '_run_exiftool_json', fake_json)
+        dt = eu.extract_media_datetime_exiftool(Path('/tmp/clip.mov'))
+        assert dt == datetime(2021, 5, 6, 7, 8, 9)
+        assert seen == [['/tmp/clip.mov']]
+        assert all(isinstance(t, str) for t in seen[0])
+
+    def test_update_raw_date_accepts_path(self, tmp_path, monkeypatch):
+        import utils.exif_utils as eu
+        f = tmp_path / 'a.nef'
+        f.write_bytes(b'II*\x00' + b'\x00' * 16)
+        seen = []
+
+        def fake_exec(tool_path, args, file_path, overwrite_in_place=False):
+            seen.append(file_path)
+            return '', ''
+
+        monkeypatch.setattr(eu, 'get_exiftool_cached', lambda: (True, '/fake/exiftool'))
+        monkeypatch.setattr(eu, '_execute_exiftool', fake_exec)
+        eu.update_raw_date(f, datetime(2021, 5, 6, 7, 8, 9))
+        assert seen == [str(f)]
+
+    def test_owned_backup_restore_is_atomic_replace(self, tmp_path, monkeypatch):
+        """失败恢复不能 copy2 直接覆盖原文件：改为原子替换"""
+        import utils.exif_utils as eu
+        f = tmp_path / 'b.NEF'
+        f.write_bytes(b'original-content-1234567890')
+        real_copy2 = shutil.copy2
+
+        def guarded_copy2(src, dst, *a, **k):
+            if os.path.abspath(str(dst)) == os.path.abspath(str(f)):
+                raise AssertionError('restore must not copy2 onto original directly')
+            return real_copy2(src, dst, *a, **k)
+
+        def fake_exec(tool_path, args, file_path, overwrite_in_place=False):
+            # 模拟 ExifTool 写入中途失败，原文件已被截断
+            with open(file_path, 'wb') as fh:
+                fh.write(b'broken')
+            raise Exception('exiftool failed midway')
+
+        monkeypatch.setattr(eu, 'get_exiftool_cached', lambda: (True, '/fake/exiftool'))
+        monkeypatch.setattr(eu, '_execute_exiftool', fake_exec)
+        monkeypatch.setattr(eu.shutil, 'copy2', guarded_copy2)
+        with pytest.raises(Exception, match='exiftool failed midway'):
+            eu._run_exiftool(['-GPSLatitude=1'], str(f), strict=True)
+        assert f.read_bytes() == b'original-content-1234567890'
+        assert not list(tmp_path.glob('.igt_restore_*'))
+
+    def test_untouched_file_skips_restore(self, tmp_path, monkeypatch):
+        """失败但原文件未被改动：跳过整文件恢复，外部共享备份保留"""
+        import utils.exif_utils as eu
+        f = tmp_path / 'c.mp4'
+        f.write_bytes(b'video-content')
+        restore_calls = []
+
+        def fake_exec(tool_path, args, file_path, overwrite_in_place=False):
+            raise Exception('unsupported tag')
+
+        monkeypatch.setattr(eu, 'get_exiftool_cached', lambda: (True, '/fake/exiftool'))
+        monkeypatch.setattr(eu, '_execute_exiftool', fake_exec)
+        monkeypatch.setattr(eu, '_restore_from_backup',
+                            lambda *a, **k: restore_calls.append((a, k)))
+        backup = str(tmp_path / '.igt_bak_shared.mp4')
+        shutil.copy2(f, backup)
+        with pytest.raises(Exception, match='unsupported tag'):
+            eu._run_exiftool(['-Keys:CreateDate=x'], str(f), strict=True,
+                             external_backup=backup)
+        assert restore_calls == []
+        assert os.path.exists(backup)
+        assert f.read_bytes() == b'video-content'
+
+    def test_shared_backup_preserved_on_restore(self, tmp_path, monkeypatch):
+        """external_backup 归调用方共享：恢复用临时文件原子替换且保留备份"""
+        import utils.exif_utils as eu
+        f = tmp_path / 'd.mp4'
+        f.write_bytes(b'original-video')
+        real_copy2 = shutil.copy2
+
+        def guarded_copy2(src, dst, *a, **k):
+            if os.path.abspath(str(dst)) == os.path.abspath(str(f)):
+                raise AssertionError('restore must not copy2 onto original directly')
+            return real_copy2(src, dst, *a, **k)
+
+        def fake_exec(tool_path, args, file_path, overwrite_in_place=False):
+            with open(file_path, 'wb') as fh:
+                fh.write(b'partial')
+            raise Exception('write failed')
+
+        monkeypatch.setattr(eu, 'get_exiftool_cached', lambda: (True, '/fake/exiftool'))
+        monkeypatch.setattr(eu, '_execute_exiftool', fake_exec)
+        monkeypatch.setattr(eu.shutil, 'copy2', guarded_copy2)
+        backup = str(tmp_path / '.igt_bak_shared.mp4')
+        real_copy2(f, backup)
+        with pytest.raises(Exception, match='write failed'):
+            eu._run_exiftool(['-Keys:CreateDate=x'], str(f), strict=True,
+                             external_backup=backup)
+        assert f.read_bytes() == b'original-video'
+        assert os.path.exists(backup)
+        assert not list(tmp_path.glob('.igt_restore_*'))
+
+    def test_remove_gps_image_skips_exiftool_without_xmp_gps(self, tmp_path, monkeypatch):
+        import utils.exif_utils as eu
+        f = tmp_path / 'p.jpg'
+        _make_jpeg(f)
+        calls = []
+        monkeypatch.setattr(eu, '_run_exiftool_json',
+                            lambda targets, timeout=30: [{'SourceFile': str(f)}])
+        monkeypatch.setattr(eu, '_run_exiftool',
+                            lambda *a, **k: calls.append(a))
+        eu.remove_gps_info(str(f))
+        assert calls == []
+
+    def test_remove_gps_image_clears_xmp_only_when_present(self, tmp_path, monkeypatch):
+        import utils.exif_utils as eu
+        f = tmp_path / 'q.jpg'
+        _make_jpeg(f)
+        calls = []
+        md = [{'SourceFile': str(f),
+               'XMP:GPSLatitude': 39.9, 'XMP:GPSLongitude': 116.4}]
+        monkeypatch.setattr(eu, '_run_exiftool_json',
+                            lambda targets, timeout=30: md)
+        monkeypatch.setattr(eu, '_run_exiftool',
+                            lambda *a, **k: calls.append(a))
+        eu.remove_gps_info(str(f))
+        assert calls == [(['-XMP:GPS*='], str(f))]
+
+    def test_multi_method_failure_logs_single_warning(self, tmp_path, monkeypatch):
+        import utils.exif_utils as eu
+        f = tmp_path / 'v.avi'
+        f.write_bytes(b'x')
+        warnings = []
+        monkeypatch.setattr(eu, 'log_warning', warnings.append)
+
+        def boom(*a, **k):
+            raise Exception('not supported')
+
+        monkeypatch.setattr(eu, '_run_exiftool', boom)
+        monkeypatch.setattr(eu, '_make_backup', lambda p: None)
+        with pytest.raises(Exception):
+            eu.update_video_date(str(f), datetime(2020, 1, 1))
+        assert len(warnings) == 1
+        assert 'v.avi' in warnings[0]
+
+
+class TestFileStateSigContentDigest:
+    """第二轮审核 P3-2：状态签名含首尾内容摘要，就地覆写也能发现改动"""
+
+    def test_same_size_same_mtime_content_change_detected(self, tmp_path):
+        import utils.exif_utils as eu
+        f = tmp_path / 'inplace.bin'
+        f.write_bytes(b'A' * 4096)
+        st = os.stat(f)
+        before = eu._file_state_sig(str(f))
+        # 同大小就地覆写并恢复 mtime（模拟 -overwrite_original_in_place -P
+        # 在 FAT/exFAT 粗粒度时间戳下 stat 全部不变的情形）
+        with open(f, 'r+b') as fh:
+            fh.seek(0)
+            fh.write(b'B' * 4096)
+        os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns))
+        after = eu._file_state_sig(str(f))
+        assert before[0] == after[0]  # 大小一致
+        assert before[1] == after[1]  # mtime 一致
+        assert before[3] == after[3]  # inode 一致
+        assert before[4] != after[4]  # 内容摘要发现改动
+
+    def test_tail_change_detected_on_large_file(self, tmp_path):
+        import utils.exif_utils as eu
+        f = tmp_path / 'big.bin'
+        f.write_bytes(b'\x00' * (256 * 1024))
+        before = eu._file_state_sig(str(f))
+        with open(f, 'r+b') as fh:
+            fh.seek(256 * 1024 - 16)
+            fh.write(b'X' * 16)
+        after = eu._file_state_sig(str(f))
+        assert before[0] == after[0]
+        assert before[4] != after[4]
+
+    def test_same_content_stable_and_missing_returns_none(self, tmp_path):
+        import utils.exif_utils as eu
+        f = tmp_path / 'same.bin'
+        f.write_bytes(b'abc' * 1000)
+        assert eu._file_state_sig(str(f)) == eu._file_state_sig(str(f))
+        assert eu._file_state_sig(str(tmp_path / 'nope.bin')) is None
+
+    def test_inplace_overwrite_same_size_restores_backup(self, tmp_path, monkeypatch):
+        """in-place 覆写同大小内容并保留 mtime，失败后仍应还原备份"""
+        import utils.exif_utils as eu
+        f = tmp_path / 'e.mp4'
+        f.write_bytes(b'original-video-001')
+        st = os.stat(f)
+
+        def fake_exec(tool_path, args, file_path, overwrite_in_place=False):
+            with open(file_path, 'r+b') as fh:
+                fh.write(b'BROKEN-VIDEO-999')
+            os.utime(file_path, ns=(st.st_atime_ns, st.st_mtime_ns))
+            raise Exception('write failed in place')
+
+        monkeypatch.setattr(eu, 'get_exiftool_cached', lambda: (True, '/fake/exiftool'))
+        monkeypatch.setattr(eu, '_execute_exiftool', fake_exec)
+        with pytest.raises(Exception, match='write failed in place'):
+            eu._run_exiftool(['-Keys:CreateDate=x'], str(f), strict=True,
+                             overwrite_in_place=True)
+        assert f.read_bytes() == b'original-video-001'
+        assert not list(tmp_path.glob('.igt_restore_*'))
+
+
+class TestRemoveGpsXmpProbe:
+    """第三轮审核 P3-3：XMP 探测失败（ExifTool 不可用/读取失败）时记录 warning"""
+
+    def test_probe_none_logs_warning_and_skips_exiftool(self, tmp_path, monkeypatch):
+        import utils.exif_utils as eu
+        f = tmp_path / 'r.jpg'
+        _make_jpeg(f)
+        warnings = []
+        calls = []
+        monkeypatch.setattr(eu, 'log_warning', warnings.append)
+        monkeypatch.setattr(eu, '_run_exiftool_json',
+                            lambda targets, timeout=30: None)
+        monkeypatch.setattr(eu, '_run_exiftool', lambda *a, **k: calls.append(a))
+        eu.remove_gps_info(str(f))
+        assert calls == []
+        assert len(warnings) == 1
+        assert 'XMP' in warnings[0]
+        assert str(f) in warnings[0]
+
+    def test_probe_without_xmp_gps_stays_quiet(self, tmp_path, monkeypatch):
+        import utils.exif_utils as eu
+        f = tmp_path / 's.jpg'
+        _make_jpeg(f)
+        warnings = []
+        calls = []
+        monkeypatch.setattr(eu, 'log_warning', warnings.append)
+        monkeypatch.setattr(eu, '_run_exiftool_json',
+                            lambda targets, timeout=30: [{'SourceFile': str(f)}])
+        monkeypatch.setattr(eu, '_run_exiftool', lambda *a, **k: calls.append(a))
+        eu.remove_gps_info(str(f))
+        assert calls == []
+        assert warnings == []
+
+
+class TestBackupCleanupHardening:
+    """清理备份/临时文件失败（含非 OSError 拦截异常）不得影响写入结果与批流程"""
+
+    def test_safe_remove_swallows_non_oserror_and_logs(self, monkeypatch):
+        import utils.exif_utils as eu
+        warnings = []
+        monkeypatch.setattr(eu, 'log_warning', warnings.append)
+
+        def blocked(path):
+            raise RuntimeError('blocked by sandbox guard')
+
+        monkeypatch.setattr(eu.os, 'remove', blocked)
+        assert eu._safe_remove('/tmp/whatever.igt_bak_x') is None
+        assert len(warnings) == 1
+        assert '/tmp/whatever.igt_bak_x' in warnings[0]
+        assert '删除失败' in warnings[0]
+
+    def test_safe_remove_missing_file_is_silent(self, tmp_path, monkeypatch):
+        import utils.exif_utils as eu
+        warnings = []
+        monkeypatch.setattr(eu, 'log_warning', warnings.append)
+        eu._safe_remove(str(tmp_path / 'nope.bin'))
+        assert warnings == []
+
+    def test_backup_remove_blocked_does_not_fail_successful_write(self, tmp_path, monkeypatch):
+        """备份删除被拦截时：写入仍算成功，仅告警并留下残留备份"""
+        import utils.exif_utils as eu
+        f = tmp_path / 'h.NEF'
+        f.write_bytes(b'original-content')
+        warnings = []
+        monkeypatch.setattr(eu, 'log_warning', warnings.append)
+
+        def fake_exec(tool_path, args, file_path, overwrite_in_place=False):
+            with open(file_path, 'wb') as fh:
+                fh.write(b'new-content')
+            return '', ''
+
+        real_remove = eu.os.remove
+
+        def blocked_remove(path):
+            if '.igt_bak_' in str(path):
+                raise RuntimeError('SAFE_DELETE_BULK_CONFIRM_REQUIRED')
+            return real_remove(path)
+
+        monkeypatch.setattr(eu, 'get_exiftool_cached', lambda: (True, '/fake/exiftool'))
+        monkeypatch.setattr(eu, '_execute_exiftool', fake_exec)
+        monkeypatch.setattr(eu.os, 'remove', blocked_remove)
+
+        # 不得抛出异常、不得走失败恢复分支
+        eu._run_exiftool(['-GPS*='], str(f), strict=True, overwrite_in_place=True)
+        assert f.read_bytes() == b'new-content'
+        left = list(tmp_path.glob('.igt_bak_*'))
+        assert len(left) == 1  # 残留备份保留，供用户手动清理
+        assert any('删除失败' in w and '.igt_bak_' in w for w in warnings)
+
+    def test_stale_tmp_remove_blocked_does_not_abort_write(self, tmp_path, monkeypatch):
+        """入口清理旧 _exiftool_tmp 被拦截时继续写入，不把文件判为失败"""
+        import utils.exif_utils as eu
+        f = tmp_path / 'k.NEF'
+        f.write_bytes(b'original-content')
+        stale = str(f) + '_exiftool_tmp'
+        with open(stale, 'wb') as fh:
+            fh.write(b'stale')
+        warnings = []
+        monkeypatch.setattr(eu, 'log_warning', warnings.append)
+
+        def fake_exec(tool_path, args, file_path, overwrite_in_place=False):
+            with open(file_path, 'wb') as fh:
+                fh.write(b'new-content')
+            return '', ''
+
+        real_remove = eu.os.remove
+
+        def blocked_remove(path):
+            if str(path) == stale:
+                raise RuntimeError('blocked unlink')
+            return real_remove(path)
+
+        monkeypatch.setattr(eu, 'get_exiftool_cached', lambda: (True, '/fake/exiftool'))
+        monkeypatch.setattr(eu, '_execute_exiftool', fake_exec)
+        monkeypatch.setattr(eu.os, 'remove', blocked_remove)
+
+        eu._run_exiftool(['-GPS*='], str(f), strict=True)
+        assert f.read_bytes() == b'new-content'
+        assert os.path.exists(stale)  # 残留就留着，不致命
+        assert any('删除失败' in w and stale in w for w in warnings)
+        assert not list(tmp_path.glob('.igt_bak_*'))  # 本次备份仍被正常清理
+
+    def test_make_backup_falls_back_when_cleanup_blocked(self, tmp_path, monkeypatch):
+        """同目录备份失败且清理残留备份也被拦截时，仍回退系统临时目录完成备份"""
+        import utils.exif_utils as eu
+        f = tmp_path / 'm.NEF'
+        f.write_bytes(b'data')
+        real_copy2 = eu.shutil.copy2
+        real_remove = eu.os.remove
+        calls = {'n': 0}
+
+        def flaky_copy2(src, dst):
+            calls['n'] += 1
+            if calls['n'] == 1:
+                raise IOError('copy interrupted')
+            return real_copy2(src, dst)
+
+        def blocked_remove(path):
+            if '.igt_bak_' in str(path):
+                raise RuntimeError('blocked unlink')
+            return real_remove(path)
+
+        monkeypatch.setattr(eu.shutil, 'copy2', flaky_copy2)
+        monkeypatch.setattr(eu.os, 'remove', blocked_remove)
+        monkeypatch.setattr(eu, 'log_warning', lambda *a, **k: None)
+
+        bak = eu._make_backup(str(f))
+        try:
+            assert os.path.exists(bak)
+            assert os.path.dirname(os.path.abspath(bak)) != str(tmp_path)
+        finally:
+            real_remove(bak)
+
+
+class TestPiexifTempFallback:
+    """第六轮审核修复：_piexif_temp_path 失败（只读目录/配额满等）必须回退 ExifTool"""
+
+    def test_update_image_gps_falls_back_when_temp_path_fails(self, tmp_path, monkeypatch):
+        import utils.exif_utils as eu
+        f = tmp_path / 'gps.jpg'
+        _make_jpeg(f)
+        calls = []
+
+        def fail_temp(file_path, ext):
+            raise PermissionError('read-only directory')
+
+        def fake_write_gps(file_path, location_info, *rest):
+            calls.append((file_path, dict(location_info)))
+
+        monkeypatch.setattr(eu, '_piexif_temp_path', fail_temp)
+        monkeypatch.setattr(eu, '_write_gps_with_exiftool', fake_write_gps)
+        monkeypatch.setattr(eu, 'log_exc', lambda *a, **k: '')
+
+        update_image_gps(str(f), {'latitude': 35.42, 'longitude': 116.39})
+
+        assert calls == [(str(f), {'latitude': 35.42, 'longitude': 116.39})]
+
+    def test_update_image_date_falls_back_when_temp_path_fails(self, tmp_path, monkeypatch):
+        import utils.exif_utils as eu
+        f = tmp_path / 'date.jpg'
+        _make_jpeg(f)
+        calls = []
+
+        def fail_temp(file_path, ext):
+            raise PermissionError('read-only directory')
+
+        def fake_write_date(file_path, new_datetime, *rest):
+            calls.append((file_path, new_datetime))
+
+        monkeypatch.setattr(eu, '_piexif_temp_path', fail_temp)
+        monkeypatch.setattr(eu, '_write_date_with_exiftool', fake_write_date)
+        monkeypatch.setattr(eu, 'log_exc', lambda *a, **k: '')
+
+        dt = datetime(2024, 1, 15, 10, 30, 45)
+        update_image_date(str(f), dt)
+
+        assert calls == [(str(f), dt)]
+
+
+class TestExtractPilGpsRefs:
+    """第六轮审核修复：Pillow 返回 bytes 方向标记（b'S'/b'W'）时不得丢失符号"""
+
+    @staticmethod
+    def _patch_image(monkeypatch, gps_ifd):
+        import utils.exif_utils as eu
+
+        class FakeImg:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def getexif(self):
+                # 34853 = GPSInfo（PIL.ExifTags.TAGS 映射为 'GPSInfo'）
+                return {34853: gps_ifd}
+
+        monkeypatch.setattr(eu.Image, 'open', lambda path: FakeImg())
+
+    def test_bytes_south_west_refs_negate(self, monkeypatch):
+        from utils.exif_utils import extract_pil_gps
+        self._patch_image(monkeypatch, {
+            1: b'S', 2: (30.0, 0.0, 0.0),
+            3: b'W', 4: (120.0, 0.0, 0.0),
+            5: 0, 6: (50.0, 1.0),
+        })
+        assert extract_pil_gps('fake.jpg') == (-30.0, -120.0, 50.0)
+
+    def test_str_north_east_refs_positive(self, monkeypatch):
+        from utils.exif_utils import extract_pil_gps
+        self._patch_image(monkeypatch, {
+            1: 'N', 2: (30.0, 0.0, 0.0),
+            3: 'E', 4: (120.0, 0.0, 0.0),
+            5: 0, 6: (50.0, 1.0),
+        })
+        assert extract_pil_gps('fake.jpg') == (30.0, 120.0, 50.0)
+
+    def test_bytes_below_sea_level_altitude(self, monkeypatch):
+        from utils.exif_utils import extract_pil_gps
+        self._patch_image(monkeypatch, {
+            1: b'S', 2: (30.0, 0.0, 0.0),
+            3: b'W', 4: (120.0, 0.0, 0.0),
+            5: b'\x01', 6: (50.0, 1.0),
+        })
+        assert extract_pil_gps('fake.jpg') == (-30.0, -120.0, -50.0)

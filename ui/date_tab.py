@@ -28,7 +28,7 @@ from utils.platform_utils import (
 )
 from utils.recycle_bin import send_to_recycle_bin
 from ui.tk_safe import safe_after
-from utils.i18n import _
+from utils.i18n import _, get_language
 from utils.logging_utils import log_exc
 from services.export_service import csv_safe
 from models.media_file import FileStatus, status_text, status_sort_key
@@ -36,6 +36,11 @@ try:
     from tkinterdnd2 import DND_FILES
 except ImportError:
     DND_FILES = None
+
+
+def _punct(zh_form, other_form):
+    """按界面语言选择拼接标点：中文用全角，其它语言用半角"""
+    return zh_form if get_language() == "zh" else other_form
 
 
 def _no_clobber_rename(src, dst):
@@ -431,6 +436,10 @@ class DateTab:
             FileStatus.DATE_CHANGED, FileStatus.RENAMED, FileStatus.FAILED)
         for fi in self.files_to_process:
             if not isinstance(fi, dict):
+                continue
+            # 扫描阶段读取失败的占位记录不含日期信息，不能按模式重新判定状态
+            # （否则会被误降级为 SKIPPED / PARSE_FAILED），始终保持 FAILED
+            if fi.get('scan_error'):
                 continue
             # 手动重命名/手动编辑过的文件保持原状态：
             # 重置会丢失 MANUALLY_RENAMED 标记，之后被当成普通待处理文件
@@ -846,7 +855,7 @@ class DateTab:
                         used_targets.add(target)
                         if actual_new_fn != new_fn:
                             self.app.post_to_ui(lambda an=actual_new_fn, o=new_fn: self._append_log(
-                                "  （" + _("原目标") + " " + o + " " + _("已存在，自动使用") + " " + an + "）\n"))
+                                _punct("  （", "  (") + _("原目标") + " " + o + " " + _("已存在，自动使用") + " " + an + _punct("）\n", ")\n")))
                         renamed += 1
                     except FileExistsError:
                         self.app.post_to_ui(lambda n=os.path.basename(fp), nf=new_fn: self._append_log(
@@ -936,19 +945,35 @@ class DateTab:
             total = len(all_files)
 
             results = []
+            error_count = 0
             with ThreadPoolExecutor(max_workers=min(32, (os.cpu_count() or 4) * 2)) as pool:
                 # 分块提交任务，避免一次性持有全部路径/任务对象导致内存峰值
                 pending = {}
                 count = 0
 
                 def _process_batch():
-                    nonlocal count
+                    nonlocal count, error_count
                     for fut in as_completed(pending):
-                        pending.pop(fut, None)
+                        fp = pending.pop(fut, '')
                         try:
                             results.append(fut.result())
-                        except Exception:
+                        except Exception as e:
+                            # 单文件提取失败不能静默丢弃：追加 FAILED 占位记录
+                            # （状态列显示「失败: 原因」），并计入失败数在
+                            # 状态栏/日志汇总，避免预览列表与目录不一致
                             log_exc()
+                            error_count += 1
+                            results.append({
+                                'path': str(fp),
+                                'filename': os.path.basename(str(fp)),
+                                'original_date': None,
+                                'new_date': None,
+                                'status': FileStatus.FAILED,
+                                'status_detail': str(e),
+                                # 标记为扫描阶段失败的占位记录：不含日期信息，
+                                # 后续模式切换/处理阶段不得将其降级或重新纳入处理
+                                'scan_error': True,
+                            })
                         count += 1
                         if count % 10 == 0 or count == total:
                             pct = count / total * 100 if total else 100
@@ -968,7 +993,9 @@ class DateTab:
                         # 与处理阶段（date_processor.process_file）判定保持一致：
                         # RAW(CR3/RAF 等非 TIFF 系)/MKV/AVI 等 exifread/QuickTime
                         # 读不到日期的格式用 ExifTool 补读，避免预览与处理结果不一致
-                        existing = extract_media_datetime_exiftool(p)
+                        # exif_utils 公开接口按 str 路径处理：传 str 避免
+                        # Path 在常驻 ExifTool 池参数检查时抛 TypeError
+                        existing = extract_media_datetime_exiftool(str(p))
                     if mode == "change_date":
                         status = _classify_change_date(
                             existing, parsed is not None, skip_existing)
@@ -1005,12 +1032,27 @@ class DateTab:
 
             self.app.post_to_ui(lambda r=results: setattr(self, 'files_to_process', r))
             self.app.post_to_ui(self._update_preview)
-            self.app.post_to_ui(
-                lambda r=results: self.status_var.set(
-                    _("扫描完成，找到 ") + str(len(r)) + _(" 个文件")))
+            if error_count:
+                # 分隔符跟随界面语言：中文用全角逗号，其它语言用半角逗号+空格，
+                # 避免英文/法文等界面混入中文标点
+                sep = _punct("，", ", ")
+                self.app.post_to_ui(
+                    lambda r=results, n=error_count, sep=sep: self.status_var.set(
+                        _("扫描完成，找到 ") + str(len(r)) + _(" 个文件")
+                        + sep + str(n) + _(" 个文件读取失败，详见日志")))
+            else:
+                self.app.post_to_ui(
+                    lambda r=results: self.status_var.set(
+                        _("扫描完成，找到 ") + str(len(r)) + _(" 个文件")))
             self.app.post_to_ui(lambda: self.progress_var.set(100))
-            self.app.post_to_ui(lambda r=results: self._append_log(
-                _("扫描完成，共找到 ") + str(len(r)) + _(" 个文件\n")))
+            if error_count:
+                self.app.post_to_ui(
+                    lambda r=results, n=error_count: self._append_log(
+                        _("扫描完成，共找到 ") + str(len(r)) + _(" 个文件\n")
+                        + str(n) + _(" 个文件读取失败，详见日志") + "\n"))
+            else:
+                self.app.post_to_ui(lambda r=results: self._append_log(
+                    _("扫描完成，共找到 ") + str(len(r)) + _(" 个文件\n")))
         except Exception:
             log_exc()
             self.app.post_to_ui(
@@ -1057,30 +1099,39 @@ class DateTab:
             filename = fi.get('filename', '')
             orig_date = fi.get('original_date') or _('无')
             new_date = fi.get('new_date') if fi.get('new_date') else _('无法解析')
+            if fi.get('scan_error'):
+                # 扫描阶段读取失败：没有可用日期，列内显示占位符而不是
+                # 「无法解析」（那是文件名日期解析失败的正常文案，会混淆）
+                new_date = '—'
             st = fi.get('status')
             file_path = fi.get('path', '')
             new_filename = ''
 
             if rename_mode:
-                # 复用扫描时缓存的 original_date，避免主线程逐文件重读 EXIF 卡顿
-                cached = fi.get('original_date')
-                existing = self._cached_original_dt(fi) if cached else None
-                if st == FileStatus.SKIPPED:
-                    if not existing or existing == datetime.min:
-                        new_filename = _('无拍摄日期')
-                    else:
-                        new_filename = _('原文件名有日期')
+                if fi.get('scan_error'):
+                    # 扫描阶段读取失败：文件没有可用日期，不能显示「无拍摄日期」
+                    # （会与真正无拍摄日期的文件混淆），使用语言无关占位符
+                    new_filename = '—'
                 else:
-                    if existing and existing != datetime.min:
-                        new_filename = self._gen_new_name(file_path, existing, fi,
-                                                          exists_cache=self._name_exists_cache)
-                        if new_filename is None:
-                            if fi.get('manual_rename'):
-                                new_filename = _('已手动重命名')
-                            else:
-                                new_filename = _('与原文件名相同')
+                    # 复用扫描时缓存的 original_date，避免主线程逐文件重读 EXIF 卡顿
+                    cached = fi.get('original_date')
+                    existing = self._cached_original_dt(fi) if cached else None
+                    if st == FileStatus.SKIPPED:
+                        if not existing or existing == datetime.min:
+                            new_filename = _('无拍摄日期')
+                        else:
+                            new_filename = _('原文件名有日期')
                     else:
-                        new_filename = _('无拍摄日期')
+                        if existing and existing != datetime.min:
+                            new_filename = self._gen_new_name(file_path, existing, fi,
+                                                              exists_cache=self._name_exists_cache)
+                            if new_filename is None:
+                                if fi.get('manual_rename'):
+                                    new_filename = _('已手动重命名')
+                                else:
+                                    new_filename = _('与原文件名相同')
+                        else:
+                            new_filename = _('无拍摄日期')
 
             display_status = status_text(st, fi.get('status_detail', ''))
             if rename_mode:
@@ -1132,6 +1183,9 @@ class DateTab:
             no_date = fi.get('original_date') is None
             if st == FileStatus.SKIPPED:
                 new_fn = _('原文件名有日期') if not no_date else _('无拍摄日期')
+            elif fi.get('scan_error'):
+                # 与 _update_preview 一致：扫描失败记录不显示「无拍摄日期」
+                new_fn = '—'
             elif no_date:
                 new_fn = _('无拍摄日期')
             else:
@@ -1330,6 +1384,10 @@ class DateTab:
             if st in (FileStatus.NO_DATE_NEEDED, FileStatus.NO_RENAME_NEEDED,
                       FileStatus.SKIPPED, FileStatus.RENAMED, FileStatus.DATE_CHANGED):
                 continue
+            # 扫描阶段读取失败的文件没有日期信息，处理阶段无法修复，
+            # 不纳入待处理列表（保持 FAILED，计入失败统计）
+            if fi.get('scan_error'):
+                continue
             # 手动重命名/手动编辑过的文件不再自动处理（与 _refilter_files_for_mode 一致）：
             # 否则重命名模式会按手动编辑后的日期再次改名、
             # 更改日期模式会重写手动重命名后文件的 EXIF 日期
@@ -1348,12 +1406,21 @@ class DateTab:
         return files_copy, to_process
 
     def _handle_no_files_to_process(self, total):
+        # 没有需要处理的文件时仍可能存在扫描阶段读取失败的占位记录（FAILED），
+        # 这部分应计入失败而非跳过
+        failed = sum(1 for fi in self.files_to_process
+                     if isinstance(fi, dict) and fi.get('status') == FileStatus.FAILED)
+        skipped = total - failed
         self.app.post_to_ui(lambda: self.status_var.set(_("处理完成（没有需要处理的文件）")))
         self.app.post_to_ui(lambda: self._append_log(
-            "\n" + _("处理完成") + "！\n" + _("成功: ") + "0\n" + _("跳过: ") + str(total) + "\n" + _("失败: ") + "0\n"))
-        self.app.post_to_ui(lambda: CompletionDialog(self.app.root, 0, total, 0))
+            "\n" + _("处理完成") + _punct("！\n", "!\n") + _("成功: ") + "0\n" + _("跳过: ") + str(skipped) + "\n" + _("失败: ") + str(failed) + "\n"))
+        self.app.post_to_ui(lambda f=failed, s=skipped: CompletionDialog(self.app.root, 0, s, f))
 
     def _process_single_file_change_date(self, fi, dry_run, skip_existing):
+        if fi.get('scan_error'):
+            # 扫描阶段读取失败：没有日期可用，保持 FAILED 与失败原因
+            fi['status'] = FileStatus.FAILED
+            return
         if not dry_run:
             ok, msg, skipped = self.date_renamer.process_file(
                 fi['path'], skip_existing=skip_existing)
@@ -1376,6 +1443,10 @@ class DateTab:
                 fi['status'] = FileStatus.DRY_RUN_DATE_CHANGED
 
     def _process_single_file_rename(self, fi, dry_run, prefix_val, suffix_val):
+        if fi.get('scan_error'):
+            # 扫描阶段读取失败：无日期可用，不能降级为"无拍摄日期"，保持 FAILED
+            fi['status'] = FileStatus.FAILED
+            return
         fp = fi['path']
         # 复用扫描时缓存的 original_date（扫描已按 fallback_to_fs 解析过），
         # 避免重命名模式对每个文件重复读盘解析 EXIF
@@ -1434,6 +1505,10 @@ class DateTab:
 
     def _process_single_file(self, fi, operation_mode, dry_run, skip_existing,
                              rename_prefix_val, rename_suffix_val):
+        if fi.get('scan_error'):
+            # 扫描阶段读取失败的占位记录：保持 FAILED，纳入失败统计与重试列表
+            fi['status'] = FileStatus.FAILED
+            return 'failed'
         try:
             if operation_mode == "change_date":
                 self._process_single_file_change_date(fi, dry_run, skip_existing)
@@ -1526,7 +1601,7 @@ class DateTab:
             final_skipped = total - final_success - final_failed
             self.app.post_to_ui(
                 lambda: self._append_log(
-                    "\n" + _("处理完成") + "！\n" + _("成功: ") + str(final_success) +
+                    "\n" + _("处理完成") + _punct("！\n", "!\n") + _("成功: ") + str(final_success) +
                     _("\n跳过: ") + str(final_skipped) + _("\n失败: ") + str(final_failed) + "\n"))
             self.app.post_to_ui(
                 lambda s=final_success, k=final_skipped, f=final_failed:
@@ -1656,17 +1731,17 @@ class DateTab:
             try:
                 self.app.post_to_ui(lambda: self.log_text.config(state='normal'))
                 self.app.post_to_ui(lambda: self.log_text.insert(tk.END,
-                    _("批量修改拍摄日期") + "：" + _("共选择 ") + str(len(selected_items)) + _(" 个文件，")
+                    _("批量修改拍摄日期") + _punct("：", ": ") + _("共选择 ") + str(len(selected_items)) + _(" 个文件，")
                     + _("符合条件 ") + str(len(files_to_process)) + _(" 个\n")))
                 if skipped_already:
                     self.app.post_to_ui(lambda: self.log_text.insert(tk.END,
-                        _("跳过已有拍摄日期的文件") + "：" + str(len(skipped_already)) + _(" 个\n")))
+                        _("跳过已有拍摄日期的文件") + _punct("：", ": ") + str(len(skipped_already)) + _(" 个\n")))
                 if skipped_no_date:
                     self.app.post_to_ui(lambda: self.log_text.insert(tk.END,
-                        _("跳过无法解析日期的文件") + "：" + str(len(skipped_no_date)) + _(" 个\n")))
+                        _("跳过无法解析日期的文件") + _punct("：", ": ") + str(len(skipped_no_date)) + _(" 个\n")))
                 if skipped_not_ready:
                     self.app.post_to_ui(lambda: self.log_text.insert(tk.END,
-                        _("跳过状态不符的文件") + "：" + str(len(skipped_not_ready)) + _(" 个\n")))
+                        _("跳过状态不符的文件") + _punct("：", ": ") + str(len(skipped_not_ready)) + _(" 个\n")))
                 self.app.post_to_ui(lambda: self.log_text.see(tk.END))
                 self.app.post_to_ui(lambda: self.progress_var.set(0))
                 self.app.post_to_ui(lambda: self.status_var.set(
@@ -1760,7 +1835,8 @@ class DateTab:
         filename = filedialog.asksaveasfilename(
             title=_("保存文件"),
             defaultextension=".csv",
-            filetypes=[(_("CSV文件"), "*.csv"), (_("文本文件"), "*.txt"), (_("所有文件"), "*.*")])
+            filetypes=[(_("CSV文件"), "*.csv"), (_("文本文件"), "*.txt"), (_("所有文件"), "*.*")],
+            parent=self.app.root)
         if not filename:
             return
 
