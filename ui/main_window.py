@@ -14,9 +14,10 @@ from ui.date_tab import DateTab
 from utils.i18n import _, get_language, load_lang, get_supported_languages, set_language
 from utils.logging_utils import log_exc
 from utils.platform_utils import _thread_is_alive
+from utils.app_paths import app_data_dir
 
-# 窗口配置写入用户主目录，避免打包版写入 _MEIPASS 临时目录导致永久失效
-CONFIG_DIR = os.path.join(os.path.expanduser('~'), '.imagegeotagger')
+# 窗口配置写入用户数据目录，避免打包版写入 _MEIPASS 临时目录导致永久失效
+CONFIG_DIR = app_data_dir()
 CONFIG_FILE = os.path.join(CONFIG_DIR, 'window_config.json')
 
 

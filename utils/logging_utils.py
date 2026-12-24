@@ -3,7 +3,8 @@
 打包版（console=False 隐藏控制台）下 traceback.print_exc() 对用户不可见，
 异常只进 stderr 无处可查。本模块将日志写入
 ~/.imagegeotagger/imagegeotagger.log（2MB 滚动 × 3 备份），
-同时保留 stderr 输出便于开发调试。
+同时保留 stderr 输出便于开发调试。数据目录可用环境变量
+IMAGE_TAGGER_DATA_DIR 覆盖（测试隔离），与备份/配置共用同一目录。
 """
 
 import logging
@@ -13,8 +14,8 @@ import threading
 import traceback
 from logging.handlers import RotatingFileHandler
 
-_LOG_DIR = os.path.join(os.path.expanduser('~'), '.imagegeotagger')
-_LOG_FILE = os.path.join(_LOG_DIR, 'imagegeotagger.log')
+from utils.app_paths import app_data_dir
+
 _LOGGER_NAME = 'igt'
 
 _initialized = False
@@ -40,8 +41,10 @@ def setup_logging():
             '%(asctime)s %(levelname)s [%(threadName)s] %(message)s')
 
         try:
-            os.makedirs(_LOG_DIR, exist_ok=True)
-            fh = RotatingFileHandler(_LOG_FILE, maxBytes=2 * 1024 * 1024,
+            log_dir = app_data_dir()
+            log_file = os.path.join(log_dir, 'imagegeotagger.log')
+            os.makedirs(log_dir, exist_ok=True)
+            fh = RotatingFileHandler(log_file, maxBytes=2 * 1024 * 1024,
                                      backupCount=3, encoding='utf-8')
             fh.setFormatter(fmt)
             logger.addHandler(fh)

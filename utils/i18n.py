@@ -5,13 +5,15 @@ import locale
 import os
 import sys
 
+from utils.app_paths import app_data_dir
+
 _TRANSLATIONS = {}
 _CURRENT_LANG = 'zh'
 
 _LANG_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'locales')
 
 # 用户手动选择的语言偏好持久化文件（与日志同目录）
-_LANG_CONFIG_DIR = os.path.join(os.path.expanduser('~'), '.imagegeotagger')
+_LANG_CONFIG_DIR = app_data_dir()
 _LANG_CONFIG_FILE = os.path.join(_LANG_CONFIG_DIR, 'lang.json')
 
 _SUPPORTED = {

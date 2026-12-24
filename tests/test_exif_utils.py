@@ -841,6 +841,8 @@ class TestBackupCleanupHardening:
         f.write_bytes(b'original-content')
         warnings = []
         monkeypatch.setattr(eu, 'log_warning', warnings.append)
+        # 写前备份现在落在本地备份缓存目录；测试固定到 tmp_path 方便断言残留
+        monkeypatch.setattr(eu, '_backup_cache_dir', lambda: str(tmp_path))
 
         def fake_exec(tool_path, args, file_path, overwrite_in_place=False):
             with open(file_path, 'wb') as fh:
@@ -894,9 +896,51 @@ class TestBackupCleanupHardening:
 
         eu._run_exiftool(['-GPS*='], str(f), strict=True)
         assert f.read_bytes() == b'new-content'
-        assert os.path.exists(stale)  # 残留就留着，不致命
+        assert not os.path.exists(stale)  # 原路径必须让位，否则 ExifTool 拒绝写入
         assert any('删除失败' in w and stale in w for w in warnings)
+        assert any('已改名让位' in w and stale in w for w in warnings)
+        moved = list(tmp_path.glob('.igt_stale_tmp_*'))
+        # 删除失败时已先截断为 0 字节释放空间，让位后的文件内容为空
+        assert len(moved) == 1 and moved[0].read_bytes() == b''
         assert not list(tmp_path.glob('.igt_bak_*'))  # 本次备份仍被正常清理
+
+    def test_stale_tmp_rename_also_blocked_keeps_going(self, tmp_path, monkeypatch):
+        """删除和改名双重被拒时仍不抛异常，残留仅告警，写入流程由调用方决定"""
+        import utils.exif_utils as eu
+        f = tmp_path / 'n.NEF'
+        f.write_bytes(b'original-content')
+        stale = str(f) + '_exiftool_tmp'
+        with open(stale, 'wb') as fh:
+            fh.write(b'stale')
+        warnings = []
+        monkeypatch.setattr(eu, 'log_warning', warnings.append)
+
+        def fake_exec(tool_path, args, file_path, overwrite_in_place=False):
+            raise Exception('Temporary file already exists: ' + stale)
+
+        real_remove = eu.os.remove
+        real_replace = eu.os.replace
+
+        def blocked_remove(path):
+            if str(path) == stale:
+                raise RuntimeError('blocked unlink')
+            return real_remove(path)
+
+        def blocked_replace(src, dst):
+            if str(src) == stale:
+                raise RuntimeError('blocked rename')
+            return real_replace(src, dst)
+
+        monkeypatch.setattr(eu, 'get_exiftool_cached', lambda: (True, '/fake/exiftool'))
+        monkeypatch.setattr(eu, '_execute_exiftool', fake_exec)
+        monkeypatch.setattr(eu.os, 'remove', blocked_remove)
+        monkeypatch.setattr(eu.os, 'replace', blocked_replace)
+
+        with pytest.raises(Exception, match='Temporary file already exists'):
+            eu._run_exiftool(['-GPS*='], str(f), strict=True)
+        assert os.path.exists(stale)
+        assert any('清理失败' in w and stale in w for w in warnings)
+        assert f.read_bytes() == b'original-content'  # 原文件未被破坏
 
     def test_make_backup_falls_back_when_cleanup_blocked(self, tmp_path, monkeypatch):
         """同目录备份失败且清理残留备份也被拦截时，仍回退系统临时目录完成备份"""

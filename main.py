@@ -20,6 +20,7 @@ from ui.main_window import MainWindow
 from utils.platform_utils import hide_console_window, get_app_dir
 from utils.i18n import _, load_lang
 from utils.logging_utils import setup_logging, log_exc, log_warning
+from utils.cleanup_utils import purge_backup_cache_async
 
 # macOS 打包版 .app 的 bundle identifier，须与 ImageGeoTagger.spec 中
 # EXE(bundle_identifier=...) 保持一致；不一致时系统对话框语言跟随失效。
@@ -67,6 +68,8 @@ def main():
     hide_console_window()
     # 初始化文件日志（打包版隐藏控制台后异常仍可写入 ~/.imagegeotagger/ 排查）
     setup_logging()
+    # 后台清理陈旧的写前备份缓存（~/.imagegeotagger/backups）
+    purge_backup_cache_async()
 
     root = None
     try:

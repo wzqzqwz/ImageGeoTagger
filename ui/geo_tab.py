@@ -18,15 +18,17 @@ from services.export_service import (
 )
 from utils.i18n import _
 from utils.logging_utils import log_exc
+from utils.cleanup_utils import schedule_folder_cleanup
 from utils.platform_utils import _thread_is_alive, parse_dropped_paths
 from utils.exif_utils import set_raw_write_sidecar
+from utils.app_paths import app_data_dir
 try:
     from tkinterdnd2 import DND_FILES
 except ImportError:
     DND_FILES = None
 
 # RAW GPS 写入方式偏好持久化文件（与语言/窗口配置同目录）
-_RAW_MODE_CONFIG_DIR = os.path.join(os.path.expanduser('~'), '.imagegeotagger')
+_RAW_MODE_CONFIG_DIR = app_data_dir()
 _RAW_MODE_CONFIG_FILE = os.path.join(_RAW_MODE_CONFIG_DIR, 'raw_write_mode.json')
 
 
@@ -409,6 +411,7 @@ class GeoTab:
             self.root_after(lambda e=e: messagebox.showerror(
                 _("错误"), _("提取图像信息时出错: ") + str(e)))
         finally:
+            schedule_folder_cleanup(folder)
             self.root_after(lambda t=threading.current_thread(): self.update_ui_state(False, t))
 
     def _process_wrapper(self):
@@ -418,6 +421,7 @@ class GeoTab:
             self.root_after(lambda e=e: messagebox.showerror(
                 _("错误"), _("处理位置信息时出错: ") + str(e)))
         finally:
+            schedule_folder_cleanup(getattr(self, '_last_scan_folder', '') or '')
             self.root_after(lambda t=threading.current_thread(): self.update_ui_state(False, t))
 
     def root_after(self, callback):
@@ -442,6 +446,8 @@ class GeoTab:
             self.root_after(lambda f=folder: self.show_messagebox(
                 "warning", _("警告"), _("文件不存在: ") + str(f)))
             return
+        # 记录当前扫描目录：处理线程收尾时据此自动清理写入残留
+        self._last_scan_folder = folder
         self.root_after(lambda: self.result_text.config(state='normal'))
         self.root_after(lambda: self.result_text.insert(tk.END, "\n" + _("提取信息中...") + "\n"))
         self.root_after(lambda: self.result_text.see(tk.END))

@@ -30,6 +30,7 @@ from utils.recycle_bin import send_to_recycle_bin
 from ui.tk_safe import safe_after
 from utils.i18n import _, get_language
 from utils.logging_utils import log_exc
+from utils.cleanup_utils import schedule_folder_cleanup
 from services.export_service import csv_safe
 from models.media_file import FileStatus, status_text, status_sort_key
 try:
@@ -878,6 +879,7 @@ class DateTab:
                     self.app.post_to_ui(lambda m=msg: messagebox.showinfo(
                         _("批量重命名"), m, parent=self.app.root))
             finally:
+                schedule_folder_cleanup(getattr(self, '_last_scan_folder', '') or '')
                 self.app.post_to_ui(lambda: setattr(self, '_processing', False))
                 self.app.post_to_ui(lambda: self._set_ui_processing_state(False))
                 self.app.post_to_ui(self.app.release_processing)
@@ -922,6 +924,7 @@ class DateTab:
 
     def _scan_thread(self, folder, scan_mode, scan_skip_with_date,
                      scan_skip_existing=True):
+        self._last_scan_folder = folder
         try:
             self.app.post_to_ui(lambda: self.status_var.set(_("正在扫描文件...")))
             self.app.post_to_ui(lambda: self.progress_var.set(0))
@@ -1060,6 +1063,7 @@ class DateTab:
             self.app.post_to_ui(
                 lambda: self._append_log(_("扫描失败\n")))
         finally:
+            schedule_folder_cleanup(folder)
             self.app.post_to_ui(lambda: setattr(self, '_scanning', False))
             self.app.post_to_ui(lambda: self._set_ui_processing_state(False))
             self.app.post_to_ui(self.app.release_processing)
@@ -1610,6 +1614,7 @@ class DateTab:
             log_exc()
             self.app.post_to_ui(lambda: self.status_var.set(_("处理失败")))
         finally:
+            schedule_folder_cleanup(getattr(self, '_last_scan_folder', '') or '')
             self._set_ui_processing_state(False)
             self.app.post_to_ui(lambda: setattr(self, '_processing', False))
             self.app.post_to_ui(self.app.release_processing)

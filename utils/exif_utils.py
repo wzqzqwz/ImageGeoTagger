@@ -36,6 +36,7 @@ from PIL.ExifTags import TAGS, GPSTAGS
 import piexif
 from utils.i18n import _
 from utils.logging_utils import log_exc, log_warning
+from utils import cleanup_utils
 
 from config import RAW_EXTENSIONS, VIDEO_EXTENSIONS, AUDIO_EXTENSIONS, RAW_XMP_SIDECAR
 from utils.platform_utils import get_startupinfo, get_app_dir
@@ -1156,7 +1157,37 @@ def _safe_remove(path):
     except FileNotFoundError:
         pass
     except Exception as e:
-        log_warning(f"临时/备份文件删除失败（可手动清理）: {path} - {e}")
+        # 删除被拒（SMB 卷/安全软件/权限策略）：先把文件截断为 0 字节，
+        # 立即归还磁盘空间（避免成千上万个 30MB 备份白占十几 GB），
+        # 残留空文件交给目录自动清理/用户择机清理。
+        if cleanup_utils.truncate_release(path):
+            log_warning(f"临时/备份文件删除失败（已截断释放空间，可稍后清理）: {path} - {e}")
+        else:
+            log_warning(f"临时/备份文件删除失败（可手动清理）: {path} - {e}")
+
+
+def _clear_stale_exiftool_tmp(stale_tmp):
+    """清理上次异常退出残留的 `<file>_exiftool_tmp`，为本次写入让出目标名。
+
+    ExifTool（-overwrite_original）只要检测到同名 tmp 存在就会直接报
+    "Temporary file already exists" 拒绝写入。常规做法是删除，但 SMB 网络
+    卷等环境 unlink 可能被拒（Operation not permitted）而 rename 可用，
+    此时把残留 tmp 改名到同目录隐藏文件让位，避免整次写入失败；改名后的
+    残留不阻塞后续写入，仅占空间，可由用户手动清理。
+    """
+    _safe_remove(stale_tmp)
+    if not os.path.exists(stale_tmp):
+        return
+    stale_dir = os.path.dirname(os.path.abspath(stale_tmp))
+    moved = os.path.join(
+        stale_dir, f".igt_stale_tmp_{time.time_ns()}_tmp")
+    try:
+        os.replace(stale_tmp, moved)
+        # 若删除失败时未能截断，改名后补一次截断以归还空间
+        cleanup_utils.truncate_release(moved)
+        log_warning(f"残留临时文件删除失败，已改名让位（可手动清理）: {stale_tmp} -> {moved}")
+    except Exception as e:
+        log_warning(f"残留临时文件清理失败（可手动清理）: {stale_tmp} - {e}")
 
 
 def _restore_from_backup(backup_path, file_path, consume_backup=False):
@@ -1191,8 +1222,62 @@ def _restore_from_backup(backup_path, file_path, consume_backup=False):
         raise
 
 
+# 正在写入（_run_exiftool 执行中）的文件绝对路径集合：
+# 自动清理线程扫描目录时据此跳过，避免删掉写入中的 tmp / 备份
+_ACTIVE_WRITES_LOCK = threading.Lock()
+_ACTIVE_WRITES = set()
+
+
+def is_active_write(path):
+    """路径是否正在被本进程的 ExifTool 写入流程使用（自动清理跳过）。"""
+    try:
+        abs_path = os.path.abspath(os.fspath(path))
+    except Exception:
+        return False
+    with _ACTIVE_WRITES_LOCK:
+        return abs_path in _ACTIVE_WRITES
+
+
+def run_if_inactive(base_path, action):
+    """在同一把锁内确认 base_path 当前没有写入任务后执行 action()。
+
+    自动清理线程用它原子地完成「检查是否活跃 + 删除/改名」，消除
+    「刚检查完没在写、另一线程随即开始写入」的竞态窗口。正在写入时
+    跳过并返回 False。
+    """
+    try:
+        abs_path = os.path.abspath(os.fspath(base_path))
+    except Exception:
+        return False
+    with _ACTIVE_WRITES_LOCK:
+        if abs_path in _ACTIVE_WRITES:
+            return False
+        action()
+        return True
+
+
 def _run_exiftool(args, file_path, strict=False, external_backup=None,
                   overwrite_in_place=False):
+    """标记文件为活跃写入后执行 ExifTool 写入（并发清理的互斥保护）。"""
+    try:
+        abs_path = os.path.abspath(os.fspath(file_path))
+    except Exception:
+        abs_path = None
+    if abs_path is not None:
+        with _ACTIVE_WRITES_LOCK:
+            _ACTIVE_WRITES.add(abs_path)
+    try:
+        return _run_exiftool_impl(
+            args, file_path, strict=strict, external_backup=external_backup,
+            overwrite_in_place=overwrite_in_place)
+    finally:
+        if abs_path is not None:
+            with _ACTIVE_WRITES_LOCK:
+                _ACTIVE_WRITES.discard(abs_path)
+
+
+def _run_exiftool_impl(args, file_path, strict=False, external_backup=None,
+                       overwrite_in_place=False):
     """运行 ExifTool 命令行工具
 
     使用固定的参数组合：
@@ -1204,11 +1289,11 @@ def _run_exiftool(args, file_path, strict=False, external_backup=None,
     执行路径：优先使用常驻进程池（-stay_open，省去每文件 perl 进程启动），
     池执行层故障时自动回退到独立进程模式；两条路径的写入安全性一致。
 
-    写前备份：覆盖写入前先把原文件完整复制到同目录（同盘，速度快，
-    目录不可写时回退系统临时目录），写入成功后删除备份，任何异常路径
-    （ExifTool 失败/被中断/严格校验不通过）都会自动用备份恢复原文件。
-    多方法串行写入（视频/音频多个容器逐个尝试）时传入 external_backup
-    只备份一次，避免每个方法都对大文件重复整文件复制。
+    写前备份：覆盖写入前先把原文件完整复制到程序本地备份缓存目录
+    （~/.imagegeotagger/backups，目录不可用时回退系统临时目录），写入成功后
+    删除备份，任何异常路径（ExifTool 失败/被中断/严格校验不通过）都会自动
+    用备份恢复原文件。多方法串行写入（视频/音频多个容器逐个尝试）时传入
+    external_backup 只备份一次，避免每个方法都对大文件重复整文件复制。
 
     Args:
         args: ExifTool 参数列表
@@ -1238,7 +1323,7 @@ def _run_exiftool(args, file_path, strict=False, external_backup=None,
     if os.path.isfile(file_path):
         stale_tmp = f"{file_path}_exiftool_tmp"
         if os.path.exists(stale_tmp):
-            _safe_remove(stale_tmp)
+            _clear_stale_exiftool_tmp(stale_tmp)
 
     restore_ok = False
     # 记录原始访问/修改/创建时间：ExifTool -P 只保留修改时间，创建时间在
@@ -1329,25 +1414,58 @@ def _run_exiftool(args, file_path, strict=False, external_backup=None,
             _safe_remove(backup_path)
 
 
+def _backup_cache_dir():
+    """写前备份的本地缓存目录（不存在/不可写时返回 None，回退系统临时目录）。"""
+    try:
+        return cleanup_utils.backup_cache_dir()
+    except Exception:
+        return None
+
+
+def _backup_name_parts(file_path):
+    """从原文件名生成可读的备份名片段：保留原主文件名（清洗非法字符、
+    限制字节长度），保证人工看到备份名就知道对应哪张照片。"""
+    base = os.path.basename(os.fspath(file_path))
+    root, ext = os.path.splitext(base)
+    root = re.sub(r'[\\/:*?"<>|\x00-\x1f]', '_', root) or 'file'
+    raw = root.encode('utf-8', 'replace')
+    if len(raw) > 100:
+        root = raw[:100].decode('utf-8', 'ignore')
+    ext = re.sub(r'[\\/:*?"<>|\x00-\x1f]', '_', ext)[:16] or '.bin'
+    return root, ext
+
+
 def _make_backup(file_path):
-    """写前备份：优先原文件同目录（同盘复制快），目录不可写时回退系统临时目录
+    """写前备份：优先放到程序本地缓存目录（~/.imagegeotagger/backups），
+    避免把 .igt_bak_* 隐藏文件写进用户的照片目录；缓存目录不可用时回退
+    系统临时目录。本地读+本地写比原来「从网络盘读再写回同一网络盘」更快，
+    且删除失败也不会在照片文件夹里留下残留（缓存由启动清理回收）。
+
+    备份文件名形如
+      .igt_bak_<时间戳>_<原文件名>_<随机8位>.<扩展名>
+    人工看名字即知对应哪张照片；复制并校验大小成功后，再在
+    ~/.imagegeotagger/backup_ledger.jsonl 记录备份→原文件完整路径
+    （用于跨目录同名文件或名字被截断时精确查询）。
 
     复制完成后校验备份大小与源文件一致——进程被杀/磁盘满/权限拦截
     可能留下 0 字节或截断的备份，用它恢复会毁掉原文件。
     """
     file_path = os.fspath(file_path)
-    ext = os.path.splitext(file_path)[1] or '.bin'
-    base_dir = os.path.dirname(os.path.abspath(file_path))
+    root, ext = _backup_name_parts(file_path)
+    stamp = time.strftime('%Y%m%d-%H%M%S')
+    prefix = f'.igt_bak_{stamp}_{root}_'
     src_size = os.path.getsize(file_path)
     tried = []
-    for d in (base_dir, None):  # None = 系统临时目录
+    for d in (_backup_cache_dir(), None):  # None = 系统临时目录
         backup_path = None
         try:
-            fd, backup_path = tempfile.mkstemp(prefix='.igt_bak_', suffix=ext, dir=d)
+            fd, backup_path = tempfile.mkstemp(prefix=prefix, suffix=ext, dir=d)
             os.close(fd)
             shutil.copy2(file_path, backup_path)
             if os.path.getsize(backup_path) != src_size:
                 raise IOError(_("备份文件大小与源文件不一致"))
+            # 仅在备份完整可用后登记台账，复制失败不留下无效条目
+            cleanup_utils.record_backup(backup_path, file_path)
             return backup_path
         except Exception:
             if backup_path:
