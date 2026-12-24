@@ -547,10 +547,12 @@
   "GCJ-02（高德 / Apple 地图）": "GCJ-02 (Amap / Apple Maps)",
   "BD-09（百度地图）": "BD-09 (Baidu Maps)",
   "非 WGS84 坐标保存时会自动转换为 WGS84 写入照片": "Les coordonnées non WGS84 sont automatiquement converties en WGS84 lors de l'enregistrement.",
-  "复制格式为「经度, 纬度」；若复制「GCJ-02」一栏，请将坐标类型选为 GCJ-02（会自动转为 WGS84）。Apple 地图网页版点击已不显示坐标。": "Le format copié est « longitude, latitude » ; si vous copiez la section « GCJ-02 », sélectionnez GCJ-02 dans Type de coordonnées (conversion automatique en WGS84). La version web d'Apple Maps n'affiche plus de coordonnées au clic.",
+  "支持粘贴带 lat/lon 标签或无标签的「经度, 纬度」坐标；若复制「GCJ-02」一栏，请将坐标类型选为 GCJ-02（会自动转为 WGS84）。Apple 地图网页版点击已不显示坐标。": "Collez des coordonnées avec libellés lat/lon ou au format « longitude, latitude » sans libellé ; si vous copiez la section « GCJ-02 », sélectionnez GCJ-02 dans Type de coordonnées (conversion automatique en WGS84). La version web d'Apple Maps n'affiche plus de coordonnées au clic.",
   "GPX 文件 {0} 声明坐标系为 {1}，已转换为 WGS84": "Le fichier GPX {0} déclare le système de coordonnées {1} ; converti en WGS84",
   "GPX 文件 {0} 坐标系声明冲突，已按 WGS84 处理": "Le fichier GPX {0} contient des déclarations de système de coordonnées contradictoires ; traité comme WGS84",
   " 个文件读取失败，详见日志": " fichier(s) n'ont pas pu être lus, voir le journal",
   "恢复文件大小与备份不一致": "La taille du fichier restauré ne correspond pas à la sauvegarde",
-  "无法解析 GPX 时间: {0}": "Impossible d'analyser l'heure GPX : {0}"
+  "无法解析 GPX 时间: {0}": "Impossible d'analyser l'heure GPX : {0}",
+  "ExifTool 常驻进程不存在": "Le processus résident ExifTool n'existe pas",
+  "ExifTool 常驻进程已关闭": "Le processus résident ExifTool a été fermé"
 }

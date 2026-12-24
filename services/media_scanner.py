@@ -18,7 +18,8 @@ from config import (
 from utils.exif_utils import (
     extract_exif_metadata, extract_pil_gps, extract_video_gps_with_exiftool,
     extract_raw_gps_with_exiftool, extract_media_datetime_exiftool,
-    extract_image_gps_with_exiftool,
+    extract_image_gps_with_exiftool, extract_audio_metadata_with_exiftool,
+    jpeg_has_xmp,
 )
 from utils.gpx_utils import parse_gpx_file
 from utils.media_utils import get_file_creation_datetime
@@ -135,8 +136,12 @@ def scan_folder(folder_path, progress_callback=None, only_process_with_date=Fals
             done += 1
             try:
                 info = fut.result()
-                # 如果设置了只处理有日期的文件，跳过无日期的
-                if only_process_with_date and info.dt is None:
+                # 如果设置了只处理有日期的文件，跳过无日期的。
+                # 清空日期后的图像经 blank_exif_dates 写入 0001:01:01 哨兵，
+                # 回读为 datetime.min（非 None）；与清空后的视频/音频（回读
+                # None）保持一致，哨兵日期同样视为无有效日期跳过。
+                if only_process_with_date and (
+                        info.dt is None or info.dt == datetime.min):
                     skipped_count += 1
                 # 根据是否有 GPS 信息分类
                 elif info.latitude is not None and info.longitude is not None:
@@ -197,14 +202,18 @@ def _extract_file_info(file_path, only_process_with_date=False):
     if ext not in ALL_MEDIA_EXTENSIONS:
         return info
 
-    # 音频文件：勾选「只处理有原始日期的文件」时必须用 ExifTool 准确判断音频
-    # 是否已有拍摄日期（m4a/mp3 等可携带 XMP/QuickTime 日期），否则带日期的
-    # 音频会被误跳过；未勾选时保持零 ExifTool 调用（批量扫描千级 MP3 时
-    # 逐文件探测开销大），日期直接回退文件系统创建/修改时间
+    # 音频文件：始终用 ExifTool 一次读取容器日期与 XMP/QuickTime GPS，
+    # 与视频/图像分支保持一致（音频 GPS 经 XMP 写入，容器日期在 QuickTime/
+    # ID3/Vorbis；若跳过读取，编辑位置或写入日期后重扫会「丢失」元数据）。
+    # 仅在未启用「只处理有原始日期的文件」且容器内无日期时回退文件系统时间。
     if ext in AUDIO_EXTENSIONS:
-        if only_process_with_date:
-            info.dt = extract_media_datetime_exiftool(file_path)
-        else:
+        lat, lon, alt, dt = extract_audio_metadata_with_exiftool(file_path)
+        info.latitude = lat
+        info.longitude = lon
+        info.altitude = alt
+        if dt:
+            info.dt = dt
+        elif not only_process_with_date:
             dt = get_file_creation_datetime(Path(file_path))
             if not dt:
                 try:
@@ -229,7 +238,8 @@ def _extract_file_info(file_path, only_process_with_date=False):
             dt = get_file_creation_datetime(Path(file_path))
             if dt:
                 info.dt = dt
-        if only_process_with_date and info.dt is None:
+        if only_process_with_date and (
+                info.dt is None or info.dt == datetime.min):
             return info
         return info
 
@@ -257,12 +267,19 @@ def _extract_file_info(file_path, only_process_with_date=False):
             info.longitude = lon
             info.altitude = alt
 
+    # JPEG 仅在确实含有 XMP APP1 段且 EXIF/Pillow 未读到日期或 GPS 时才
+    # 补读 ExifTool（仅含 XMP 元数据的 JPEG 也能被扫描识别）；普通无 XMP 的
+    # JPEG 不产生额外 ExifTool 调用，保持快路径
+    has_xmp = False
+    if ext in PIE_SUPPORTED_EXTENSIONS and (
+            info.dt is None
+            or (info.latitude is None and info.longitude is None)):
+        has_xmp = jpeg_has_xmp(file_path)
+
     # WebP/HEIC/GIF/BMP 以及 exifread 读不到日期的 RAW（CR3/RAF 等）：
     # 用 ExifTool 补读拍摄日期（与日期页/日期处理服务的判定保持一致），
     # 避免时间匹配把文件修改时间当成拍摄时间，或「只处理有日期」时被误跳过。
-    # JPEG 由 exifread 读取，无日期时保持原有回退逻辑，不为每个无 EXIF 的
-    # JPEG 额外启动/调用 ExifTool
-    if info.dt is None and ext not in PIE_SUPPORTED_EXTENSIONS:
+    if info.dt is None and (ext not in PIE_SUPPORTED_EXTENSIONS or has_xmp):
         et_dt = extract_media_datetime_exiftool(file_path)
         if et_dt is not None:
             info.dt = et_dt
@@ -271,7 +288,7 @@ def _extract_file_info(file_path, only_process_with_date=False):
     # Pillow 都读不到；用 ExifTool 读取 EXIF:/XMP:/Composite: GPS 键回读，
     # 保证写入成功即可被重新扫描识别（否则位置信息重扫后消失）
     if (info.latitude is None and info.longitude is None
-            and ext in EXIFTOOL_XMP_GPS_EXTENSIONS):
+            and (ext in EXIFTOOL_XMP_GPS_EXTENSIONS or has_xmp)):
         et_lat, et_lon, et_alt = extract_image_gps_with_exiftool(file_path)
         if et_lat is not None and et_lon is not None:
             info.latitude = et_lat

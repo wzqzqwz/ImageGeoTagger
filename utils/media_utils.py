@@ -43,7 +43,32 @@ def format_gps_coord(value):
     """
     if value is None:
         return ''
-    return f"{value:.8f}".rstrip('0').rstrip('.')
+    s = f"{value:.8f}".rstrip('0').rstrip('.')
+    # 负零/绝对值小于 1e-8 的负数经格式化会得到 "-0"，
+    # 与对话框 _format_parsed_coord 一致归一为 "0"
+    return '0' if s in ('', '-0') else s
+
+
+def format_gps_for_clipboard(lat, lon, alt=None):
+    """生成带标签、可无歧义回读的坐标剪贴板文本
+
+    不能只输出无标签的「经度, 纬度」：当经度落在 [-90, 90]（欧洲、非洲、
+    中东等）时，解析端无法仅凭数值区分经纬顺序，会按「纬度, 经度」解析
+    导致经纬互换。使用 lat/lon/alt 标签后，解析器按标签取值，与 UI 语言
+    无关且不受数值范围影响。
+
+    Args:
+        lat: 纬度
+        lon: 经度
+        alt: 高度或 None
+
+    Returns:
+        str: 形如 "lat: 48.8566, lon: 2.3522" 或 "... , alt: 10" 的文本
+    """
+    parts = [f"lat: {format_gps_coord(lat)}", f"lon: {format_gps_coord(lon)}"]
+    if alt is not None:
+        parts.append(f"alt: {format_gps_coord(alt)}")
+    return ", ".join(parts)
 
 
 def parse_datetime_from_filename(filename):
@@ -86,7 +111,12 @@ def parse_datetime_from_filename(filename):
     return None
 
 
-QUICKTIME_EXTENSIONS = frozenset({'.mov', '.mp4', '.m4v', '.3gp', '.3g2'})
+# QuickTime/ISO BMFF 容器：视频（MOV/MP4 等）与音频（M4A/M4B/M4R）共用
+# 相同的创建日期结构，read_quicktime_datetime 对两类都可解析
+QUICKTIME_EXTENSIONS = frozenset({
+    '.mov', '.mp4', '.m4v', '.3gp', '.3g2',
+    '.m4a', '.m4b', '.m4r',
+})
 
 
 def get_file_creation_datetime(file_path):
@@ -119,7 +149,7 @@ def get_existing_datetime(file_path, fallback_to_fs=True):
 
     优先级（从高到低）：
       1. EXIF 拍摄日期（适用于图像文件）
-      2. QuickTime 创建日期（适用于 MOV/MP4 视频）
+      2. QuickTime 创建日期（适用于 MOV/MP4/M4A 等 QuickTime 容器）
       3. 文件系统创建时间（fallback_to_fs 为 True 时）
       4. 文件系统修改时间（fallback_to_fs 为 True 时）
 
@@ -145,7 +175,7 @@ def get_existing_datetime(file_path, fallback_to_fs=True):
         if dt is not None:
             return dt
 
-    # 第二优先级：QuickTime 日期（仅视频文件）
+    # 第二优先级：QuickTime 日期（MOV/MP4 视频与 M4A/M4B/M4R 音频）
     if file_path.suffix.lower() in QUICKTIME_EXTENSIONS:
         dt = read_quicktime_datetime(file_path)
         if dt is not None:

@@ -19,7 +19,7 @@ from services.export_service import (
 from ui.tk_safe import pulse_progress, safe_after
 from utils.i18n import _
 from utils.logging_utils import log_exc
-from utils.media_utils import format_gps_coord
+from utils.media_utils import format_gps_coord, format_gps_for_clipboard
 from utils.datetime_utils import to_local_naive
 
 
@@ -283,6 +283,12 @@ class ResultsWindow:
                 tree.insert('', 'end', values=_format_row(i, filtered_data[i]))
             for i in range(common, n_old):
                 tree.delete(children[i])
+            # 记录与树行顺序一致的文件对象：编辑对话框保存时按对象重定位
+            # 当前行，避免刷新/重排后使用创建菜单时的旧 iid 误删/误改他行
+            try:
+                tree._row_objects = list(filtered_data)
+            except Exception:
+                log_exc()
             # 按对象恢复选中：仍在列表中的保留选中，已移出/被删的取消选中
             if saved_selection:
                 wanted = set(id(o) for o in saved_selection)
@@ -747,6 +753,34 @@ class ResultsWindow:
         self._tab_frames['gpx'] = frame
         tree._gpx_state = gpx_state
 
+        def _capture_live_targets(selected_items):
+            """把当前选中的树行解析为底层 GpsPoint 对象引用
+
+            菜单弹出期间 refresh() 可能重建 GPX 树行并原地替换
+            gpx_state['data']/['indices']，旧树 iid 会失效或指向其他行；
+            捕获对象引用后按对象身份在最新 self.app.gps_data 中定位删除。
+            """
+            targets = []
+            indices = gpx_state.get('indices') or []
+            data = gpx_state.get('data') or []
+            for s in selected_items:
+                try:
+                    idx = tree.index(s)
+                except tk.TclError:
+                    continue
+                if not (0 <= idx < len(data)):
+                    continue
+                live = indices[idx] if idx < len(indices) else None
+                try:
+                    if live is not None and 0 <= live < len(self.app.gps_data):
+                        targets.append(self.app.gps_data[live])
+                    else:
+                        targets.append(data[idx])
+                except Exception:
+                    log_exc()
+                    targets.append(data[idx])
+            return targets
+
         def show_gpx_context_menu(event):
             item_id = tree.identify_row(event.y)
             if not item_id:
@@ -767,6 +801,7 @@ class ResultsWindow:
                     return
                 if 0 <= idx < len(gpx_data_list):
                     point = gpx_data_list[idx]
+                    live_targets = _capture_live_targets(sel)
                     menu.add_command(label=_("查看详情"),
                                      command=lambda: GpxPointDetails(self.app, point, self.geo_tab))
                     if point.get('latitude') is not None and point.get('longitude') is not None:
@@ -785,8 +820,8 @@ class ResultsWindow:
                     menu.add_command(label=_("导出此点"),
                                      command=lambda: self._export_gpx_point(point))
                     menu.add_command(label=_("删除此点"),
-                                     command=lambda: self._remove_gpx_points(
-                                         tree, sel, gpx_state))
+                                     command=lambda t=live_targets: self._remove_gpx_points(
+                                         tree, sel, gpx_state, target_live=t))
             else:
                 selected_points = []
                 for s in sel:
@@ -796,6 +831,7 @@ class ResultsWindow:
                         continue
                     if 0 <= idx < len(gpx_data_list):
                         selected_points.append(gpx_data_list[idx])
+                live_targets = _capture_live_targets(sel)
                 menu.add_command(
                     label=_("轨迹点统计"),
                     command=lambda pts=selected_points: self._show_gpx_stats(pts))
@@ -805,8 +841,8 @@ class ResultsWindow:
                 menu.add_separator()
                 menu.add_command(
                     label=_("删除轨迹点"),
-                    command=lambda pts=selected_points: self._remove_gpx_points(
-                        tree, sel, gpx_state))
+                    command=lambda t=live_targets: self._remove_gpx_points(
+                        tree, sel, gpx_state, target_live=t))
 
             try:
                 menu.tk_popup(event.x_root, event.y_root)
@@ -817,7 +853,11 @@ class ResultsWindow:
             item_id = tree.identify_row(event.y)
             if not item_id:
                 return
-            idx = tree.index(item_id)
+            try:
+                idx = tree.index(item_id)
+            except tk.TclError:
+                # 双击与刷新竞态：行已不存在
+                return
             gpx_data_list = gpx_state['data']
             if 0 <= idx < len(gpx_data_list):
                 GpxPointDetails(self.app, gpx_data_list[idx], self.geo_tab)
@@ -834,7 +874,9 @@ class ResultsWindow:
     def _copy_gpx_coords(self, point):
         lat, lon = point.get('latitude'), point.get('longitude')
         alt = point.get('altitude')
-        text = f"{lon}, {lat}" + (f", {alt}" if alt is not None else "")
+        # 带 lat/lon 标签输出，避免经度 ≤ 90 时无标签「经度, 纬度」被解析器
+        # 按「纬度, 经度」解读造成经纬互换
+        text = format_gps_for_clipboard(lat, lon, alt)
         self.app.root.clipboard_clear()
         self.app.root.clipboard_append(text)
         messagebox.showinfo(_("已复制"), _("坐标已复制到剪贴板:\n") + text,
@@ -885,21 +927,43 @@ class ResultsWindow:
             lines.append(_("高度范围: ") + f"{min(alts):.2f}" + _(" 到 ") + f"{max(alts):.2f}" + _(" 米"))
         messagebox.showinfo(_("轨迹点统计"), "\n".join(lines), parent=self.window)
 
-    def _remove_gpx_points(self, tree, selected_items, gpx_state):
+    def _remove_gpx_points(self, tree, selected_items, gpx_state, target_live=None):
         gpx_data_list = gpx_state['data']
         indices = gpx_state['indices']
-        count = len(selected_items)
+        if target_live is not None:
+            targets = [t for t in target_live if t is not None]
+            count = len(targets)
+        else:
+            targets = None
+            count = len(selected_items)
+        if not count:
+            return
         if not messagebox.askyesno(_("确认删除"), _("确定要从列表中删除这 ") + str(count) + _(" 个轨迹点吗？\n（不会删除原始 GPX 文件）"),
                                    parent=self.window):
             return
-        # 按行号定位选中项：树项存在即行号有效，行号对应 gpx_state 中的
-        # data/indices。同时间同坐标的多个点（如停车记录）按键值匹配会
+        if targets is not None:
+            # 菜单命令使用创建时捕获的 GpsPoint 引用：按对象身份在当前
+            # self.app.gps_data 定位删除，完全不受 refresh 重建树行影响。
+            # 目标在等待确认期间已被重扫替换（按身份找不到）时不误删其他点。
+            with self.app.lock:
+                live_idxs = [i for i, p in enumerate(self.app.gps_data)
+                             if any(p is t for t in targets)]
+                for idx in sorted(set(live_idxs), reverse=True):
+                    if 0 <= idx < len(self.app.gps_data):
+                        del self.app.gps_data[idx]
+            self.refresh()
+            return
+        # 兼容旧调用：按行号定位选中项（树项存在即行号有效，行号对应
+        # gpx_state 中的 data/indices）。同时间同坐标的多个点按键值匹配会
         # 删掉第一个而非用户选中的那一行，行号定位无此歧义。
         selected_idx = []
         for s in selected_items:
             if not tree.exists(s):
                 continue
-            idx = tree.index(s)
+            try:
+                idx = tree.index(s)
+            except tk.TclError:
+                continue
             if 0 <= idx < len(gpx_data_list):
                 selected_idx.append(idx)
 

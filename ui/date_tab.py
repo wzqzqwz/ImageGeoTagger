@@ -19,7 +19,7 @@ from utils.media_utils import (
     parse_datetime_from_filename, get_existing_datetime,
     get_file_creation_datetime
 )
-from utils.exif_utils import extract_media_datetime_exiftool
+from utils.exif_utils import extract_media_datetime_exiftool, jpeg_has_xmp
 from config import ALL_MEDIA_EXTENSIONS, PIE_SUPPORTED_EXTENSIONS
 from ui.dialogs import (
     EditShootingDateDialog, CompletionDialog
@@ -30,7 +30,7 @@ from utils.platform_utils import (
 from utils.recycle_bin import send_to_recycle_bin
 from ui.tk_safe import safe_after
 from utils.i18n import _, get_language
-from utils.logging_utils import log_exc
+from utils.logging_utils import log_exc, log_warning
 from utils.cleanup_utils import schedule_folder_cleanup
 from services.export_service import csv_safe
 from models.media_file import FileStatus, status_text, status_sort_key
@@ -550,44 +550,65 @@ class DateTab:
             self.date_tree.selection_set(item_id)
             sel = [item_id]
 
+        # 在菜单创建时快照选中行对应的文件路径/对象：菜单弹出期间列表
+        # 可能被刷新/重排（_update_preview 重建树行），点击时再按旧 iid
+        # 读取树行会取到其他文件或抛 TclError。命令一律基于此快照执行。
+        selected_paths = []
+        selected_fis = []
+        for s in sel:
+            try:
+                vals = self.date_tree.item(s, 'values')
+            except Exception:
+                continue
+            if not vals or len(vals) < 7:
+                continue
+            fp = vals[6]
+            if fp not in selected_paths:
+                selected_paths.append(fp)
+            fi = None
+            for f in self.files_to_process:
+                if str(f.get('path', '')) == fp:
+                    fi = f
+                    break
+            if fi is not None and fi not in selected_fis:
+                selected_fis.append(fi)
+
         menu = tk.Menu(self.date_tree, tearoff=0)
 
         if len(sel) == 1:
-            values = self.date_tree.item(item_id, 'values')
-            if values and len(values) >= 7:
-                file_path = values[6]
-                file_info = None
-                for f in self.files_to_process:
-                    fp = str(f.get('path', ''))
-                    if fp == file_path:
-                        file_info = f
-                        break
-
+            file_path = selected_paths[0] if selected_paths else None
+            file_info = selected_fis[0] if selected_fis else None
+            if file_path:
                 menu.add_command(label=_("打开"),
-                                 command=lambda: open_file_with_system(file_path))
-                menu.add_command(
-                    label=_("重命名文件"),
-                    command=lambda: self._rename_single(file_info, item_id))
-                menu.add_command(
-                    label=_("编辑拍摄日期"),
-                    command=lambda: EditShootingDateDialog(
-                        self.app, file_info, self.date_tree, item_id,
-                        self.app.root, self, is_date_tab=True))
+                                 command=lambda p=file_path: open_file_with_system(p))
+                if file_info is not None:
+                    menu.add_command(
+                        label=_("重命名文件"),
+                        command=lambda fi=file_info: self._rename_single(fi, None))
+                    menu.add_command(
+                        label=_("编辑拍摄日期"),
+                        command=lambda fi=file_info: EditShootingDateDialog(
+                            self.app, fi, self.date_tree, None,
+                            self.app.root, self, is_date_tab=True))
                 menu.add_command(
                     label=_("显示文件位置"),
-                    command=lambda: show_file_in_explorer(file_path))
+                    command=lambda p=file_path: show_file_in_explorer(p))
                 menu.add_separator()
                 menu.add_command(
                     label=_("从序列中删除"),
-                    command=lambda: self._remove_items(sel))
+                    command=lambda p=selected_paths: self._remove_items(
+                        sel, selected_paths=p))
                 menu.add_command(
                     label=_("从磁盘中删除"),
-                    command=lambda: self._delete_items(sel))
+                    command=lambda p=selected_paths: self._delete_items(
+                        sel, selected_paths=p))
         else:
             menu.add_command(label=_("从序列中删除"),
-                             command=lambda: self._remove_items(sel))
+                             command=lambda p=selected_paths: self._remove_items(
+                                 sel, selected_paths=p))
             menu.add_command(label=_("从磁盘中删除"),
-                             command=lambda: self._delete_items(sel))
+                             command=lambda p=selected_paths: self._delete_items(
+                                 sel, selected_paths=p))
             menu.add_separator()
             path_to_file = {}
             for f in self.files_to_process:
@@ -595,60 +616,84 @@ class DateTab:
                 path_to_file[p] = f
             menu.add_command(
                 label=_("批量重命名文件"),
-                command=lambda sel=sel, ptf=path_to_file: self._batch_rename_items(
-                    sel, ptf))
+                command=lambda sel=sel, ptf=path_to_file, fs=selected_fis: self._batch_rename_items(
+                    sel, ptf, files=fs))
             menu.add_command(
                 label=_("批量修改拍摄日期"),
-                command=lambda sel=sel, ptf=path_to_file: self._batch_set_dates_from_filename(
-                    sel, ptf))
+                command=lambda sel=sel, ptf=path_to_file, fs=selected_fis: self._batch_set_dates_from_filename(
+                    sel, ptf, files=fs))
 
         try:
             menu.tk_popup(event.x_root, event.y_root)
         finally:
             menu.grab_release()
 
-    def _remove_items(self, selected_items):
+    def _remove_items(self, selected_items, selected_paths=None):
         if getattr(self, '_processing', False):
             messagebox.showwarning(_("警告"), _("正在处理中，请等待当前任务完成"))
             return
         if getattr(self, '_scanning', False):
             messagebox.showwarning(_("警告"), _("正在扫描中，请等待扫描完成"))
             return
-        count = len(selected_items)
+        if selected_paths is not None:
+            items_to_remove = [str(p) for p in selected_paths]
+        else:
+            items_to_remove = []
+            for item_id in selected_items:
+                try:
+                    values = self.date_tree.item(item_id, 'values')
+                except Exception:
+                    continue
+                if values and len(values) >= 7:
+                    items_to_remove.append(values[6])
+        count = len(items_to_remove)
+        if not count:
+            return
         if not messagebox.askyesno(_("确认删除"),
                                     _("确定要从处理序列中删除这 ") + str(count) + _(" 个文件吗？")):
             return
-
-        items_to_remove = []
-        for item_id in selected_items:
-            values = self.date_tree.item(item_id, 'values')
-            if values and len(values) >= 7:
-                items_to_remove.append(values[6])
 
         # 路径映射查找，避免对每个选中行线性扫描 files_to_process（O(sel×n)）
         remove_paths = set(items_to_remove)
         self.files_to_process[:] = [
             f for f in self.files_to_process if str(f.get('path', '')) not in remove_paths]
 
-        for item_id in selected_items:
-            try:
-                self.date_tree.delete(item_id)
-            except Exception:
-                log_exc()
-
+        # 不在点击时按旧 iid 删行：_update_preview 会整表重建，避免旧 id 失效
         self._update_preview()
         self.status_var.set(_("就绪 - 共 ") + str(len(self.files_to_process)) + _(" 个文件"))
         self._append_log(_("已从序列中删除 ") + str(count) + _(" 个文件\n"))
         self._pulse_progress()
 
-    def _delete_items(self, selected_items):
+    def _delete_items(self, selected_items, selected_paths=None):
         if getattr(self, '_processing', False):
             messagebox.showwarning(_("警告"), _("正在处理中，请等待当前任务完成"))
             return
         if getattr(self, '_scanning', False):
             messagebox.showwarning(_("警告"), _("正在扫描中，请等待扫描完成"))
             return
-        count = len(selected_items)
+        # 主线程解析路径（Tk 调用不能在 worker 线程执行）；
+        # 去重：同一路径被选中多次时只删除一次，避免重复删除误报失败。
+        # 菜单命令传入创建菜单时的路径快照，不依赖可能已失效的旧 iid。
+        if selected_paths is None:
+            raw_paths = []
+            for item_id in selected_items:
+                try:
+                    values = self.date_tree.item(item_id, 'values')
+                except Exception:
+                    continue
+                if values and len(values) >= 7:
+                    raw_paths.append(values[6])
+        else:
+            raw_paths = list(selected_paths)
+        seen = set()
+        paths = []
+        for p in raw_paths:
+            if p not in seen:
+                seen.add(p)
+                paths.append(p)
+        count = len(paths)
+        if not count:
+            return
         if count > 1:
             msg = _("确定要将这 ") + str(count) + _(" 个文件移至回收站吗？")
         else:
@@ -660,15 +705,6 @@ class DateTab:
         if not self.app.acquire_processing():
             messagebox.showwarning(_("警告"), _("其他任务正在处理中，请等待完成"), parent=self.app.root)
             return
-        # 主线程解析路径（Tk 调用不能在 worker 线程执行）；
-        # 去重：同一路径被选中多次时只删除一次，避免重复删除误报失败
-        seen = set()
-        paths = []
-        for item_id in selected_items:
-            values = self.date_tree.item(item_id, 'values')
-            if values and len(values) >= 7 and values[6] not in seen:
-                seen.add(values[6])
-                paths.append(values[6])
 
         def worker():
             # 顶层兜底：回收站调用异常时线程不能静默死亡，
@@ -785,24 +821,43 @@ class DateTab:
         self._append_log(_("已重命名") + ": " + os.path.basename(file_path) + " → " + new_name + "\n")
         self._update_preview()
 
-    def _batch_rename_items(self, selected_items, path_to_file):
+    def _batch_rename_items(self, selected_items, path_to_file, files=None):
         if getattr(self, '_processing', False):
             messagebox.showwarning(_("警告"), _("正在处理中，请等待当前任务完成"))
             return
         if getattr(self, '_scanning', False):
             messagebox.showwarning(_("警告"), _("正在扫描中，请等待扫描完成"))
             return
+        candidates = []
+        if files is not None:
+            seen = set()
+            for fi in files:
+                if not fi:
+                    continue
+                fp = str(fi.get('path', ''))
+                if not fp or fp in seen:
+                    continue
+                seen.add(fp)
+                candidates.append((fi, fp))
+        else:
+            seen = set()
+            for item_id in selected_items:
+                try:
+                    vals = self.date_tree.item(item_id, 'values')
+                except Exception:
+                    continue
+                if len(vals) < 7:
+                    continue
+                file_path = vals[6]
+                if file_path in seen or file_path not in path_to_file:
+                    continue
+                seen.add(file_path)
+                fi = path_to_file.get(file_path)
+                if fi is None:
+                    continue
+                candidates.append((fi, file_path))
         to_rename = []
-        for item_id in selected_items:
-            vals = self.date_tree.item(item_id, 'values')
-            if len(vals) < 7:
-                continue
-            file_path = vals[6]
-            if file_path not in path_to_file:
-                continue
-            fi = path_to_file.get(file_path)
-            if fi is None:
-                continue
+        for fi, file_path in candidates:
             if fi.get('status') != FileStatus.PENDING_RENAME:
                 continue
             # 不能用树列显示文本当目标名：_gen_new_name 返回 None 时
@@ -955,9 +1010,13 @@ class DateTab:
             # 第一阶段：先完整收集文件列表，确定总文件数，
             # 避免边遍历边处理时总数未定导致进度条来回跳动
             all_files = []
-            # onerror 跳过无法访问的目录，避免一个无权限子目录中断整个扫描
+            # onerror 跳过无法访问的目录，避免一个无权限子目录中断整个扫描；
+            # 累计无法访问的目录数并在扫描结束时汇总告警（不再静默吞掉）
+            walk_errors = [0]
+
             def _on_walk_error(exc):
-                pass
+                walk_errors[0] += 1
+
             for r, dirs, fs in os.walk(folder, onerror=_on_walk_error):
                 # 跳过隐藏子目录（.Trashes/.Spotlight-V100 等系统目录）：
                 # 其中普通命名的照片不应被纳入扫描与后续写入
@@ -1018,10 +1077,13 @@ class DateTab:
                     # 先只取 EXIF/QuickTime 元数据日期（不带文件系统兜底），
                     # 避免文件系统创建/修改时间把无 EXIF 日期的文件误标为已有日期
                     existing = get_existing_datetime(p, fallback_to_fs=False)
-                    if existing is None and p.suffix.lower() not in PIE_SUPPORTED_EXTENSIONS:
+                    if existing is None and (
+                            p.suffix.lower() not in PIE_SUPPORTED_EXTENSIONS
+                            or jpeg_has_xmp(str(p))):
                         # 与处理阶段（date_processor.process_file）判定保持一致：
                         # RAW(CR3/RAF 等非 TIFF 系)/MKV/AVI 等 exifread/QuickTime
-                        # 读不到日期的格式用 ExifTool 补读，避免预览与处理结果不一致
+                        # 读不到日期的格式用 ExifTool 补读；含 XMP 的 JPEG 也补读
+                        # （仅含 XMP 日期的 JPEG 不再漏读），普通 JPEG 不额外调用
                         # exif_utils 公开接口按 str 路径处理：传 str 避免
                         # Path 在常驻 ExifTool 池参数检查时抛 TypeError
                         existing = extract_media_datetime_exiftool(str(p))
@@ -1029,8 +1091,12 @@ class DateTab:
                         status = _classify_change_date(
                             existing, parsed is not None, skip_existing)
                     else:
-                        if existing is None:
-                            # 重命名模式：无元数据日期时回退文件系统创建/修改时间
+                        if existing is None or existing == datetime.min:
+                            # 重命名模式：无元数据日期时回退文件系统创建/修改时间。
+                            # 清空日期后的图像以 0001 哨兵回读（datetime.min），
+                            # 清空后的视频/音频标签被删除回读 None，两者都属
+                            # 「无有效拍摄日期」，统一回退，避免图像跳过而
+                            # 视频/音频按文件系统日期被改名的行为不一致
                             existing = get_file_creation_datetime(p)
                             if existing is None:
                                 try:
@@ -1082,6 +1148,13 @@ class DateTab:
             else:
                 self.app.post_to_ui(lambda r=results: self._append_log(
                     _("扫描完成，共找到 ") + str(len(r)) + _(" 个文件\n")))
+            if walk_errors[0]:
+                # 无法访问的目录被跳过时给出可见告警（文件日志 + 界面日志）
+                warn_msg = _("扫描时无法访问 {0} 个目录，已跳过").format(
+                    walk_errors[0])
+                log_warning(warn_msg)
+                self.app.post_to_ui(
+                    lambda m=warn_msg: self._append_log(m + "\n"))
         except Exception:
             log_exc()
             self.app.post_to_ui(
@@ -1678,7 +1751,7 @@ class DateTab:
         self.log_text.insert(tk.END, _("列表已清空\n"))
         self.log_text.config(state='disabled')
 
-    def _batch_set_dates_from_filename(self, selected_items, path_to_file):
+    def _batch_set_dates_from_filename(self, selected_items, path_to_file, files=None):
         if getattr(self, '_processing', False):
             messagebox.showwarning(_("警告"), _("正在处理中，请等待当前任务完成"))
             return
@@ -1689,16 +1762,34 @@ class DateTab:
         skipped_no_date = []
         skipped_not_ready = []
         skipped_already = []
+        selected_count = len(files) if files is not None else len(selected_items)
 
-        for item_id in selected_items:
-            values = self.date_tree.item(item_id, 'values')
-            if len(values) < 7:
-                continue
-            file_path = values[6]
-            fi = path_to_file.get(file_path)
-            if not fi:
-                continue
+        candidates = []
+        if files is not None:
+            seen = set()
+            for fi in files:
+                if not fi:
+                    continue
+                fp = str(fi.get('path', ''))
+                if fp in seen:
+                    continue
+                seen.add(fp)
+                candidates.append((fi, fp))
+        else:
+            for item_id in selected_items:
+                try:
+                    values = self.date_tree.item(item_id, 'values')
+                except Exception:
+                    continue
+                if len(values) < 7:
+                    continue
+                file_path = values[6]
+                fi = path_to_file.get(file_path)
+                if not fi:
+                    continue
+                candidates.append((fi, file_path))
 
+        for fi, file_path in candidates:
             st = fi.get('status')
             new_date_str = fi.get('new_date', '')
 
@@ -1767,7 +1858,7 @@ class DateTab:
             try:
                 self.app.post_to_ui(lambda: self.log_text.config(state='normal'))
                 self.app.post_to_ui(lambda: self.log_text.insert(tk.END,
-                    _("批量修改拍摄日期") + _punct("：", ": ") + _("共选择 ") + str(len(selected_items)) + _(" 个文件，")
+                    _("批量修改拍摄日期") + _punct("：", ": ") + _("共选择 ") + str(selected_count) + _(" 个文件，")
                     + _("符合条件 ") + str(len(files_to_process)) + _(" 个\n")))
                 if skipped_already:
                     self.app.post_to_ui(lambda: self.log_text.insert(tk.END,

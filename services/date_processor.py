@@ -21,7 +21,8 @@ from utils.media_utils import (
 from utils.exif_utils import (
     update_image_date, update_raw_date,
     update_video_date, update_audio_date, blank_exif_dates,
-    clear_video_date, clear_audio_date, extract_media_datetime_exiftool
+    clear_video_date, clear_audio_date, extract_media_datetime_exiftool,
+    jpeg_has_xmp
 )
 
 
@@ -73,7 +74,9 @@ class MediaDateRenamer:
         # 需用 ExifTool 读取（否则已有日期的文件会被误判为无日期而覆盖）
         if skip_existing:
             dt = get_existing_datetime(path_str, fallback_to_fs=False)
-            if dt is None and file_path.suffix.lower() not in PIE_SUPPORTED_EXTENSIONS:
+            ext_now = file_path.suffix.lower()
+            if dt is None and (ext_now not in PIE_SUPPORTED_EXTENSIONS
+                               or jpeg_has_xmp(path_str)):
                 dt = extract_media_datetime_exiftool(path_str)
             if dt is not None and dt != datetime.min:
                 return True, _("跳过已有日期数据的文件"), True
@@ -99,11 +102,10 @@ class MediaDateRenamer:
             elif ext in PIE_SUPPORTED_EXTENSIONS:
                 update_image_date(path_str, parsed_date)
             else:
-                # 非 JPEG 图像（PNG/TIFF/WebP/HEIC/GIF 等，piexif 无法写回）以及
-                # 未收录进 RAW_EXTENSIONS 的杂项 RAW（.3fr/.r3d/.bay 等）：
-                # 统一走 update_image_date（非 JPEG 内部即 ExifTool 写入
-                # DateTimeOriginal/DateTime/DateTimeDigitized），与
-                # update_file_shooting_date / 对话框编辑日期保持同一标签集
+                # 非 JPEG 图像（PNG/TIFF/WebP/HEIC/GIF/JPEG XL 等，piexif
+                # 无法写回）：统一走 update_image_date（非 JPEG 内部即
+                # ExifTool 写入 DateTimeOriginal/DateTime/DateTimeDigitized），
+                # 与 update_file_shooting_date / 对话框编辑日期保持同一标签集
                 update_image_date(path_str, parsed_date)
             return True, _("成功更新日期: ") + parsed_date.strftime('%Y:%m:%d %H:%M:%S'), False
         except Exception as e:

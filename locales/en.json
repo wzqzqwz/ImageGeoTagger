@@ -547,10 +547,12 @@
   "GCJ-02（高德 / Apple 地图）": "GCJ-02 (Amap / Apple Maps)",
   "BD-09（百度地图）": "BD-09 (Baidu Maps)",
   "非 WGS84 坐标保存时会自动转换为 WGS84 写入照片": "Non-WGS84 coordinates are automatically converted to WGS84 when saving.",
-  "复制格式为「经度, 纬度」；若复制「GCJ-02」一栏，请将坐标类型选为 GCJ-02（会自动转为 WGS84）。Apple 地图网页版点击已不显示坐标。": "The copied format is \"longitude, latitude\"; if you copy from the \"GCJ-02\" section, set Coordinate system to GCJ-02 (it is converted to WGS84 automatically). Clicking on the Apple Maps web version no longer shows coordinates.",
+  "支持粘贴带 lat/lon 标签或无标签的「经度, 纬度」坐标；若复制「GCJ-02」一栏，请将坐标类型选为 GCJ-02（会自动转为 WGS84）。Apple 地图网页版点击已不显示坐标。": "Paste coordinates with lat/lon labels or unlabeled \"longitude, latitude\"; if you copy from the \"GCJ-02\" section, set Coordinate system to GCJ-02 (it is converted to WGS84 automatically). Clicking on the Apple Maps web version no longer shows coordinates.",
   "GPX 文件 {0} 声明坐标系为 {1}，已转换为 WGS84": "GPX file {0} declares coordinate system {1}; converted to WGS84",
   "GPX 文件 {0} 坐标系声明冲突，已按 WGS84 处理": "GPX file {0} has conflicting coordinate system declarations; treated as WGS84",
   " 个文件读取失败，详见日志": " file(s) failed to read, see log for details",
   "恢复文件大小与备份不一致": "Restored file size does not match backup",
-  "无法解析 GPX 时间: {0}": "Failed to parse GPX time: {0}"
+  "无法解析 GPX 时间: {0}": "Failed to parse GPX time: {0}",
+  "ExifTool 常驻进程不存在": "ExifTool resident process does not exist",
+  "ExifTool 常驻进程已关闭": "ExifTool resident process has been closed"
 }

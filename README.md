@@ -58,12 +58,13 @@ pip install -r requirements.txt
 
 ## 格式说明
 
-- **JPEG**：GPS 与日期读写由 piexif 完成，不依赖 ExifTool
-- **PNG / TIFF / WebP / HEIC**：GPS 与日期写入经 ExifTool 写入 EXIF（本程序可重新扫描回读）
+- **坐标输入**：支持十进制度、度分秒（如 `39°54′15″N`）及半球标识（N/S/E/W、北纬/南纬/东经/西经）；兼容全角数字/标点与 Unicode 负号（−）；带「高度/海拔/altitude」标签时同时识别高度。无法可靠解析的文本会提示错误，不会静默猜测
+- **JPEG**：GPS 与日期读写由 piexif 完成，不依赖 ExifTool；若 JPEG 内已含 XMP GPS/日期标签（如其他软件写入），会在写入成功后用 ExifTool 同步更新对应的 XMP 标签，避免旧值残留（普通无 XMP 的 JPEG 不额外调用 ExifTool）
+- **PNG / TIFF / WebP / HEIC / JPEG XL（.jxl）**：GPS 与日期写入经 ExifTool 写入 EXIF（本程序可重新扫描回读）
 - **GIF**：无标准 EXIF 容器，GPS 与日期经 ExifTool 写入 XMP（本程序可重新扫描回读）
-- **RAW**：GPS 默认写入同名 `.xmp` sidecar（不修改 RAW 本体），日期写入 RAW 的 EXIF 标签
-- **视频 / 音频**：日期与 GPS 通过 ExifTool 写入容器标签；WAV/MP3 等部分容器不支持写入，会明确报错
-- **BMP**：可扫描查看与导出，但 ExifTool 不支持写入 BMP 的 GPS/日期，处理时会明确报错「暂不支持写入 .BMP 文件格式」
+- **RAW**：GPS 默认写入同名 `.xmp` sidecar（不修改 RAW 本体），日期写入 RAW 的 EXIF 标签；.3fr / .bay / .r3d 等 ExifTool 不支持写入本体的 RAW 仍可扫描查看与导出，写入失败时会明确报错
+- **视频 / 音频**：日期与 GPS 通过 ExifTool 写入容器标签；更新位置会直接覆盖已有的 `QuickTime:GPSCoordinates` 并同步 XMP GPS，避免旧容器坐标遮蔽新位置；更新日期会同步 `QuickTime:CreationDate`（Keys）；MP3/WAV/FLAC/OGG/AIFF 等部分音频容器不支持写入，会明确报错「不支持的音频文件格式」（底层原因为「暂不支持写入 .XXX 文件格式」；M4A/M4B/M4R 可写）
+- **BMP / TGA / EXR / HDR**：可扫描查看与导出，但 ExifTool 不支持写入这些格式的 GPS/日期，处理时会明确报错「暂不支持写入 .BMP 文件格式」（相应扩展名）；仅 GIF 无标准 EXIF 容器时可经 ExifTool 写入（元数据落入 XMP）
 
 ## 项目结构
 

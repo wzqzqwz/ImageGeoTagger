@@ -8,10 +8,11 @@
 # 包含常见格式和各大相机厂商的 RAW 格式
 IMAGE_EXTENSIONS = {
     '.jpg', '.jpeg', '.png', '.tiff', '.tif', '.bmp', '.gif', '.webp',
-    '.heic', '.heif', '.nef', '.cr2', '.cr3', '.arw', '.dng', '.orf',
+    '.heic', '.heif', '.jxl',
+    '.nef', '.cr2', '.cr3', '.arw', '.dng', '.orf',
     '.rw2', '.pef', '.srw', '.raf', '.x3f', '.mrw', '.erf', '.kdc',
     '.dcr', '.raw', '.srf', '.sr2', '.mef', '.mos', '.fff', '.iiq',
-    '.nrw', '.cap', '.tga', '.exr', '.hdr',
+    '.nrw', '.cap', '.3fr', '.r3d', '.bay', '.tga', '.exr', '.hdr',
 }
 
 # RAW 文件扩展名（需要 ExifTool 第三方工具处理）
@@ -34,8 +35,8 @@ VIDEO_EXTENSIONS = {
 # 支持的音频文件扩展名
 # 通过 ExifTool 写入 XMP 标签来存储元数据
 AUDIO_EXTENSIONS = {
-    '.mp3', '.wav', '.flac', '.aac', '.ogg', '.wma', '.m4a', '.aiff',
-    '.au', '.ra',
+    '.mp3', '.wav', '.flac', '.aac', '.ogg', '.wma', '.m4a', '.m4b',
+    '.m4r', '.aiff', '.au', '.ra',
 }
 
 # 所有媒体文件扩展名的合集（用于文件扫描过滤）
@@ -51,22 +52,33 @@ PIE_SUPPORTED_EXTENSIONS = {'.jpg', '.jpeg'}
 
 # exifread 3.5.x 实际能解析的图像格式（JPEG / PNG / WebP / HEIC / JPEG XL 与
 # TIFF 系 RAW）。对不在此集合的格式（GIF / BMP / TGA / EXR / HDR、CR3 / RAF /
-# X3F、音频、视频等）调用 exifread 只会让它向日志处理器打印
-# "File format not recognized."（每个文件一条）并且拿不到任何标签，
-# 因此读取路径必须先按此集合过滤，再由 PIL / ExifTool / QuickTime 兜底。
+# X3F、MRW / R3D（非 TIFF 容器，ExifTool 兜底）、音频、视频等）调用 exifread
+# 只会让它向日志处理器打印 "File format not recognized."（每个文件一条）
+# 并且拿不到任何标签，因此读取路径必须先按此集合过滤，再由 PIL / ExifTool /
+# QuickTime 兜底。此集合必须是 IMAGE_EXTENSIONS 的子集（仅图像会进 exifread
+# 读取链路），无对应读写工具的扩展名（如 .rsd）不应列入。
 EXIFREAD_EXTENSIONS = {
     '.jpg', '.jpeg', '.png', '.webp', '.heic', '.heif', '.jxl',
     '.tif', '.tiff',
     # TIFF 系 RAW
     '.nef', '.cr2', '.arw', '.dng', '.orf', '.rw2', '.pef', '.srw',
-    '.kdc', '.dcr', '.erf', '.mrw', '.mef', '.mos', '.iiq', '.nrw',
-    '.fff', '.sr2', '.srf', '.cap', '.raw', '.3fr', '.r3d', '.bay', '.rsd',
+    '.kdc', '.dcr', '.erf', '.mef', '.mos', '.iiq', '.nrw',
+    '.fff', '.sr2', '.srf', '.cap', '.raw', '.3fr', '.bay',
 }
 
-# 无标准 EXIF 容器（或 EXIF 不被 exifread 支持）的图像格式：本程序经 ExifTool
-# 写入时元数据落入 XMP（XMP-exif / XMP-tiff），exifread 与 Pillow 都读不到，
-# 扫描回读需用 ExifTool 读取 EXIF:/XMP:/Composite: GPS 键。
+# 无标准 EXIF 容器（或 EXIF 不被 exifread 支持）的图像格式：扫描回读需用
+# ExifTool 读取 EXIF:/XMP:/Composite: GPS 键（exifread 与 Pillow 都读不到）。
+# 注意此集合是「读取兜底集合」而非「可写集合」：其中只有 GIF 可经 ExifTool
+# 写入（元数据落入 XMP-exif）；BMP/TGA/EXR/HDR 不被 ExifTool 13.x 支持写入
+# （会明确报「暂不支持写入 .EXT 文件格式」），列入仅为扫描时读取外部工具
+# 已写入的 GPS。
 EXIFTOOL_XMP_GPS_EXTENSIONS = {'.gif', '.bmp', '.tga', '.exr', '.hdr'}
+
+# Pillow 无法识别的图像格式（同样不在 EXIFREAD_EXTENSIONS 中：CR3/RAF/X3F
+# 与 MRW/EXR/HDR）：extract_pil_gps 对这类扩展名直接返回空，避免每个文件
+# Image.open 抛 UnidentifiedImageError 刷 ERROR traceback 日志；这些格式的
+# 日期/GPS 由 ExifTool 路径兜底。
+PIL_UNSUPPORTED_EXTENSIONS = {'.cr3', '.raf', '.x3f', '.mrw', '.exr', '.hdr'}
 
 # Date-time patterns for filename parsing
 # WARNING: Patterns without 4-digit year (e.g. YYMMDD) are ambiguous with DDMMYY.

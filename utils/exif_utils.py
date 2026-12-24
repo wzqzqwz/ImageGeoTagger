@@ -51,7 +51,7 @@ except Exception:
 
 from config import (
     RAW_EXTENSIONS, VIDEO_EXTENSIONS, AUDIO_EXTENSIONS, RAW_XMP_SIDECAR,
-    PIE_SUPPORTED_EXTENSIONS, EXIFREAD_EXTENSIONS,
+    PIE_SUPPORTED_EXTENSIONS, EXIFREAD_EXTENSIONS, PIL_UNSUPPORTED_EXTENSIONS,
 )
 from utils.platform_utils import get_startupinfo, get_app_dir
 
@@ -761,22 +761,27 @@ def read_quicktime_datetime(file_path):
                     if len(header) < ATOM_HEADER_SIZE:
                         break
                     atom_size, atom_type = struct.unpack('>I4s', header)
+                    header_len = ATOM_HEADER_SIZE
                     if atom_size == 1:
-                        # 64 位扩展尺寸（QuickTime 合法值），否则逐字节扫描大文件会卡死
+                        # 64 位扩展尺寸（QuickTime 合法值），否则逐字节扫描大文件会卡死；
+                        # atom 头共 16 字节，数据区从 pos+16 开始
                         ext = fh.read(8)
                         if len(ext) < 8:
                             break
                         atom_size = struct.unpack('>Q', ext)[0]
+                        header_len = ATOM_HEADER_SIZE + 8
                     if atom_size == 0:
                         # 0 表示延伸至文件尾（规范允许），按文件尾处理
                         atom_size = file_size - pos
-                    if atom_type == b'moov':
-                        return pos, atom_size
-                    # 损坏防护：atom_size 在 2~7 之间是非法值（atom 头至少 8 字节，
-                    # 0=延伸至文件尾、1=64 位扩展已在上方处理）。若不拦截，
-                    # 每次 pos 仅前进几个字节，大文件会被逐字节 seek/read 拖慢
-                    if atom_size < ATOM_HEADER_SIZE:
+                    # 损坏防护：atom_size 小于实际头长（32 位头 8 字节、64 位头 16 字节）
+                    # 是非法值。若不拦截，每次 pos 仅前进几个字节，大文件会被逐字节
+                    # seek/read 拖慢
+                    if atom_size < header_len:
                         break
+                    if atom_type == b'moov':
+                        # 返回 moov 数据区起始位置与数据长度（跳过 8/16 字节头），
+                        # 外层据此搜索 mvhd；不能固定按 8 字节头偏移
+                        return pos + header_len, atom_size - header_len
                     pos += atom_size
                 return None, None
 
@@ -789,9 +794,9 @@ def read_quicktime_datetime(file_path):
             if moov_pos is None or moov_size is None:
                 return None
 
-            # 在 moov atom 中查找 'mvhd'
+            # 在 moov atom 中查找 'mvhd'（moov_pos 已是数据区起始，不重复加头长）
             moov_end = min(moov_pos + moov_size, file_size)
-            search_pos = moov_pos + ATOM_HEADER_SIZE
+            search_pos = moov_pos
             while search_pos + ATOM_HEADER_SIZE <= moov_end:
                 f.seek(search_pos)
                 sub_header = f.read(ATOM_HEADER_SIZE)
@@ -832,6 +837,10 @@ def read_quicktime_datetime(file_path):
                         if len(mvhd_data) < header_len + 12:
                             break
                         qt_time = struct.unpack('>Q', mvhd_data[header_len + 4:header_len + 12])[0]
+                    # creation_time=0 表示未设置（ExifTool 显示 0000:00:00），
+                    # 不能按 1904 纪元解析成 1904-01-01 这个“有效日期”
+                    if qt_time <= 0:
+                        return None
                     utc_dt = (datetime(1904, 1, 1) + timedelta(seconds=qt_time)).replace(tzinfo=timezone.utc)
                     return utc_dt.astimezone().replace(tzinfo=None)
                 search_pos += sub_size
@@ -920,6 +929,11 @@ def _parse_video_time_detailed(time_str):
             "%Y-%m-%dT%H:%M:%S",
             "%Y-%m-%dT%H:%M:%SZ",
             "%Y-%m-%dT%H:%M:%S.%fZ",
+            # 仅日期（如 Vorbis:Date "2022-03-04"、ID3:RecordingTime 日期部分）：
+            # 取当日 00:00:00；纯年份/年月等不完整日期不猜测，避免伪造月日
+            "%Y-%m-%d",
+            "%Y/%m/%d",
+            "%Y:%m:%d",
         ]
         is_utc = False
         # 小数秒超过 6 位（纳秒时间戳）：%f 只接受 1~6 位，先截断到微秒，
@@ -1163,6 +1177,120 @@ def _build_gps_exiftool_args(location_info):
     return args
 
 
+def jpeg_has_xmp(file_path):
+    """判断 JPEG 是否包含 XMP APP1 标记段（只扫描标记段，不解码像素）
+
+    piexif 只改写 EXIF 段，不会同步 XMP；仅在文件确实带 XMP 时才需要
+    探测/同步 XMP 标签，避免对普通 JPEG 逐文件额外调用 ExifTool。
+    """
+    xmp_headers = (b'http://ns.adobe.com/xap/1.0/\x00',
+                   b'http://ns.adobe.com/xmp/extension/\x00')
+    try:
+        with open(file_path, 'rb') as f:
+            if f.read(2) != b'\xff\xd8':
+                return False
+            while True:
+                b = f.read(1)
+                if not b:
+                    return False
+                if b != b'\xff':
+                    continue
+                marker = f.read(1)
+                while marker == b'\xff':
+                    marker = f.read(1)
+                if not marker:
+                    return False
+                code = marker[0]
+                # EOI / SOS（压缩数据开始）：之后不会再有 APP 段
+                if code in (0xD9, 0xDA):
+                    return False
+                # 无长度的独立标记（RST0-7 / TEM）
+                if code == 0x01 or 0xD0 <= code <= 0xD7:
+                    continue
+                len_bytes = f.read(2)
+                if len(len_bytes) < 2:
+                    return False
+                seg_len = int.from_bytes(len_bytes, 'big')
+                if seg_len < 2:
+                    return False
+                if code == 0xE1:
+                    payload_len = seg_len - 2
+                    payload = f.read(min(payload_len, 64))
+                    if any(payload.startswith(h) for h in xmp_headers):
+                        return True
+                    f.seek(payload_len - len(payload), 1)
+                else:
+                    f.seek(seg_len - 2, 1)
+    except (OSError, ValueError):
+        return False
+
+
+def _sync_jpeg_xmp_gps(file_path, lat, lon, alt):
+    """piexif 更新 JPEG EXIF GPS 后，同步文件中既有 XMP GPS 标签
+
+    部分文件（视频转存、修图软件/相机直写 XMP）同时带有 XMP GPS；
+    piexif 只替换 EXIF GPS IFD，旧 XMP 坐标/高度会残留并遮蔽新值。
+    仅在 JPEG 确实含 XMP 段且经 ExifTool 探测到 XMP GPS 标签时同步，
+    普通 JPEG 不产生额外 ExifTool 调用。失败只记日志，不回滚已成功的 EXIF 写入。
+    """
+    if not jpeg_has_xmp(file_path):
+        return
+    try:
+        md_list = _run_exiftool_json([file_path])
+        if not md_list:
+            log_warning(
+                f"无法探测 XMP GPS（ExifTool 不可用或读取失败），可能残留 XMP GPS: {file_path}")
+            return
+        md = md_list[0]
+        if 'Error' in md:
+            return
+        if not any(k.startswith('XMP') and _has_gps_tag_key(k) for k in md):
+            return
+        args = [
+            f'-XMP:GPSLatitude={lat}',
+            f'-XMP:GPSLongitude={lon}',
+        ]
+        if alt is not None:
+            args += [
+                f'-XMP:GPSAltitude={abs(alt)}',
+                f'-XMP:GPSAltitudeRef#={"0" if alt >= 0 else "1"}',
+            ]
+        else:
+            args += ['-XMP:GPSAltitude=', '-XMP:GPSAltitudeRef=']
+        _run_exiftool(args, file_path, strict=True)
+    except Exception:
+        log_exc()
+
+
+def _sync_jpeg_xmp_date(file_path, date_str):
+    """piexif 更新 JPEG EXIF 日期后，同步文件中既有 XMP 日期标签
+
+    仅在 JPEG 含 XMP 段且探测到相应 XMP 日期键时更新，避免 XMP 残留旧日期。
+    """
+    if not jpeg_has_xmp(file_path):
+        return
+    try:
+        md_list = _run_exiftool_json([file_path])
+        if not md_list:
+            return
+        md = md_list[0]
+        if 'Error' in md:
+            return
+        date_mapping = (
+            ('XMP:CreateDate', f'-XMP:CreateDate={date_str}'),
+            ('XMP:DateCreated', f'-XMP:DateCreated={date_str}'),
+            ('XMP:DateTimeOriginal', f'-XMP:DateTimeOriginal={date_str}'),
+            ('XMP:DateTimeDigitized', f'-XMP:DateTimeDigitized={date_str}'),
+            ('XMP:ModifyDate', f'-XMP:ModifyDate={date_str}'),
+        )
+        args = [arg for key, arg in date_mapping if key in md]
+        if not args:
+            return
+        _run_exiftool(args, file_path, strict=True)
+    except Exception:
+        log_exc()
+
+
 @_synchronized_file
 def update_image_gps(file_path, location_info):
     """将 GPS 信息写入图像文件
@@ -1191,6 +1319,7 @@ def update_image_gps(file_path, location_info):
     # _piexif_temp_path 本身也必须在 try 内：目录只读/配额满/权限限制时
     # mkstemp 会直接抛异常，若不捕获就会跳过 ExifTool 回退直接失败
     temp_path = None
+    piexif_ok = False
     try:
         temp_path = _piexif_temp_path(file_path, ext)
         shutil.copy2(file_path, temp_path)
@@ -1223,13 +1352,16 @@ def update_image_gps(file_path, location_info):
         except Exception:
             raise Exception(_("写入结果EXIF结构无效"))
         os.replace(temp_path, file_path)
-        _restore_times(file_path, orig_atime, orig_mtime, orig_crtime)
+        piexif_ok = True
     except Exception:
         log_exc()
         _write_gps_with_exiftool(file_path, location_info, orig_atime, orig_mtime, orig_crtime)
     finally:
         if temp_path and os.path.exists(temp_path):
             _safe_remove(temp_path)
+    if piexif_ok:
+        _sync_jpeg_xmp_gps(file_path, lat, lon, alt)
+        _restore_times(file_path, orig_atime, orig_mtime, orig_crtime)
 
 
 _SIG_HASH_CHUNK = 64 * 1024
@@ -1590,6 +1722,11 @@ def _make_backup(file_path):
             shutil.copy2(file_path, backup_path)
             if os.path.getsize(backup_path) != src_size:
                 raise IOError(_("备份文件大小与源文件不一致"))
+            # copy2 会继承源照片的 mtime：老照片的备份刚创建就“超过 7 天
+            # 宽限期”，会被 purge_backup_cache / cleanup_folder 当作陈旧备份
+            # 删除（写入失败时失去唯一恢复副本）。统一把备份自身 mtime
+            # 设为当前时间，使“新鲜文件宽限期”按备份创建时间生效。
+            os.utime(backup_path, None)
             # 仅在备份完整可用后登记台账，复制失败不留下无效条目
             cleanup_utils.record_backup(backup_path, file_path)
             return backup_path
@@ -1618,6 +1755,25 @@ def _write_timeout_for(file_path):
     return min(900, 60 + size // (20 * 1024 * 1024))
 
 
+def _is_unsupported_write_error(text):
+    """ExifTool 输出是否为「该格式不支持写入」类错误
+
+    不同容器/版本措辞不同：not yet supported（BMP/MP3/AIFF 等）、
+    Writing of this type of file is not supported（TGA/EXR/HDR 等）、
+    Can't currently write ...（WAV 等）。统一识别以便映射为本地化提示。
+    """
+    low = (text or "").lower()
+    return ('not yet supported' in low
+            or 'writing of this type of file is not supported' in low
+            or "can't currently write" in low)
+
+
+def _unsupported_write_message(file_path):
+    """生成「暂不支持写入 .EXT 文件格式」本地化错误文案"""
+    ext = os.path.splitext(os.fspath(file_path))[1].lower()
+    return _("暂不支持写入") + f" {ext.upper()} " + _("文件格式")
+
+
 def _execute_exiftool(tool_path, args, file_path, overwrite_in_place=False):
     """执行 ExifTool 写入命令，返回 (stdout_text, stderr_text)
 
@@ -1643,9 +1799,15 @@ def _execute_exiftool(tool_path, args, file_path, overwrite_in_place=False):
             # "Error renaming temporary file"）输出在 stdout，只带
             # stderr 会让 _run_exiftool 的 tmp 挽救匹配不到关键字。
             if r.returncode != 0:
+                combined = ((r.stderr or "") + (r.stdout or "")).strip()
+                # 不支持写入的格式（TGA/WAV/MP3 等）在此路径同样映射为
+                # 与常驻池路径一致的本地化提示，避免暴露英文底层错误
+                if _is_unsupported_write_error(combined):
+                    raise _PoolExecutionError(
+                        _unsupported_write_message(file_path))
                 raise _PoolExecutionError(
                     _("ExifTool 执行失败（退出码 ") + str(r.returncode) + "): "
-                    + ((r.stderr or "") + (r.stdout or "")).strip()[:400])
+                    + combined[:400])
             return r.stdout, r.stderr
 
     pool = None
@@ -1679,7 +1841,7 @@ def _validate_exiftool_result(stdout_text, stderr_text, strict, file_path, tool_
     stderr = stderr_text or ""
     msg = stderr.strip() or (stdout_text or "").strip()
 
-    if "Error" in stderr or "not yet supported" in stderr:
+    if ("Error" in stderr or _is_unsupported_write_error(stderr)):
         # 仅老版本 ExifTool（10.x）把文件名编码问题作为 Error 抛出时才重试；
         # ExifTool 13.x 经 Unicode API 传参，对编码只打 Warning（可正常写入），
         # 且部分 charset 名（cp936/GB2312）会被拒绝，此时不应进入重试。
@@ -1700,16 +1862,18 @@ def _validate_exiftool_result(stdout_text, stderr_text, strict, file_path, tool_
             except Exception:
                 log_exc()
                 raise Exception((stderr or "").strip()[:500])
-            if "Error" in (err2 or "") or "not yet supported" in (err2 or ""):
-                # 重试后仍有真实错误（如格式不支持）：透传实际错误信息
+            if "Error" in (err2 or "") or _is_unsupported_write_error(err2):
+                # 重试后仍有真实错误（如格式不支持）：透传实际错误信息，
+                # 不支持写入的格式统一映射为本地化提示
+                if _is_unsupported_write_error(err2):
+                    raise Exception(_unsupported_write_message(file_path))
                 raise Exception((err2 or "").strip()[:500])
             if "Error: FileName encoding" in (err2 or ""):
                 # 字符集名不被当前版本接受（或仍无法编码）：透传原始错误
                 raise Exception((stderr or "").strip()[:500])
             return
-        if "not yet supported" in stderr:
-            ext = os.path.splitext(file_path)[1].lower()
-            raise Exception(_("暂不支持写入") + f" {ext.upper()} " + _("文件格式"))
+        if _is_unsupported_write_error(stderr):
+            raise Exception(_unsupported_write_message(file_path))
         raise Exception(msg[:500])
     if strict and stderr and ('Warning' in stderr or 'Error' in stderr):
         if "FileName encoding must be specified" not in stderr:
@@ -1887,7 +2051,8 @@ def _write_raw_gps_sidecar(file_path, lat, lon, alt):
     else:
         args += ['-XMP:GPSAltitude=', '-XMP:GPSAltitudeRef=']
     # 写 sidecar：-o 指定输出文件（ExifTool 对不存在的输出文件按 XMP 生成）。
-    # 传入原始 RAW 作为源以复用其基础元数据（非必须，但可携带更多上下文）。
+    # 不传原始 RAW 作为输入（见 _run_exiftool_sidecar）：避免把源 RAW 的
+    # TIFF/EXIF 结构标签一并复制进 sidecar，只生成 GPS 相关的纯 XMP 内容。
     # sidecar 本身是独立小文件，无需 RAW 本体的整文件重写与备份。
     _run_exiftool_sidecar(args, file_path, sidecar)
 
@@ -1907,22 +2072,20 @@ def update_video_gps(file_path, location_info):
     orig_atime, orig_mtime, orig_crtime = _get_stat(file_path)
 
     # 尝试五种不同的写入方法，支持不同视频格式的元数据容器。
-    # 只有 lat/lon 参与容器探测；高度单独用 XMP 组补写（见下），
-    # 因为 Keys/QuickTime/UserData 组大多不支持 GPSAltitude。
-    # 注意：XMP 坐标本身是带符号值，不存在 XMP:GPSLatitudeRef/GPSLongitudeRef
-    # 标签（ExifTool 报不可写），不能写入这两个 Ref 参数。
+    # 注意：ExifTool 13.33 中 Keys/QuickTime/UserData 组仅 GPSCoordinates
+    # 可写，GPSLatitude/GPSLongitude 子标签不可写（会报 Warning 并触发
+    # strict 回滚）；且若旧 QuickTime:GPSCoordinates 未覆盖，读取端
+    # Composite 会始终返回旧坐标导致更新静默失效。因此各容器方法只写
+    # 可写的 GPSCoordinates，容器方法成功后同步更新 XMP 坐标与高度。
+    # 高度单独补写（Keys/QuickTime/UserData 组大多不支持 GPSAltitude），
+    # alt 为空时清除旧高度标签，避免清空后重新扫描高度「复活」。
+    xmp_method = [f'-XMP:GPSLatitude={lat}',
+                  f'-XMP:GPSLongitude={lon}']
     methods = [
-        [f'-Keys:GPSCoordinates={lat},{lon}',
-         f'-Keys:GPSLatitude={lat}',
-         f'-Keys:GPSLongitude={lon}'],
-        [f'-QuickTime:GPSCoordinates={lat},{lon}',
-         f'-QuickTime:GPSLatitude={lat}',
-         f'-QuickTime:GPSLongitude={lon}'],
-        [f'-XMP:GPSLatitude={lat}',
-         f'-XMP:GPSLongitude={lon}'],
-        [f'-UserData:GPSCoordinates={lat},{lon}',
-         f'-UserData:GPSLatitude={lat}',
-         f'-UserData:GPSLongitude={lon}'],
+        [f'-QuickTime:GPSCoordinates={lat},{lon}'],
+        [f'-Keys:GPSCoordinates={lat},{lon}'],
+        [f'-UserData:GPSCoordinates={lat},{lon}'],
+        xmp_method,
         [f'-GPSLatitude={lat}',
          f'-GPSLongitude={lon}',
          f'-GPSLatitudeRef={"N" if lat >= 0 else "S"}',
@@ -1935,11 +2098,13 @@ def update_video_gps(file_path, location_info):
     try:
         success = False
         last_err = None
+        chosen = None
         for method in methods:
             try:
                 _run_exiftool(method, file_path, strict=True,
                               external_backup=backup_path)
                 success = True
+                chosen = method
                 break
             except Exception as e:
                 # 单个方法失败很常见（容器不支持该标签组）：不逐条打堆栈，
@@ -1947,27 +2112,28 @@ def update_video_gps(file_path, location_info):
                 last_err = e
                 continue
 
-        # 高度独立补写：只有 XMP 组（及标准 GPS 组）支持 GPSAltitude，
-        # 覆盖 Keys/QuickTime/UserData 容器。高度写入失败不回滚已成功的 lat/lon。
-        # 注意：此处不能复用上面那份「写入前原始备份」——它指向不含 lat/lon 的
-        # 原始文件，若高度写入失败触发恢复，会把已成功写入的 lat/lon 一并回滚。
-        # 不传 external_backup，让 _run_exiftool 自行备份当前（已含 lat/lon 的）
-        # 中间态，失败恢复最多回滚到该中间态，保留经纬度。
-        # alt 为空时清除旧高度标签，与图像/RAW 路径（_build_gps_exiftool_args）
-        # 的 alt=None 清除行为保持一致，避免清空高度后重新扫描时高度「复活」。
+        # 成功后的同步/高度补写：不传 external_backup，让 _run_exiftool 自行
+        # 备份当前（已含 lat/lon 的）中间态，失败恢复最多回滚到该中间态，
+        # 保留容器方法已写入的经纬度（重点是不回滚原始文件）。
         if success:
             try:
+                sync_args = []
+                if chosen is not xmp_method:
+                    # 容器方法成功后同步 XMP，避免旧 XMP 坐标残留与容器不一致
+                    sync_args += [f'-XMP:GPSLatitude={lat}',
+                                  f'-XMP:GPSLongitude={lon}']
                 if alt is not None:
-                    alt_method = [
+                    sync_args += [
                         f'-XMP:GPSAltitude={abs(alt)}',
                         f'-XMP:GPSAltitudeRef#={"0" if alt >= 0 else "1"}',
                         f'-GPSAltitude={abs(alt)}',
                         f'-GPSAltitudeRef#={"0" if alt >= 0 else "1"}',
                     ]
                 else:
-                    alt_method = ['-XMP:GPSAltitude=', '-XMP:GPSAltitudeRef=',
+                    sync_args += ['-XMP:GPSAltitude=', '-XMP:GPSAltitudeRef=',
                                   '-GPSAltitude=', '-GPSAltitudeRef=']
-                _run_exiftool(alt_method, file_path, strict=True)
+                if sync_args:
+                    _run_exiftool(sync_args, file_path, strict=True)
             except Exception:
                 log_exc()
 
@@ -1993,9 +2159,16 @@ def update_audio_gps(file_path, location_info):
     """
     lat, lon, alt = _validate_location(location_info)
     orig_atime, orig_mtime, orig_crtime = _get_stat(file_path)
+    xmp_method = [f'-XMP:GPSLatitude={lat}',
+                  f'-XMP:GPSLongitude={lon}']
+    # M4A 等 QuickTime 容器读取端优先 Composite/QuickTime GPS，仅写 XMP
+    # 会被旧 QuickTime:GPSCoordinates 遮蔽；优先用可写的 GPSCoordinates
+    # 覆盖容器坐标（不可写的 GPSLatitude 子标签不得写入），再同步 XMP。
     methods = [
-        [f'-XMP:GPSLatitude={lat}',
-         f'-XMP:GPSLongitude={lon}'],
+        [f'-QuickTime:GPSCoordinates={lat},{lon}'],
+        [f'-Keys:GPSCoordinates={lat},{lon}'],
+        [f'-UserData:GPSCoordinates={lat},{lon}'],
+        xmp_method,
         [f'-GPSLatitude={lat}',
          f'-GPSLongitude={lon}',
          f'-GPSLatitudeRef={"N" if lat >= 0 else "S"}',
@@ -2007,11 +2180,13 @@ def update_audio_gps(file_path, location_info):
     try:
         success = False
         last_err = None
+        chosen = None
         for method in methods:
             try:
                 _run_exiftool(method, file_path, strict=True,
                               external_backup=backup_path)
                 success = True
+                chosen = method
                 break
             except Exception as e:
                 # 单个方法失败很常见（容器不支持该标签组）：不逐条打堆栈，
@@ -2019,19 +2194,24 @@ def update_audio_gps(file_path, location_info):
                 last_err = e
                 continue
 
-        # 高度独立补写（音频同视频：XMP 组支持 GPSAltitude）
+        # 高度补写与 XMP 同步（音频同视频：XMP 组支持 GPSAltitude；
         # 同 update_video_gps：不传 external_backup，失败恢复只回滚到
-        # 已含 lat/lon 的中间态，避免连带回滚经纬度；alt 为空时清除旧高度。
+        # 已含 lat/lon 的中间态，避免连带回滚经纬度；alt 为空时清除旧高度）
         if success:
             try:
+                sync_args = []
+                if chosen is not xmp_method:
+                    sync_args += [f'-XMP:GPSLatitude={lat}',
+                                  f'-XMP:GPSLongitude={lon}']
                 if alt is not None:
-                    alt_method = [
+                    sync_args += [
                         f'-XMP:GPSAltitude={abs(alt)}',
                         f'-XMP:GPSAltitudeRef#={"0" if alt >= 0 else "1"}',
                     ]
                 else:
-                    alt_method = ['-XMP:GPSAltitude=', '-XMP:GPSAltitudeRef=']
-                _run_exiftool(alt_method, file_path, strict=True)
+                    sync_args += ['-XMP:GPSAltitude=', '-XMP:GPSAltitudeRef=']
+                if sync_args:
+                    _run_exiftool(sync_args, file_path, strict=True)
             except Exception:
                 log_exc()
 
@@ -2187,6 +2367,7 @@ def update_image_date(file_path, new_datetime):
     # 同目录临时副本 + os.replace 原子替换（见 update_image_gps 说明）；
     # 临时文件创建纳入 try，失败时同样回退 ExifTool
     temp_path = None
+    piexif_ok = False
     try:
         temp_path = _piexif_temp_path(file_path, ext)
         shutil.copy2(file_path, temp_path)
@@ -2194,22 +2375,26 @@ def update_image_date(file_path, new_datetime):
 
         if 'Exif' not in exif_dict:
             exif_dict['Exif'] = {}
-        date_str = new_datetime.strftime('%Y:%m:%d %H:%M:%S').encode('utf-8')
-        exif_dict['Exif'][piexif.ExifIFD.DateTimeOriginal] = date_str
-        exif_dict['Exif'][piexif.ExifIFD.DateTimeDigitized] = date_str
-        exif_dict['0th'][piexif.ImageIFD.DateTime] = date_str
+        date_str = new_datetime.strftime('%Y:%m:%d %H:%M:%S')
+        date_bytes = date_str.encode('utf-8')
+        exif_dict['Exif'][piexif.ExifIFD.DateTimeOriginal] = date_bytes
+        exif_dict['Exif'][piexif.ExifIFD.DateTimeDigitized] = date_bytes
+        exif_dict['0th'][piexif.ImageIFD.DateTime] = date_bytes
 
         piexif.insert(piexif.dump(exif_dict), temp_path)
         if os.path.getsize(temp_path) == 0:
             raise Exception(_("写入结果为空文件"))
         os.replace(temp_path, file_path)
-        _restore_times(file_path, orig_atime, orig_mtime, orig_crtime)
+        piexif_ok = True
     except Exception:
         log_exc()
         _write_date_with_exiftool(file_path, new_datetime, orig_atime, orig_mtime, orig_crtime)
     finally:
         if temp_path and os.path.exists(temp_path):
             _safe_remove(temp_path)
+    if piexif_ok:
+        _sync_jpeg_xmp_date(file_path, date_str)
+        _restore_times(file_path, orig_atime, orig_mtime, orig_crtime)
 
 
 def _write_date_with_exiftool(file_path, new_datetime, orig_atime, orig_mtime, orig_crtime):
@@ -2233,19 +2418,31 @@ def update_raw_date(file_path, new_datetime):
     orig_atime, orig_mtime, orig_crtime = _get_stat(file_path)
     d = new_datetime.strftime("%Y:%m:%d %H:%M:%S")
     args = [f'-DateTimeOriginal={d}', f'-DateTime={d}', f'-CreateDate={d}']
-    _run_exiftool(args, file_path, strict=True)
+    # 与 update_raw_gps / remove_gps_info 一致：RAW 本体用 in_place 覆盖，
+    # 避免 -overwrite_original 整文件重写（新 inode）丢文件属性/导致相机读不回
+    _run_exiftool(args, file_path, strict=True, overwrite_in_place=True)
     _restore_times(file_path, orig_atime, orig_mtime, orig_crtime)
 
 
 @_synchronized_file
 def update_video_date(file_path, new_datetime):
-    """使用 ExifTool 将日期写入视频文件（尝试多种标签路径）"""
+    """使用 ExifTool 将日期写入视频文件（尝试多种标签路径）
+
+    QuickTime 日期按规范为 UTC 存储，写入必须带 `-api QuickTimeUTC=1`：
+    读取端（read_quicktime_datetime / extract_media_datetime_exiftool /
+    extract_video_gps_with_exiftool）按 UTC 转本地，写入端若按默认
+    “墙上时间原样写入”会造成写→读固定偏移本地时区。
+    """
     orig_atime, orig_mtime, orig_crtime = _get_stat(file_path)
     d = new_datetime.strftime("%Y:%m:%d %H:%M:%S")
+    qt_api = ['-api', 'QuickTimeUTC=1']
 
     methods = [
-        [f'-Keys:CreateDate={d}', f'-Keys:ModifyDate={d}'],
-        [f'-QuickTime:CreateDate={d}', f'-QuickTime:MediaCreateDate={d}'],
+        # QuickTime/Keys 日期：CreateDate/MediaCreateDate 之外同步 CreationDate
+        # （MOV 等容器的 Keys:CreationDate，读取端视频优先于 CreateDate，
+        # 不更新会持续返回旧拍摄日期）
+        [f'-QuickTime:CreateDate={d}', f'-QuickTime:MediaCreateDate={d}',
+         f'-QuickTime:CreationDate={d}'],
         [f'-XMP:CreateDate={d}', f'-XMP:ModifyDate={d}'],
         [f'-UserData:CreateDate={d}', f'-UserData:ModifyDate={d}'],
         [f'-CreateDate={d}', f'-MediaCreateDate={d}'],
@@ -2258,7 +2455,7 @@ def update_video_date(file_path, new_datetime):
         last_err = None
         for method in methods:
             try:
-                _run_exiftool(method, file_path, strict=True,
+                _run_exiftool([*qt_api, *method], file_path, strict=True,
                               external_backup=backup_path)
                 success = True
                 break
@@ -2280,14 +2477,23 @@ def update_video_date(file_path, new_datetime):
 
 @_synchronized_file
 def update_audio_date(file_path, new_datetime):
-    """使用 ExifTool 将日期写入音频文件（通过 XMP 标签）"""
+    """使用 ExifTool 将日期写入音频文件（通过 XMP 标签）
+
+    M4A 等 QuickTime 容器同时带有 QuickTime 日期标签，且读取端优先级
+    QuickTime 高于 XMP；写入 XMP 后需同步写 QuickTime（同样带
+    `-api QuickTimeUTC=1`），否则旧 QuickTime 日期会遮蔽新日期。
+    """
     orig_atime, orig_mtime, orig_crtime = _get_stat(file_path)
     d = new_datetime.strftime("%Y:%m:%d %H:%M:%S")
+    qt_api = ['-api', 'QuickTimeUTC=1']
+    ext = os.path.splitext(os.fspath(file_path))[1].lower()
 
+    xmp_method = [f'-XMP:DateCreated={d}', f'-XMP:ModifyDate={d}']
+    qt_method = [f'-QuickTime:CreateDate={d}', f'-QuickTime:MediaCreateDate={d}',
+                 f'-QuickTime:CreationDate={d}']
     methods = [
-        [f'-XMP:DateCreated={d}', f'-XMP:ModifyDate={d}'],
-        [f'-Keys:CreateDate={d}', f'-Keys:ModifyDate={d}'],
-        [f'-QuickTime:CreateDate={d}', f'-QuickTime:MediaCreateDate={d}'],
+        xmp_method,
+        qt_method,
         [f'-CreateDate={d}', f'-ModifyDate={d}'],
     ]
 
@@ -2296,11 +2502,13 @@ def update_audio_date(file_path, new_datetime):
     try:
         success = False
         last_err = None
+        chosen = None
         for method in methods:
             try:
-                _run_exiftool(method, file_path, strict=True,
+                _run_exiftool([*qt_api, *method], file_path, strict=True,
                               external_backup=backup_path)
                 success = True
+                chosen = method
                 break
             except Exception as e:
                 # 单个方法失败很常见（容器不支持该标签组）：不逐条打堆栈，
@@ -2309,6 +2517,18 @@ def update_audio_date(file_path, new_datetime):
                 continue
 
         if success:
+            # QuickTime 容器（M4A 等）同步写入 QuickTime 日期：主方法已写
+            # XMP 成功时补写，失败仅忽略（保持 XMP 结果，不连带回滚）。
+            # 不传 external_backup：失败恢复最多回到已含新 XMP 的中间态。
+            if chosen is xmp_method and ext in ('.m4a', '.m4b', '.m4r'):
+                try:
+                    _run_exiftool([*qt_api, *qt_method], file_path, strict=True)
+                except Exception as sync_err:
+                    # 保持 XMP 结果不回滚，但必须留痕：读取端 QuickTime 优先于
+                    # XMP，同步失败时重扫仍会读到旧日期，静默吞掉会让问题无法排查
+                    log_warning(
+                        f"音频 QuickTime 日期同步写入失败（保留 XMP 日期）: "
+                        f"{file_path} - {sync_err}")
             _restore_times(file_path, orig_atime, orig_mtime, orig_crtime)
         else:
             log_warning(f"所有日期写入方法均失败: {file_path} - {last_err}")
@@ -2328,14 +2548,31 @@ def clear_audio_date(file_path):
 
 @_synchronized_file
 def blank_exif_dates(file_path):
-    """使用 ExifTool 清空 EXIF 日期标签
+    """使用 ExifTool 清空 EXIF/XMP 日期标签
 
     将 ALLDates 设置为 0001:01:01 00:00:00，
-    而非删除标签，以保持 EXIF 结构完整。
+    而非删除标签，以保持 EXIF 结构完整；同时删除 XMP 组中
+    写入/同步端可能生成的附加日期标签（-AllDates 不覆盖它们）。
     """
     orig_atime, orig_mtime, orig_crtime = _get_stat(file_path)
 
-    _run_exiftool(['-AllDates=0001:01:01 00:00:00'], file_path)
+    # RAW 本体就地覆盖，与 update_raw_date/update_raw_gps 保持一致。
+    # -AllDates 只映射 DateTimeOriginal/CreateDate/ModifyDate；
+    # update_image_date/_write_date_with_exiftool/_sync_jpeg_xmp_date/
+    # update_raw_date 还会写入或同步 XMP:DateTimeDigitized、XMP:DateCreated、
+    # XMP:DateTime（-DateTime 在部分容器映射到 XMP-tiff:DateTime），
+    # 不清除会让旧拍摄日期残留在文件元数据中（本程序回读虽由 0001 哨兵
+    # 遮蔽，但其它软件仍能读到旧日期）。删除不存在的标签是安全空操作，
+    # 不会给无 XMP 的文件新增 XMP 段（实测 ExifTool 13.33）。
+    ext = os.path.splitext(os.fspath(file_path))[1].lower()
+    args = [
+        '-AllDates=0001:01:01 00:00:00',
+        '-XMP:DateTimeDigitized=',
+        '-XMP:DateCreated=',
+        '-XMP:DateTime=',
+    ]
+    _run_exiftool(args, file_path,
+                  overwrite_in_place=ext in RAW_EXTENSIONS)
 
     _restore_times(file_path, orig_atime, orig_mtime, orig_crtime)
 
@@ -2378,6 +2615,12 @@ def _gps_from_tags(tags):
         except (AttributeError, IndexError, ValueError, ZeroDivisionError, TypeError):
             alt = None
 
+    if lat is not None or lon is not None:
+        lat, lon = _validated_coords(lat, lon)
+        if lat is None or lon is None:
+            return None, None, None
+    if alt is not None:
+        alt = _finite_float(alt)
     return lat, lon, alt
 
 
@@ -2417,6 +2660,15 @@ def extract_pil_gps(file_path):
     Returns:
         tuple: (纬度, 经度, 高度)，失败返回 (None, None, None)
     """
+    # EXIFREAD/PIL 都不支持的格式（CR3/RAF/X3F/MRW/EXR/HDR 等）直接跳过：
+    # 调用 Image.open 必抛 UnidentifiedImageError 并逐文件记 traceback 噪音，
+    # 这些格式由上层 ExifTool 路径兜底。
+    try:
+        ext = os.path.splitext(os.fspath(file_path))[1].lower()
+    except TypeError:
+        ext = ''
+    if ext in PIL_UNSUPPORTED_EXTENSIONS:
+        return None, None, None
     try:
         with Image.open(file_path) as img:
             exif_data = img.getexif()
@@ -2471,7 +2723,24 @@ def extract_pil_gps(file_path):
                             alt_ref = alt_ref[0] if alt_ref else 0
                         if alt is not None and alt_ref == 1:
                             alt = -alt
+                    if lat is not None or lon is not None:
+                        lat, lon = _validated_coords(lat, lon)
+                        if lat is None or lon is None:
+                            return None, None, None
+                    if alt is not None:
+                        alt = _finite_float(alt)
                     return lat, lon, alt
+    except Image.UnidentifiedImageError:
+        # 未知/非 PIL 可识别格式（含改名文件、新格式扩展名）：属正常情形，
+        # 返回空由上层 ExifTool 兜底，不写 ERROR traceback
+        return None, None, None
+    except (FileNotFoundError, PermissionError):
+        # 文件已删除/无权限：由调用方按空值或扫描失败占位处理
+        return None, None, None
+    except OSError as e:
+        # 截断/损坏图像等：记一行 warning（不写完整 traceback），继续由上层兜底
+        log_warning(f"PIL 读取图像失败（已跳过 GPS 提取）: {file_path}: {e}")
+        return None, None, None
     except Exception:
         log_exc()
     return None, None, None
@@ -2527,49 +2796,28 @@ def extract_raw_gps_with_exiftool(file_path):
     if not md_list:
         return None, None, None
 
-    lat = lon = alt = None
-    # 遍历所有返回对象（可能含 sidecar 与 RAW 本体两条），
-    # 取第一个能解析出经纬度的对象
+    # 遍历所有返回对象（可能含 sidecar 与 RAW 本体两条），取第一个能解析出
+    # 合法经纬度（有限且在合法范围内）的对象；畸形/越界坐标跳过并继续兜底
     for md in md_list:
-        if lat is not None and lon is not None:
-            break
+        lat_v = lon_v = None
         if 'Composite:GPSLatitude' in md and 'Composite:GPSLongitude' in md:
-            try:
-                lat = float(md['Composite:GPSLatitude'])
-                lon = float(md['Composite:GPSLongitude'])
-            except Exception:
-                log_exc()
-                continue
+            lat_v, lon_v = _validated_coords(
+                md.get('Composite:GPSLatitude'), md.get('Composite:GPSLongitude'))
         elif 'XMP:GPSLatitude' in md and 'XMP:GPSLongitude' in md:
-            try:
-                lat = float(md['XMP:GPSLatitude'])
-                lon = float(md['XMP:GPSLongitude'])
-            except Exception:
-                log_exc()
-                continue
+            lat_v, lon_v = _validated_coords(
+                md.get('XMP:GPSLatitude'), md.get('XMP:GPSLongitude'))
         elif 'EXIF:GPSLatitude' in md and 'EXIF:GPSLongitude' in md:
-            try:
-                lat = float(md['EXIF:GPSLatitude'])
-                lon = float(md['EXIF:GPSLongitude'])
-            except Exception:
-                log_exc()
-                continue
-        if 'Composite:GPSAltitude' in md:
-            try:
-                alt = float(md['Composite:GPSAltitude'])
-            except Exception:
-                log_exc()
-        elif 'XMP:GPSAltitude' in md:
-            try:
-                alt = float(md['XMP:GPSAltitude'])
-            except Exception:
-                log_exc()
-        elif 'EXIF:GPSAltitude' in md:
-            try:
-                alt = float(md['EXIF:GPSAltitude'])
-            except Exception:
-                log_exc()
-    return lat, lon, alt
+            lat_v, lon_v = _validated_coords(
+                md.get('EXIF:GPSLatitude'), md.get('EXIF:GPSLongitude'))
+        if lat_v is None or lon_v is None:
+            continue
+        alt_v = None
+        for alt_key in ('Composite:GPSAltitude', 'XMP:GPSAltitude', 'EXIF:GPSAltitude'):
+            if alt_key in md:
+                alt_v = _finite_float(md[alt_key])
+                break
+        return lat_v, lon_v, alt_v
+    return None, None, None
 
 
 _DATE_TAG_KEYS = (
@@ -2580,9 +2828,116 @@ _DATE_TAG_KEYS = (
     'EXIF:CreateDate', 'EXIF:DateTimeDigitized',
     'QuickTime:MediaCreateDate', 'QuickTime:CreateDate',
     'QuickTime:CreationDate', 'Keys:CreationDate',
+    # 音频容器日期：ID3（MP3）与 Vorbis（FLAC/OGG）标签，外部工具写入的
+    # 拍摄/创建日期需能被扫描与「跳过已有日期」识别（本程序写入 M4A 走
+    # QuickTime/XMP，已在上面覆盖）
+    'ID3:DateTimeOriginal', 'ID3:RecordingTime', 'Vorbis:Date',
     'XMP:CreateDate', 'XMP:DateCreated',
     'XMP:DateTimeDigitized', 'XMP:DateTime',
 )
+
+# 视频元数据日期候选：只取容器内时间标签。File:FileModifyDate /
+# System:FileModifyDate 属于文件系统时间而非拍摄日期，若列入会让
+# 「只处理有原始日期的文件」对无日期视频失效（总是按 mtime 被处理）
+_VIDEO_DATE_TAG_KEYS = (
+    'QuickTime:MediaCreateDate', 'QuickTime:MediaModifyDate',
+    'QuickTime:CreationDate', 'QuickTime:CreateDate',
+    'QuickTime:ModifyDate', 'Keys:CreationDate',
+)
+
+
+def _parse_datetime_from_md(md, keys):
+    """从 ExifTool JSON 字典按候选键顺序解析日期（QuickTime 按 UTC 转本地）"""
+    try:
+        for key in keys:
+            if key in md and md[key]:
+                parsed, had_tz = _parse_video_time_detailed(str(md[key]))
+                if parsed:
+                    # QuickTime/Keys 时间始终为 UTC（即使 ExifTool 输出不带 Z 后缀）。
+                    # 若原始字符串已带 Z/±HH:MM，解析阶段已转成本地时间，
+                    # 再转一次会导致偏移重复
+                    if key.startswith(('QuickTime:', 'Keys:')) and not had_tz:
+                        utc_dt = parsed.replace(tzinfo=timezone.utc)
+                        parsed = utc_dt.astimezone().replace(tzinfo=None)
+                    return parsed
+    except (ValueError, TypeError, OSError):
+        log_exc()
+    return None
+
+
+def _finite_float(value):
+    """转换为有限 float；None、非数值、NaN、±Inf 均返回 None"""
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _validated_coords(lat, lon):
+    """校验经纬度为有限值且在合法范围内，否则返回 (None, None)
+
+    所有元数据读取路径（exifread/PIL/ExifTool JSON/QuickTime）统一复用：
+    畸形或损坏的坐标（NaN/Inf/越界）不能被当作有效 GPS 进入扫描结果。
+    """
+    lat_f, lon_f = _finite_float(lat), _finite_float(lon)
+    if lat_f is None or lon_f is None:
+        return None, None
+    if -90 <= lat_f <= 90 and -180 <= lon_f <= 180:
+        return lat_f, lon_f
+    return None, None
+
+
+def _parse_gps_from_md(md):
+    """从 ExifTool JSON 字典解析 (纬度, 经度, 高度)
+
+    依次兼容 Composite / QuickTime / XMP / Keys / UserData / EXIF 组；
+    所有候选坐标统一经 _validated_coords 校验（有限且范围合法），无效值
+    会继续尝试后续候选组；无有效坐标时返回 (None, None, None)。
+    """
+    lat = lon = alt = None
+    try:
+        if 'Composite:GPSLatitude' in md and 'Composite:GPSLongitude' in md:
+            lat, lon = _validated_coords(
+                md.get('Composite:GPSLatitude'), md.get('Composite:GPSLongitude'))
+        if lat is None and 'QuickTime:GPSCoordinates' in md:
+            lat, lon = _parse_gps_coordinates(md['QuickTime:GPSCoordinates'])
+        if lat is None and 'XMP:GPSLatitude' in md and 'XMP:GPSLongitude' in md:
+            lat, lon = _validated_coords(
+                md.get('XMP:GPSLatitude'), md.get('XMP:GPSLongitude'))
+        if lat is None and 'Keys:GPSCoordinates' in md:
+            lat, lon = _parse_gps_coordinates(md['Keys:GPSCoordinates'])
+        if lat is None and 'UserData:GPSCoordinates' in md:
+            lat, lon = _parse_gps_coordinates(md['UserData:GPSCoordinates'])
+        if lat is None and 'EXIF:GPSLatitude' in md and 'EXIF:GPSLongitude' in md:
+            lat, lon = _validated_coords(
+                md.get('EXIF:GPSLatitude'), md.get('EXIF:GPSLongitude'))
+            if lat is not None and lon is not None:
+                # EXIF GPS 坐标为无符号绝对值，南纬/西经由 Ref 表示
+                lat_ref = md.get('EXIF:GPSLatitudeRef')
+                lon_ref = md.get('EXIF:GPSLongitudeRef')
+                if isinstance(lat_ref, str) and lat_ref.strip().upper().startswith('S'):
+                    lat = -abs(lat)
+                if isinstance(lon_ref, str) and lon_ref.strip().upper().startswith('W'):
+                    lon = -abs(lon)
+
+        if 'Composite:GPSAltitude' in md:
+            alt = _finite_float(md['Composite:GPSAltitude'])
+        if alt is None and 'XMP:GPSAltitude' in md:
+            alt = _finite_float(md['XMP:GPSAltitude'])
+            if alt is not None:
+                # XMP 高度为无符号值，符号由 GPSAltitudeRef 表示
+                ref = md.get('XMP:GPSAltitudeRef')
+                if alt is not None and (ref in (1, '1')
+                                        or (isinstance(ref, str) and 'below' in ref.lower())):
+                    alt = -abs(alt)
+        if alt is None and 'QuickTime:GPSAltitude' in md:
+            alt = _finite_float(md['QuickTime:GPSAltitude'])
+    except Exception:
+        log_exc()
+    if lat is None or lon is None:
+        return None, None, None
+    return lat, lon, alt
 
 
 def extract_media_datetime_exiftool(file_path):
@@ -2604,20 +2959,30 @@ def extract_media_datetime_exiftool(file_path):
     if not md_list:
         return None
     md = md_list[0]
-    try:
-        for key in _DATE_TAG_KEYS:
-            if key in md and md[key]:
-                parsed, had_tz = _parse_video_time_detailed(str(md[key]))
-                if parsed:
-                    # QuickTime 时间始终为 UTC（即使输出不带 Z 后缀），
-                    # 与 extract_video_gps_with_exiftool 的语义保持一致
-                    if key.startswith('QuickTime:') and not had_tz:
-                        utc_dt = parsed.replace(tzinfo=timezone.utc)
-                        parsed = utc_dt.astimezone().replace(tzinfo=None)
-                    return parsed
-    except (ValueError, TypeError, OSError):
-        log_exc()
-    return None
+    return _parse_datetime_from_md(md, _DATE_TAG_KEYS)
+
+
+def extract_audio_metadata_with_exiftool(file_path):
+    """用 ExifTool 一次读取音频文件的日期与 GPS（XMP/QuickTime 容器）
+
+    音频 GPS 经 update_audio_gps 写入 XMP，日期可能落在 QuickTime 或
+    XMP；一次 `-j -G -n` 同时解析两者，避免扫描音频时两次启动/调用。
+    无 ExifTool、读取失败或无数据时返回 (None, None, None, None)。
+
+    Args:
+        file_path: 音频文件路径
+
+    Returns:
+        tuple: (纬度, 经度, 高度, 时间)
+    """
+    file_path = os.fspath(file_path)
+    md_list = _run_exiftool_json([file_path])
+    if not md_list:
+        return None, None, None, None
+    md = md_list[0]
+    dt = _parse_datetime_from_md(md, _DATE_TAG_KEYS)
+    lat, lon, alt = _parse_gps_from_md(md)
+    return lat, lon, alt, dt
 
 
 def extract_image_gps_with_exiftool(file_path):
@@ -2640,21 +3005,24 @@ def extract_image_gps_with_exiftool(file_path):
         return None, None, None
     md = md_list[0]
     try:
-        def _num(v):
-            try:
-                f = float(v)
-            except (TypeError, ValueError):
-                return None
-            return f if math.isfinite(f) else None
-
         for prefix in ('EXIF', 'XMP', 'Composite'):
-            lat = _num(md.get(f'{prefix}:GPSLatitude'))
-            lon = _num(md.get(f'{prefix}:GPSLongitude'))
+            lat = _finite_float(md.get(f'{prefix}:GPSLatitude'))
+            lon = _finite_float(md.get(f'{prefix}:GPSLongitude'))
             if lat is None or lon is None:
                 continue
+            if prefix == 'EXIF':
+                # -n 下 EXIF:GPSLatitude/GPSLongitude 为无符号绝对值，南纬/西经
+                # 的符号在 GPSLatitudeRef='S'/GPSLongitudeRef='W'，忽略会把
+                # 负坐标读成正坐标（Composite 组已带符号，仅作兜底）
+                lat_ref = md.get('EXIF:GPSLatitudeRef')
+                lon_ref = md.get('EXIF:GPSLongitudeRef')
+                if isinstance(lat_ref, str) and lat_ref.strip().upper().startswith('S'):
+                    lat = -abs(lat)
+                if isinstance(lon_ref, str) and lon_ref.strip().upper().startswith('W'):
+                    lon = -abs(lon)
             if not (-90 <= lat <= 90 and -180 <= lon <= 180):
                 continue
-            alt = _num(md.get(f'{prefix}:GPSAltitude'))
+            alt = _finite_float(md.get(f'{prefix}:GPSAltitude'))
             if alt is not None:
                 # EXIF/XMP 的 GPSAltitude 为无符号值，负高度由 GPSAltitudeRef
                 # 表示（0=海平面以上，1=以下）；-n 下为数值，也兼容文本形式
@@ -2688,7 +3056,8 @@ def _parse_gps_coordinates(value):
                 parts = iso
     try:
         if len(parts) >= 2:
-            return float(parts[0]), float(parts[1])
+            lat_v, lon_v = float(parts[0]), float(parts[1])
+            return _validated_coords(lat_v, lon_v)
     except (TypeError, ValueError):
         log_exc()
     return None, None
@@ -2714,64 +3083,8 @@ def extract_video_gps_with_exiftool(file_path):
 
     try:
         md = md_list[0]
-        lat = lon = alt = None
-        video_time = None
-
-        for dtkey in ('QuickTime:MediaCreateDate', 'QuickTime:MediaModifyDate',
-                      'QuickTime:CreationDate', 'QuickTime:CreateDate',
-                      'QuickTime:ModifyDate', 'File:FileModifyDate', 'System:FileModifyDate'):
-            if dtkey in md and video_time is None:
-                try:
-                    raw = md[dtkey]
-                    parsed, had_tz = _parse_video_time_detailed(raw)
-                    if parsed:
-                        # QuickTime 时间始终为 UTC（即使 ExifTool 输出不带 Z 后缀）。
-                        # 仅当原始字符串不含任何时区信息时按 UTC 转换；
-                        # 若已带 Z/±HH:MM，_parse_video_time_detailed 已转成本地时间，
-                        # 再转一次会导致偏移重复
-                        if dtkey.startswith('QuickTime:') and not had_tz:
-                            utc_dt = parsed.replace(tzinfo=timezone.utc)
-                            parsed = utc_dt.astimezone().replace(tzinfo=None)
-                        video_time = parsed
-                        break
-                except Exception:
-                    log_exc()
-                    continue
-
-        if 'Composite:GPSLatitude' in md and 'Composite:GPSLongitude' in md:
-            try:
-                lat = float(md['Composite:GPSLatitude'])
-                lon = float(md['Composite:GPSLongitude'])
-            except Exception:
-                log_exc()
-        if lat is None and 'QuickTime:GPSCoordinates' in md:
-            lat, lon = _parse_gps_coordinates(md['QuickTime:GPSCoordinates'])
-        if lat is None and 'XMP:GPSLatitude' in md and 'XMP:GPSLongitude' in md:
-            try:
-                lat, lon = float(md['XMP:GPSLatitude']), float(md['XMP:GPSLongitude'])
-            except Exception:
-                log_exc()
-        if lat is None and 'Keys:GPSCoordinates' in md:
-            lat, lon = _parse_gps_coordinates(md['Keys:GPSCoordinates'])
-        if lat is None and 'UserData:GPSCoordinates' in md:
-            lat, lon = _parse_gps_coordinates(md['UserData:GPSCoordinates'])
-
-        if 'Composite:GPSAltitude' in md:
-            try:
-                alt = float(md['Composite:GPSAltitude'])
-            except Exception:
-                log_exc()
-        if alt is None and 'XMP:GPSAltitude' in md:
-            try:
-                alt = float(md['XMP:GPSAltitude'])
-            except Exception:
-                log_exc()
-        if alt is None and 'QuickTime:GPSAltitude' in md:
-            try:
-                alt = float(md['QuickTime:GPSAltitude'])
-            except Exception:
-                log_exc()
-
+        video_time = _parse_datetime_from_md(md, _VIDEO_DATE_TAG_KEYS)
+        lat, lon, alt = _parse_gps_from_md(md)
         return lat, lon, alt, video_time
     except Exception:
         log_exc()

@@ -121,23 +121,38 @@ class TestRenameSalvage:
 # ---------------------------------------------------------------------------
 
 class TestAudioScanDate:
-    def test_audio_branch_reads_exiftool_date_only_when_needed(self, tmp_path, monkeypatch):
+    def test_audio_branch_reads_exiftool_date_and_gps_always(self, tmp_path, monkeypatch):
         import services.media_scanner as ms
         p = tmp_path / 'a.m4a'
         p.write_bytes(b'x')
         calls = []
         target = datetime(2022, 3, 4, 5, 6, 7)
-        monkeypatch.setattr(ms, 'extract_media_datetime_exiftool',
-                            lambda fp: calls.append(fp) or target)
+        monkeypatch.setattr(ms, 'extract_audio_metadata_with_exiftool',
+                            lambda fp: calls.append(fp) or (39.9, 116.4, 10.0, target))
 
         info = ms._extract_file_info(str(p), only_process_with_date=True)
         assert info.dt == target
+        # 第六轮 P2-1：音频分支同一次 ExifTool 读取同时回读 GPS
+        assert (info.latitude, info.longitude, info.altitude) == (39.9, 116.4, 10.0)
         assert calls == [str(p)]
 
+        # 第八轮 P2-1：未勾选「只处理有日期的文件」同样读取容器日期与 GPS
         calls.clear()
         info2 = ms._extract_file_info(str(p), only_process_with_date=False)
-        assert calls == []  # 未勾选时保持零 ExifTool 调用
-        assert info2.dt is not None  # 回退文件系统时间
+        assert calls == [str(p)]
+        assert info2.dt == target
+        assert (info2.latitude, info2.longitude, info2.altitude) == (39.9, 116.4, 10.0)
+
+        # 容器无日期时：未勾选才回退文件系统时间，勾选时保持无日期（会被跳过）
+        calls.clear()
+        monkeypatch.setattr(ms, 'extract_audio_metadata_with_exiftool',
+                            lambda fp: calls.append(fp) or (None, None, None, None))
+        info3 = ms._extract_file_info(str(p), only_process_with_date=False)
+        assert calls == [str(p)]
+        assert info3.dt is not None
+        assert info3.latitude is None and info3.longitude is None
+        info4 = ms._extract_file_info(str(p), only_process_with_date=True)
+        assert info4.dt is None and info4.latitude is None
 
 
 # ---------------------------------------------------------------------------

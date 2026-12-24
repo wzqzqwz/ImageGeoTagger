@@ -1,6 +1,7 @@
 """编辑对话框集合"""
 
 import os
+import re
 import threading
 import webbrowser
 from datetime import datetime
@@ -11,13 +12,13 @@ from ui import custom_msgbox as messagebox
 from ui.tk_safe import pulse_progress
 from utils.i18n import _
 from utils.logging_utils import log_exc
-from utils.media_utils import format_gps_coord
+from utils.media_utils import format_gps_coord, format_gps_for_clipboard
 from utils.exif_utils import (
     update_image_gps, update_raw_gps, update_video_gps, update_audio_gps,
     remove_gps_info
 )
 from config import RAW_EXTENSIONS, VIDEO_EXTENSIONS, AUDIO_EXTENSIONS
-from models.media_file import FileStatus, get_val
+from models.media_file import FileStatus, get_val, status_text
 from services.date_processor import (
     update_file_shooting_date, clear_file_shooting_date
 )
@@ -34,6 +35,83 @@ MAP_SELECTOR_URL_BACKUP = "https://maps.apple.com"
 _COORD_SYSTEMS = ('wgs84', 'gcj02', 'bd09')
 
 
+def _resolve_live_item_id(tree, item_id, file_info):
+    """按文件对象重定位树行 id，避免刷新/重排后旧 iid 误操作其他行
+
+    结果窗口树在更新时挂载 `_row_objects`（与行顺序一致），优先按对象
+    身份查找；日期页字典用 `_tree_id`（刷新时会同步更新）。找不到时返回
+    None，不退回已失效的旧 item_id（可能已指向另一个文件）。
+    """
+    if tree is None:
+        return None
+    try:
+        rows = getattr(tree, '_row_objects', None)
+        if rows is not None:
+            for i, obj in enumerate(rows):
+                if obj is file_info:
+                    children = tree.get_children()
+                    if i < len(children):
+                        return children[i]
+            return None
+    except Exception:
+        log_exc()
+        return None
+    if isinstance(file_info, dict):
+        tid = file_info.get('_tree_id')
+        if tid:
+            try:
+                if tree.exists(tid):
+                    return tid
+            except Exception:
+                log_exc()
+                return None
+    if item_id:
+        try:
+            if tree.exists(item_id):
+                return item_id
+        except Exception:
+            log_exc()
+    return None
+
+
+def _refresh_date_tab_row(tree, item_id, file_info, new_dt,
+                          results_window, file_path):
+    """刷新日期页单行：拍摄日期、状态列与（重命名模式）新文件名
+
+    手动编辑后状态已变为 FileStatus.MANUALLY_EDITED，状态列必须同步
+    更新，否则界面停留在旧状态直到下次整表刷新。
+    """
+    live_id = _resolve_live_item_id(tree, item_id, file_info)
+    if not live_id:
+        return
+    values = list(tree.item(live_id, 'values'))
+    if len(values) < 5:
+        return
+    values[2] = get_val(file_info, 'original_date', '') or _('无')
+    if len(values) >= 6:
+        values[5] = status_text(get_val(file_info, 'status', None),
+                                get_val(file_info, 'status_detail', ''))
+    rename_mode = (hasattr(results_window, 'operation_mode')
+                   and results_window.operation_mode.get() == "rename_file")
+    if rename_mode and len(values) >= 6:
+        if file_path and new_dt:
+            existing = new_dt
+            new_fn = results_window._gen_new_name(file_path, existing, file_info)
+            if new_fn is None:
+                if get_val(file_info, 'manual_rename', False):
+                    new_fn = _('已手动重命名')
+                else:
+                    new_fn = _('与原文件名相同')
+            elif not new_fn:
+                new_fn = _('无拍摄日期')
+        else:
+            new_fn = _('无拍摄日期')
+        values[4] = new_fn
+        if isinstance(file_info, dict):
+            file_info['_new_filename_display'] = new_fn
+    tree.item(live_id, values=values)
+
+
 def _coord_system_labels():
     return [
         _("WGS84（照片 EXIF 标准）"),
@@ -43,20 +121,60 @@ def _coord_system_labels():
 
 
 def _detect_coord_system(content):
-    """根据粘贴内容判断坐标所属坐标系；无法判断时返回 None。
+    """根据粘贴内容中的地图链接主机名判断坐标所属坐标系；无法判断返回 None。
 
     Apple 地图中国区、高德、腾讯、规划云使用 GCJ-02；百度使用 BD-09；
     OSM/Google 使用 WGS84。海外坐标转换函数会原样返回，故按域名判断安全。
+
+    仅解析内容中的 http(s) URL 主机名（与 _extract_coords_from_url 的 URL
+    提取口径一致）：普通坐标文本或备注里出现 gaode/amap.com/google. 等字样
+    不参与判断，避免把 WGS84 坐标误切换为 GCJ-02/BD-09 后在保存时再次转换
+    造成位置偏移。
     """
     if not content:
         return None
-    low = content.lower()
-    if 'map.baidu.com' in low:
+    from urllib.parse import urlparse
+    urls = [m.group(0) for m in
+            re.finditer(r'https?://[^\s]+', str(content), re.IGNORECASE)]
+    # 兼容省略协议的链接（如地址栏复制出的 www.google.com/maps/@...）：
+    # 仅接受「域名 + 斜杠路径」形态，纯文本中提及的 amap.com/google. 等
+    # 字样（无路径）不参与判断
+    if not urls:
+        for tok in str(content).split():
+            if re.match(r'^(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}(?:\.[A-Za-z]{2,})?/',
+                        tok):
+                urls.append('http://' + tok)
+                break
+    hosts = []
+    for u in urls:
+        try:
+            host = (urlparse(u).hostname or '').lower()
+        except Exception:
+            continue
+        if host:
+            hosts.append(host)
+    if not hosts:
+        return None
+
+    def _domain_is(host, domain):
+        return host == domain or host.endswith('.' + domain)
+
+    def _is_google_host(host):
+        # google.<ccTLD>/google.com.<cc>/google.com 及其子域，
+        # 不接受 google.evil.com 这类仅前缀相似的其它域名
+        return re.search(
+            r'(?:^|\.)google\.(?:[a-z]{2}|co\.[a-z]{2}|com\.[a-z]{2}|com)$',
+            host) is not None
+
+    if any(_domain_is(h, 'map.baidu.com') for h in hosts):
         return 'bd09'
-    if ('amap.com' in low or 'gaode' in low or 'maps.apple.com' in low
-            or 'guihuayun.com' in low):
+    if (any(_domain_is(h, d) for h in hosts
+            for d in ('amap.com', 'gaode.com', 'guihuayun.com', 'map.qq.com'))
+            or any(h in ('maps.apple.com', 'maps.apple.com.cn')
+                   for h in hosts)):
         return 'gcj02'
-    if 'openstreetmap.org' in low or 'google.' in low:
+    if any(_domain_is(h, 'openstreetmap.org') or _is_google_host(h)
+           for h in hosts):
         return 'wgs84'
     return None
 
@@ -182,6 +300,43 @@ def _extract_coords_from_url(content):
                 return (vm.group(2).lstrip('+'),
                         vm.group(1).lstrip('+'), None)
 
+    # 高德地图 URI：?position=经度,纬度（经度在前、GCJ-02），与 config.AMAP_URL
+    # 模板及规划云 xy 同理。不能落到后续通用「纬度, 经度」配对，否则经度 ≤90
+    #（如新疆/西藏/境外）时会被静默互换经纬
+    if 'amap.com' in host:
+        for val in qs.get('position', []):
+            v = str(val).strip().strip('"\'')
+            vm = re.match(
+                r'^\s*([+-]?\d+(?:\.\d+)?)\s*[,，]\s*([+-]?\d+(?:\.\d+)?)',
+                v)
+            if not vm:
+                continue
+            try:
+                lon_v, lat_v = float(vm.group(1)), float(vm.group(2))
+            except ValueError:
+                continue
+            if -90 <= lat_v <= 90 and -180 <= lon_v <= 180:
+                return (vm.group(2).lstrip('+'),
+                        vm.group(1).lstrip('+'), None)
+
+    # 腾讯地图 URI：marker=coord:纬度,经度;title:...;addr:...（纬度在前）；
+    # 标题/地址可能含数字（如「酒店2.5公里」），必须只从 coord: 后取值
+    if 'map.qq.com' in host:
+        for val in qs.get('marker', []):
+            vm = re.search(
+                r'(?<![A-Za-z])coord:\s*([+-]?\d+(?:\.\d+)?)'
+                r'\s*[,，]\s*([+-]?\d+(?:\.\d+)?)',
+                str(val))
+            if not vm:
+                continue
+            try:
+                lat_v, lon_v = float(vm.group(1)), float(vm.group(2))
+            except ValueError:
+                continue
+            if -90 <= lat_v <= 90 and -180 <= lon_v <= 180:
+                return (vm.group(1).lstrip('+'),
+                        vm.group(2).lstrip('+'), None)
+
     # 按优先级尝试：显式坐标参数优先于文本查询参数
     for key in ('coordinate', 'll', 'sll', 'center', 'q', 'query',
                 'daddr', 'destination', 'location'):
@@ -238,9 +393,242 @@ def _extract_coords_from_url(content):
     return None
 
 
-def _parse_coordinates(content):
-    import re
+def _normalize_coord_text(content):
+    """NFKC 归一化全角字符并把 Unicode 负号统一为 ASCII '-'"""
+    if not content:
+        return content
+    import unicodedata
+    # NFKC 会把 º(U+00BA) 归一化成字母 o，先替换为真正的度数符号再归一化
+    text = unicodedata.normalize('NFKC', str(content).replace('\u00ba', '\u00b0'))
+    return text.translate({
+        0x2212: '-',  # MINUS SIGN
+        0x2013: '-',  # EN DASH
+        0x2012: '-',  # FIGURE DASH
+        0xFE63: '-',  # SMALL HYPHEN-MINUS
+        0x2796: '-',  # HEAVY MINUS SIGN
+    })
 
+
+_PERCENT_ESCAPE_RE = re.compile(r'%[0-9A-Fa-f]{2}')
+
+
+def _strip_percent_escapes(text):
+    """将 URL 百分号转义 %XX 替换为等长空格后再做坐标文本解析
+
+    浏览器复制的地图链接中，中文名称/标题被编码为 %E9%85%92... 这类序列；
+    其中 %E9/%E5 等含字母 E，若直接在原文本上匹配 `_HEMI_TOKEN`（N/S/E/W）
+    会被误判为半球标识，导致合法链接解析失败或把编码字节里的数字当作
+    坐标。替换为等长空格可保持其余字符下标与数字位置完全不变，且不破坏
+    URL 参数提取（参数提取在原文上进行，parse_qs 会解码 %XX）。
+    """
+    if not text or '%' not in text:
+        return text
+    return _PERCENT_ESCAPE_RE.sub(
+        lambda m: ' ' * (m.end() - m.start()), text)
+
+
+_HEMI_TOKEN = (
+    r'(?:北纬|南纬|东经|西经|'
+    r'(?<![A-Za-z])(?:North|South|East|West|[NSEW])(?![A-Za-z]))'
+)
+
+# DMS（度分秒）：39°54′15″N / 39度54分15秒 / N39°54'15" 等
+_DMS_CORE_RE = re.compile(
+    r'(?P<deg>[+-]?\d+(?:\.\d+)?)\s*[°º度]'
+    r'(?:\s*(?P<min>\d+(?:\.\d+)?)\s*(?:[\'′’]|分))?'
+    r'(?:\s*(?P<sec>\d+(?:\.\d+)?)\s*(?:["″”]|′′|秒))?'
+)
+_HEMI_END_RE = re.compile(
+    r'(?P<h>' + _HEMI_TOKEN + r')\s*[:：=]?\s*$', re.IGNORECASE)
+_HEMI_START_RE = re.compile(
+    r'^\s*(?P<h>' + _HEMI_TOKEN + r')', re.IGNORECASE)
+# 带半球标识的十进制度数：前缀（S33.8 / 南纬33.8）或后缀（33.8S / 33.8南纬）
+_HEMI_COORD_RE = re.compile(
+    r'(?:(?P<pre>' + _HEMI_TOKEN + r')\s*[:：=]?\s*'
+    r'(?P<val1>[+-]?\d+(?:\.\d+)?)\s*[°º]?)'
+    r'|(?:(?P<val2>[+-]?\d+(?:\.\d+)?)\s*[°º]?\s*'
+    r'(?P<post>' + _HEMI_TOKEN + r'))',
+    re.IGNORECASE,
+)
+
+
+def _hemi_axis_sign(hemi):
+    """半球标识 -> (轴 'lat'/'lon', 符号 +1/-1)；无标识返回 (None, 0)"""
+    if not hemi:
+        return None, 0
+    h = str(hemi).strip()
+    if '北纬' in h:
+        return 'lat', 1
+    if '南纬' in h:
+        return 'lat', -1
+    if '东经' in h:
+        return 'lon', 1
+    if '西经' in h:
+        return 'lon', -1
+    hu = h.upper()
+    if hu in ('N', 'NORTH'):
+        return 'lat', 1
+    if hu in ('S', 'SOUTH'):
+        return 'lat', -1
+    if hu in ('E', 'EAST'):
+        return 'lon', 1
+    if hu in ('W', 'WEST'):
+        return 'lon', -1
+    return None, 0
+
+
+def _format_parsed_coord(value):
+    """坐标解析结果转字符串（8 位小数去尾零，避免浮点噪声）"""
+    if abs(value) < 5e-13:
+        value = 0.0
+    s = f"{value:.8f}".rstrip('0').rstrip('.')
+    return '0' if s in ('', '-0') else s
+
+
+def _resolve_hemi_tokens(tokens):
+    """把带/不带半球标识的坐标刻度按轴向配对为 (lat_str, lon_str)
+
+    tokens 元素为 (数值 float, 轴 None/'lat'/'lon')。带半球标识时按
+    纬度/经度轴配对（缺失一轴时可从唯一无标识数值补齐）；完全无标识
+    时仅接受恰好两个有效数值，按常见 lat, lon 顺序（必要时交换）。
+    """
+    lat_t = [v for v, axis in tokens if axis == 'lat']
+    lon_t = [v for v, axis in tokens if axis == 'lon']
+    plain = [v for v, axis in tokens if axis is None]
+    if lat_t or lon_t:
+        if lat_t and lon_t:
+            if len(lat_t) == 1 and len(lon_t) == 1:
+                lat, lon = lat_t[0], lon_t[0]
+                if -90 <= lat <= 90 and -180 <= lon <= 180:
+                    return _format_parsed_coord(lat), _format_parsed_coord(lon)
+            return None
+        if lat_t:
+            if len(lat_t) == 1 and len(plain) == 1:
+                lat, lon = lat_t[0], plain[0]
+                if -90 <= lat <= 90 and -180 <= lon <= 180:
+                    return _format_parsed_coord(lat), _format_parsed_coord(lon)
+            return None
+        if len(lon_t) == 1 and len(plain) == 1:
+            lon, lat = lon_t[0], plain[0]
+            if -90 <= lat <= 90 and -180 <= lon <= 180:
+                return _format_parsed_coord(lat), _format_parsed_coord(lon)
+        return None
+    if len(tokens) == 2:
+        a, b = tokens[0][0], tokens[1][0]
+        if -90 <= a <= 90 and -180 <= b <= 180:
+            return _format_parsed_coord(a), _format_parsed_coord(b)
+        if -90 <= b <= 90 and -180 <= a <= 180:
+            return _format_parsed_coord(b), _format_parsed_coord(a)
+    return None
+
+
+def _token_float_value(val_str, sign):
+    try:
+        v = float(val_str)
+    except (TypeError, ValueError):
+        return None
+    if sign < 0:
+        return -abs(v)
+    if sign > 0:
+        return abs(v)
+    return v
+
+
+def _parse_dms_coordinates(coord_text):
+    """解析度分秒（DMS）坐标，返回 (lat_str, lon_str) 或 None
+
+    支持 °/度 + 分/′ + 秒/″ 与 N/S/E/W、北纬/南纬/东经/西经 前后缀。
+    度分秒非法（分/秒 >=60）或无法配对时返回 None，避免被后续十进制
+    数字扫描误解析出错误坐标。
+    """
+    matches = list(_DMS_CORE_RE.finditer(coord_text))
+    if not matches:
+        return None
+    tokens = []
+    prev_end = 0
+    for m in matches:
+        try:
+            deg_v = float(m.group('deg'))
+            min_v = float(m.group('min')) if m.group('min') else 0.0
+            sec_v = float(m.group('sec')) if m.group('sec') else 0.0
+        except (TypeError, ValueError):
+            return None
+        if min_v < 0 or sec_v < 0 or min_v >= 60 or sec_v >= 60:
+            return None
+        # 前缀半球标识位于上一个刻度结束到当前度数起点之间的文本末尾
+        gap = coord_text[prev_end:m.start()]
+        hemi = None
+        pm = _HEMI_END_RE.search(gap)
+        if pm:
+            hemi = pm.group('h')
+            consume_end = m.end()
+        else:
+            # 无前缀时尝试后缀（°..N / °..北纬）；拉取空格后的标识
+            tail = coord_text[m.end():m.end() + 16]
+            sm = _HEMI_START_RE.match(tail)
+            if sm:
+                hemi = sm.group('h')
+                consume_end = m.end() + sm.end('h')
+            else:
+                consume_end = m.end()
+        prev_end = max(prev_end, consume_end)
+        val = abs(deg_v) + min_v / 60.0 + sec_v / 3600.0
+        axis, sign = _hemi_axis_sign(hemi)
+        if axis:
+            if sign < 0:
+                val = -val
+            else:
+                val = abs(val)
+        elif deg_v < 0:
+            val = -val
+        tokens.append((val, axis))
+    return _resolve_hemi_tokens(tokens)
+
+
+def _parse_hemi_decimal(coord_text):
+    """解析带 N/S/E/W 或 北纬/南纬/东经/西经 标识的十进制度数坐标"""
+    matches = list(_HEMI_COORD_RE.finditer(coord_text))
+    if not matches:
+        return None
+    tokens = []
+    masked = list(coord_text)
+    for m in matches:
+        if m.group('pre'):
+            val_str = m.group('val1')
+            hemi = m.group('pre')
+        else:
+            val_str = m.group('val2')
+            hemi = m.group('post')
+        axis, sign = _hemi_axis_sign(hemi)
+        val = _token_float_value(val_str, sign)
+        if val is None:
+            return None
+        tokens.append((val, axis))
+        for i in range(m.start(), m.end()):
+            masked[i] = ' '
+    if not any(axis for _, axis in tokens):
+        return None
+    # 仅当带标识的刻度缺失一轴时，从剩余文本的唯一无标识数值补齐
+    remaining = ''.join(masked)
+    plain_raw = re.findall(
+        r'(?<![\d.A-Za-z])([+-]?\d+(?:\.\d+)?)(?![\d.])', remaining)
+    plain_vals = []
+    for s in plain_raw:
+        try:
+            plain_vals.append(float(s))
+        except ValueError:
+            return None
+    if plain_vals:
+        if len(plain_vals) == 1:
+            tokens.append((plain_vals[0], None))
+        else:
+            # 多出的无标识数值无法确定归属，避免误取门牌号/年份等
+            return None
+    return _resolve_hemi_tokens(tokens)
+
+
+def _parse_coordinates(content):
+    content = _normalize_coord_text(content)
     # 先解析 URL 查询参数（Apple /place?coordinate=、/search?center=、?ll=、
     # ?q=lat,lon 等），按参数取值避免被地址/名称中的数字干扰
     url_coords = _extract_coords_from_url(content)
@@ -263,11 +651,63 @@ def _parse_coordinates(content):
         if -90 <= b <= 90 and -180 <= a <= 180:
             return (m.group(2), m.group(1), None)
 
+    # 后续文本坐标解析前将 %XX 百分号转义替换为等长空格：URL 参数提取已在
+    # 原文上完成，而文本正则（半球标识 N/S/E/W、数字扫描）不应看到 %E9 这类
+    # 编码字节（其中 E 会被误判为东/西经标识，十六进制数字会被当作坐标值）
+    safe_content = _strip_percent_escapes(content)
+    alt_labeled = None
+    m_alt = re.search(
+        r'(?:高度|海拔|高程|(?<![A-Za-z])(?:alt(?:itude)?|elev(?:ation)?))'
+        r'\s*[:：=]?\s*(-?\d+(?:\.\d+)?)\s*(?:m|米)?',
+        safe_content, re.IGNORECASE)
+    if m_alt:
+        alt_labeled = m_alt.group(1)
+        # 去掉已识别的高度片段，避免整数坐标分支把高度数字计入坐标候选
+        coord_text = safe_content[:m_alt.start()] + safe_content[m_alt.end():]
+    else:
+        coord_text = safe_content
+
+    # 度分秒坐标（39°54′15″N 等）：必须在普通十进制/整数扫描前解析，
+    # 否则度/分/秒数字会被拆成多个小数/整数误判；识别为 DMS 但无法
+    # 可靠解析时返回 None，不退回粗糙的数字配对
+    dms_matches = list(_DMS_CORE_RE.finditer(coord_text))
+    if dms_matches:
+        has_dms_hemi = bool(re.search(_HEMI_TOKEN, coord_text, re.IGNORECASE))
+        has_dms_marks = any(m.group('min') or m.group('sec')
+                            for m in dms_matches)
+        if len(dms_matches) >= 2 or has_dms_hemi or has_dms_marks:
+            parsed = _parse_dms_coordinates(coord_text)
+            if parsed:
+                return (parsed[0], parsed[1], alt_labeled)
+            return None
+
+    # 带半球标识的十进制度数（33.8688 S, 151.2093 W / 南纬33.8688 东经151.2093）
+    if re.search(_HEMI_TOKEN, coord_text, re.IGNORECASE):
+        parsed = _parse_hemi_decimal(coord_text)
+        if parsed:
+            return (parsed[0], parsed[1], alt_labeled)
+        # 含半球标识却无法配对：不退回无符号普通解析，避免静默丢掉 S/W
+        return None
+
+    # 显式经纬度标签（「纬度: 48.8566, 经度: 2.3522」「lon: 2.3522, lat: 48.8566」
+    # 等）：无论整数还是小数都先按标签取值，避免经度 ∈ [-90, 90] 时被
+    # 无标签启发式按文本顺序误当作 (lat, lon) 导致经纬互换
+    m_lat = re.search(
+        r'(?:纬度|北纬|南纬|(?<![A-Za-z])lat(?:itude)?)\s*[:：=]?\s*'
+        r'(-?\d+(?:\.\d+)?)', coord_text, re.IGNORECASE)
+    m_lon = re.search(
+        r'(?:经度|东经|西经|(?<![A-Za-z])(?:lon(?:gitude)?|lng))\s*[:：=]?\s*'
+        r'(-?\d+(?:\.\d+)?)', coord_text, re.IGNORECASE)
+    if m_lat and m_lon:
+        lat_v, lon_v = float(m_lat.group(1)), float(m_lon.group(1))
+        if -90 <= lat_v <= 90 and -180 <= lon_v <= 180:
+            return (m_lat.group(1), m_lon.group(1), alt_labeled)
+
     # 优先匹配显式的三元组：lat, lon, alt（如 "39.9, 116.4, 50.0"）
     # 这样高度与经纬度来自同一组数据，避免误取无关数字
     m3 = re.search(
         r'(-?\d+\.?\d*)\s*[,，;；\s]\s*(-?\d+\.?\d*)\s*[,，;；\s]\s*(-?\d+\.?\d*)',
-        content)
+        coord_text)
     if m3:
         raw3 = m3.group(0)
         # 纯空格分隔的三个整数（如 "IMG 39 116 2024"）不按三元组解释，
@@ -281,20 +721,6 @@ def _parse_coordinates(content):
             if -90 <= vals[1] <= 90 and -180 <= vals[0] <= 180:
                 return (m3.group(2), m3.group(1), m3.group(3))
 
-    # 带标签的高度（如 "高度: 50" / "altitude: 50m"）：高度可能是整数，
-    # 无法参与上面的小数配对，单独按标签提取（不猜无标签的第三个数字）
-    alt_labeled = None
-    m_alt = re.search(
-        r'(?:高度|海拔|高程|(?<![A-Za-z])(?:alt(?:itude)?|elev(?:ation)?))'
-        r'\s*[:：=]?\s*(-?\d+(?:\.\d+)?)\s*(?:m|米)?',
-        content, re.IGNORECASE)
-    if m_alt:
-        alt_labeled = m_alt.group(1)
-        # 去掉已识别的高度片段，避免整数坐标分支把高度数字计入坐标候选
-        coord_text = content[:m_alt.start()] + content[m_alt.end():]
-    else:
-        coord_text = content
-
     nums = re.findall(r'-?\d+\.\d+', coord_text)
     if len(nums) < 2:
         # 整数坐标（如 "39, 116" / "纬度: 39 经度: 116"）：只接受明确成对的
@@ -303,22 +729,21 @@ def _parse_coordinates(content):
         # "共 39 人 116 元" / "距离 39 公里 116 米" 等含两个无关整数的
         # 文本误判为坐标
         int_pair = None
-        m_lat = re.search(
-            r'(?:纬度|(?<![A-Za-z])lat(?:itude)?)\s*[:：=]?\s*'
-            r'(-?\d+(?:\.\d+)?)', coord_text, re.IGNORECASE)
-        m_lon = re.search(
-            r'(?:经度|(?<![A-Za-z])(?:lon(?:gitude)?|lng))\s*[:：=]?\s*'
-            r'(-?\d+(?:\.\d+)?)', coord_text, re.IGNORECASE)
         if m_lat and m_lon:
             int_pair = [m_lat.group(1), m_lon.group(1)]
         if int_pair is None:
+            # 带分隔符的相邻两数（允许小数/整数混合，如 "39.9, 116"）
             m_pair = re.search(
-                r'(?<![\d.])(-?\d+)\s*[,，;；/]\s*(-?\d+)(?![\d.])',
+                r'(?<![\d.])(-?\d+(?:\.\d+)?)\s*[,，;；/]\s*'
+                r'(-?\d+(?:\.\d+)?)(?![\d.])',
                 coord_text)
             if m_pair:
                 int_pair = [m_pair.group(1), m_pair.group(2)]
         if int_pair is None:
-            m_pair = re.fullmatch(r'\s*(-?\d+)\s+(-?\d+)\s*', coord_text)
+            # 全文恰好是两个数（允许小数/整数混合，如 "39.9 116"）
+            m_pair = re.fullmatch(
+                r'\s*(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s*',
+                coord_text)
             if m_pair:
                 int_pair = [m_pair.group(1), m_pair.group(2)]
         if int_pair:
@@ -345,6 +770,48 @@ def _parse_coordinates(content):
         if best:
             return best
     return None
+
+
+def _has_coord_labels(content):
+    """文本中是否同时含经纬度显式标签（纬度/lat 与 经度/lon/lng 或半球标识）"""
+    if not content:
+        return False
+    text = _strip_percent_escapes(_normalize_coord_text(content))
+    return bool(
+        (re.search(r'(?:纬度|(?<![A-Za-z])lat(?:itude)?)\s*[:：=]?\s*[+-]?\d',
+                   text, re.IGNORECASE)
+         and re.search(r'(?:经度|(?<![A-Za-z])(?:lon(?:gitude)?|lng))\s*[:：=]?\s*[+-]?\d',
+                       text, re.IGNORECASE))
+        or (re.search(r'(?:北纬|南纬)|(?<![A-Za-z])[NS](?![A-Za-z])', text, re.IGNORECASE)
+            and re.search(r'(?:东经|西经)|(?<![A-Za-z])[EW](?![A-Za-z])', text, re.IGNORECASE))
+    )
+
+
+def _resolve_paste_order(content, result, clip):
+    """利用内部位置剪贴板消除无标签坐标的顺序歧义
+
+    「经度, 纬度」与「纬度, 经度」在 |经度| <= 90 且 |纬度| <= 90 时仅凭
+    文本无法区分顺序；本程序复制位置信息时会把精确的 (lat, lon) 记入
+    app.location_clipboard。若解析出的两个数值恰与内部记录相同（顺序相反），
+    以内部记录为准交换回 (lat, lon)。带显式标签的文本以标签为准，不覆盖。
+    """
+    if not result or not isinstance(clip, dict):
+        return result
+    lat_str, lon_str, alt_str = result
+    clat, clon = clip.get('latitude'), clip.get('longitude')
+    if clat is None or clon is None or _has_coord_labels(content):
+        return result
+    try:
+        lat_v, lon_v = float(lat_str), float(lon_str)
+        clat_v, clon_v = float(clat), float(clon)
+    except (TypeError, ValueError):
+        return result
+    tol = 1e-6
+    normal = abs(lat_v - clat_v) <= tol and abs(lon_v - clon_v) <= tol
+    swapped = abs(lat_v - clon_v) <= tol and abs(lon_v - clat_v) <= tol
+    if swapped and not normal:
+        return (lon_str, lat_str, alt_str)
+    return result
 
 
 class EditCoordinatesDialog:
@@ -468,7 +935,7 @@ class EditCoordinatesDialog:
                   text=_("地图选择提示:\n已打开规划云坐标拾取器：点击地图选点（可搜索或拖动标记），在右侧「WGS-84」一栏点「复制」，回到本窗口按 ⌘V / Ctrl+V 粘贴。"),
                   foreground="gray", font=('', 8), wraplength=360).pack(pady=(0, 3))
         ttk.Label(self.window,
-                  text=_("复制格式为「经度, 纬度」；若复制「GCJ-02」一栏，请将坐标类型选为 GCJ-02（会自动转为 WGS84）。Apple 地图网页版点击已不显示坐标。"),
+                  text=_("支持粘贴带 lat/lon 标签或无标签的「经度, 纬度」坐标；若复制「GCJ-02」一栏，请将坐标类型选为 GCJ-02（会自动转为 WGS84）。Apple 地图网页版点击已不显示坐标。"),
                   foreground="gray", font=('', 8), wraplength=360).pack(pady=(0, 3))
 
         self.window.bind('<Return>', lambda e: self._save())
@@ -506,9 +973,9 @@ class EditCoordinatesDialog:
         lon = self.file_info.longitude
         alt = self.file_info.altitude
         if lat is not None and lon is not None:
-            text = f"{format_gps_coord(lon)}, {format_gps_coord(lat)}"
-            if alt is not None:
-                text += f", {format_gps_coord(alt)}"
+            # 输出带 lat/lon 标签的文本：无标签「经度, 纬度」在 |经度| ≤ 90 时
+            # 与解析器的「纬度, 经度」默认顺序冲突，会导致经纬互换
+            text = format_gps_for_clipboard(lat, lon, alt)
             try:
                 self.window.clipboard_clear()
                 self.window.clipboard_append(text)
@@ -540,6 +1007,10 @@ class EditCoordinatesDialog:
             content = self.window.clipboard_get()
             result = self._parse_coordinates(content)
             if result:
+                # 无标签且经纬度都 ≤90 时存在顺序歧义：若内部位置剪贴板
+                # 记录了同一对数值，按内部 (lat, lon) 顺序校正
+                result = _resolve_paste_order(
+                    content, result, getattr(self.app, 'location_clipboard', None))
                 lat_str, lon_str, alt_str = result
         except tk.TclError:
             # 系统剪贴板为空/无 STRING 内容：属正常状态，静默跳过，
@@ -943,7 +1414,10 @@ class EditCoordinatesDialog:
                         self.app.b.append(self.file_info)
 
             try:
-                self.tree.delete(self.item_id)
+                live_id = _resolve_live_item_id(self.tree, self.item_id,
+                                                self.file_info)
+                if live_id:
+                    self.tree.delete(live_id)
             except Exception:
                 log_exc()
 
@@ -994,7 +1468,10 @@ class EditCoordinatesDialog:
                             self.app.b.append(self.file_info)
 
                     try:
-                        self.tree.delete(self.item_id)
+                        live_id = _resolve_live_item_id(
+                            self.tree, self.item_id, self.file_info)
+                        if live_id:
+                            self.tree.delete(live_id)
                     except Exception:
                         log_exc()
 
@@ -1256,29 +1733,9 @@ class EditShootingDateDialog:
                 if self.tree:
                     if self.is_date_tab:
                         try:
-                            values = list(self.tree.item(self.item_id, 'values'))
-                            if len(values) >= 5:
-                                values[2] = self._get_info('original_date', '') or _('无')
-                                if (hasattr(self.results_window, 'operation_mode')
-                                        and self.results_window.operation_mode.get() == "rename_file"
-                                        and len(values) >= 6):
-                                    fp = self.file_path
-                                    if fp and new_dt:
-                                        existing = new_dt
-                                        new_fn = self.results_window._gen_new_name(
-                                            fp, existing, self.file_info)
-                                        if new_fn is None:
-                                            if self.file_info.get('manual_rename'):
-                                                new_fn = _('已手动重命名')
-                                            else:
-                                                new_fn = _('与原文件名相同')
-                                        elif not new_fn:
-                                            new_fn = _('无拍摄日期')
-                                    else:
-                                        new_fn = _('无拍摄日期')
-                                    values[4] = new_fn
-                                    self.file_info['_new_filename_display'] = new_fn
-                                self.tree.item(self.item_id, values=values)
+                            _refresh_date_tab_row(
+                                self.tree, self.item_id, self.file_info,
+                                new_dt, self.results_window, self.file_path)
                         except Exception:
                             log_exc()
                     if hasattr(self.tree, 'sync_search'):
@@ -1711,7 +2168,7 @@ class BatchLocationEditDialog:
                   text=_("地图选择提示:\n已打开规划云坐标拾取器：点击地图选点（可搜索或拖动标记），在右侧「WGS-84」一栏点「复制」，回到本窗口按 ⌘V / Ctrl+V 粘贴。"),
                   foreground="gray", font=('', 8), wraplength=360).pack(pady=(0, 2))
         ttk.Label(self.window,
-                  text=_("复制格式为「经度, 纬度」；若复制「GCJ-02」一栏，请将坐标类型选为 GCJ-02（会自动转为 WGS84）。Apple 地图网页版点击已不显示坐标。"),
+                  text=_("支持粘贴带 lat/lon 标签或无标签的「经度, 纬度」坐标；若复制「GCJ-02」一栏，请将坐标类型选为 GCJ-02（会自动转为 WGS84）。Apple 地图网页版点击已不显示坐标。"),
                   foreground="gray", font=('', 8), wraplength=360).pack(pady=(0, 2))
 
         self.window.bind('<Return>', lambda e: self._apply())
@@ -1770,32 +2227,33 @@ class BatchLocationEditDialog:
             pass
 
     def _paste_location(self):
+        content = None
         try:
             content = self.window.clipboard_get()
 
             if content:
                 result = self._parse_coordinates(content)
                 if result:
+                    # 无标签且经纬度都 ≤90 时利用内部位置剪贴板消除顺序歧义
+                    result = _resolve_paste_order(
+                        content, result,
+                        getattr(self.app, 'location_clipboard', None))
                     lat_str, lon_str, alt_str = result
                     self.lat_entry.delete(0, tk.END)
                     self.lat_entry.insert(0, lat_str)
                     self.lon_entry.delete(0, tk.END)
                     self.lon_entry.insert(0, lon_str)
+                    # 新坐标无高度时必须清空旧高度，避免把上一次输入的高度
+                    # 带入本次应用（写入所有选中文件）
+                    self.alt_entry.delete(0, tk.END)
                     if alt_str:
-                        self.alt_entry.delete(0, tk.END)
                         self.alt_entry.insert(0, alt_str)
                     detected = _detect_coord_system(content)
                     if detected:
                         self._set_coord_system(detected)
                     return
-                else:
-                    try:
-                        messagebox.showwarning(_("粘贴失败"),
-                            _("系统剪贴板内容不包含有效坐标\n请复制形如 \"39.90882, 116.39747\" 的坐标信息"),
-                            parent=self.window)
-                    except Exception:
-                        log_exc()
-                return
+                # 系统剪贴板非坐标文本时不中断：继续尝试内部位置剪贴板
+                # （与 EditCoordinatesDialog._paste_location 行为一致）
         except Exception:
             log_exc()
 
@@ -1807,13 +2265,19 @@ class BatchLocationEditDialog:
             self.lat_entry.insert(0, format_gps_coord(clip['latitude']))
             self.lon_entry.delete(0, tk.END)
             self.lon_entry.insert(0, format_gps_coord(clip['longitude']))
+            self.alt_entry.delete(0, tk.END)
             if clip['altitude'] is not None:
-                self.alt_entry.delete(0, tk.END)
                 self.alt_entry.insert(0, format_gps_coord(clip['altitude']))
             return
 
         try:
-            messagebox.showwarning(_("粘贴失败"), _("系统剪贴板和位置信息剪贴板均为空"), parent=self.window)
+            if content:
+                messagebox.showwarning(
+                    _("粘贴失败"),
+                    _("系统剪贴板内容不包含有效坐标\n请复制形如 \"39.90882, 116.39747\" 的坐标信息"),
+                    parent=self.window)
+            else:
+                messagebox.showwarning(_("粘贴失败"), _("系统剪贴板和位置信息剪贴板均为空"), parent=self.window)
         except Exception:
             log_exc()
 
@@ -2009,10 +2473,8 @@ class GpxPointDetails:
         def copy_coords():
             lat, lon = gpx_point.get('latitude'), gpx_point.get('longitude')
             if lat is not None and lon is not None:
-                coord_text = f"{lon}, {lat}"
-                alt = gpx_point.get('altitude')
-                if alt is not None:
-                    coord_text += f", {alt}"
+                coord_text = format_gps_for_clipboard(
+                    lat, lon, gpx_point.get('altitude'))
                 try:
                     self.window.clipboard_clear()
                     self.window.clipboard_append(coord_text)
