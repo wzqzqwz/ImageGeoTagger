@@ -41,9 +41,13 @@ AUDIO_EXTENSIONS = {
 # 所有媒体文件扩展名的合集（用于文件扫描过滤）
 ALL_MEDIA_EXTENSIONS = IMAGE_EXTENSIONS | VIDEO_EXTENSIONS | AUDIO_EXTENSIONS
 
-# 标准图像扩展名（支持 piexif 库直接读写 EXIF）
-# piexif 是纯 Python 的 EXIF 读写库，不需要外部依赖
-PIE_SUPPORTED_EXTENSIONS = {'.jpg', '.jpeg', '.tiff', '.tif', '.png'}
+# 可直接用 piexif 库写入 EXIF 的图像扩展名。
+# piexif 的 insert() 只支持 JPEG/WebP，对 TIFF/PNG 会抛 InvalidImageDataError；
+# 且无 EXIF 的 WebP 在 piexif.load() 阶段就会抛 ValueError，无法作为统一入口。
+# 因此这里只列 JPEG，其余图像格式（PNG/TIFF/WebP/HEIC/GIF/BMP 等）写入时
+# 直接走 ExifTool，避免每次写入先失败一次再回退（既刷 ERROR traceback 日志，
+# 又多一次同目录临时文件复制）。
+PIE_SUPPORTED_EXTENSIONS = {'.jpg', '.jpeg'}
 
 # Date-time patterns for filename parsing
 # WARNING: Patterns without 4-digit year (e.g. YYMMDD) are ambiguous with DDMMYY.

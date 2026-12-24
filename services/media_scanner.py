@@ -12,11 +12,12 @@ from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from config import (
-    VIDEO_EXTENSIONS, AUDIO_EXTENSIONS, ALL_MEDIA_EXTENSIONS, RAW_EXTENSIONS
+    VIDEO_EXTENSIONS, AUDIO_EXTENSIONS, ALL_MEDIA_EXTENSIONS, RAW_EXTENSIONS,
+    PIE_SUPPORTED_EXTENSIONS,
 )
 from utils.exif_utils import (
     extract_exif_metadata, extract_pil_gps, extract_video_gps_with_exiftool,
-    extract_raw_gps_with_exiftool
+    extract_raw_gps_with_exiftool, extract_media_datetime_exiftool
 )
 from utils.gpx_utils import parse_gpx_file
 from utils.media_utils import get_file_creation_datetime
@@ -247,6 +248,16 @@ def _extract_file_info(file_path, only_process_with_date=False):
             info.latitude = lat
             info.longitude = lon
             info.altitude = alt
+
+    # WebP/HEIC/GIF/BMP 以及 exifread 读不到日期的 RAW（CR3/RAF 等）：
+    # 用 ExifTool 补读拍摄日期（与日期页/日期处理服务的判定保持一致），
+    # 避免时间匹配把文件修改时间当成拍摄时间，或「只处理有日期」时被误跳过。
+    # JPEG 由 exifread 读取，无日期时保持原有回退逻辑，不为每个无 EXIF 的
+    # JPEG 额外启动/调用 ExifTool
+    if info.dt is None and ext not in PIE_SUPPORTED_EXTENSIONS:
+        et_dt = extract_media_datetime_exiftool(file_path)
+        if et_dt is not None:
+            info.dt = et_dt
 
     # 如果仍然没有日期信息，使用文件修改时间作为备选
     # 但仅在只处理有日期的模式关闭时使用

@@ -272,8 +272,15 @@ def parse_gpx_time(time_str):
         datetime: 本地时间，解析失败返回 None
     """
     try:
+        if not time_str:
+            return None
+        # XML 中 <time> 文本可能带首尾空白/换行（如元素内容换行书写），
+        # 统一 strip 后再解析；非字符串/None 直接返回 None 避免无谓异常日志
+        time_str = str(time_str).strip()
+        if not time_str:
+            return None
         # 兼容小写 z 后缀：GPX 1.1 规定用大写 Z，但部分生成器输出小写 z
-        if time_str and time_str[-1] in ('Z', 'z'):
+        if time_str[-1] in ('Z', 'z'):
             base_str = time_str[:-1]
             if '.' in base_str:
                 utc_time = datetime.strptime(base_str, "%Y-%m-%dT%H:%M:%S.%f")

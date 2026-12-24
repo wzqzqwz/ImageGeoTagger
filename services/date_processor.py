@@ -99,8 +99,9 @@ class MediaDateRenamer:
             elif ext in PIE_SUPPORTED_EXTENSIONS:
                 update_image_date(path_str, parsed_date)
             else:
-                # 其余 RAW（如 .3fr/.r3d/.bay/.rsd）未收录进 RAW_EXTENSIONS 列，
-                # 但也无法用 piexif，统一走 ExifTool 路径
+                # 非 JPEG 图像（PNG/TIFF/WebP/HEIC 等，piexif 无法写回）
+                # 与其余未收录进 RAW_EXTENSIONS 的 RAW（如 .3fr/.r3d/.bay/.rsd），
+                # 统一走 ExifTool 路径
                 update_raw_date(path_str, parsed_date)
             return True, _("成功更新日期: ") + parsed_date.strftime('%Y:%m:%d %H:%M:%S'), False
         except Exception as e:

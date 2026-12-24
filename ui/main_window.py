@@ -175,7 +175,7 @@ class MainWindow:
 
     def _load_window_geometry(self):
         try:
-            with open(CONFIG_FILE, 'r') as f:
+            with open(CONFIG_FILE, 'r', encoding='utf-8') as f:
                 cfg = json.load(f)
                 return cfg.get('geometry')
         except Exception:
@@ -184,7 +184,7 @@ class MainWindow:
     def _save_window_geometry(self):
         try:
             os.makedirs(CONFIG_DIR, exist_ok=True)
-            with open(CONFIG_FILE, 'w') as f:
+            with open(CONFIG_FILE, 'w', encoding='utf-8') as f:
                 json.dump({'geometry': self.root.geometry()}, f)
         except Exception:
             pass

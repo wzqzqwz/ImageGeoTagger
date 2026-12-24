@@ -12,6 +12,19 @@ from ui.tk_safe import pulse_progress
 from utils.i18n import _
 from utils.logging_utils import log_exc
 from utils.media_utils import format_gps_coord
+from utils.exif_utils import (
+    update_image_gps, update_raw_gps, update_video_gps, update_audio_gps,
+    remove_gps_info
+)
+from config import RAW_EXTENSIONS, VIDEO_EXTENSIONS, AUDIO_EXTENSIONS
+from models.media_file import FileStatus, get_val
+from services.date_processor import (
+    update_file_shooting_date, clear_file_shooting_date
+)
+from utils.platform_utils import _thread_is_alive
+from services.geo_processor import (
+    find_files_with_same_location
+)
 
 # 地图选择地址
 MAP_SELECTOR_URL = "https://guihuayun.com/maps/getxy.php?area"
@@ -85,20 +98,6 @@ def _open_map_selector_async(app, callback):
     t = threading.Thread(target=check, daemon=True)
     app.register_thread(t)
     t.start()
-
-from utils.exif_utils import (
-    update_image_gps, update_raw_gps, update_video_gps, update_audio_gps,
-    remove_gps_info
-)
-from config import RAW_EXTENSIONS, VIDEO_EXTENSIONS, AUDIO_EXTENSIONS
-from models.media_file import FileStatus, get_val
-from services.date_processor import (
-    update_file_shooting_date, clear_file_shooting_date
-)
-from utils.platform_utils import _thread_is_alive
-from services.geo_processor import (
-    find_files_with_same_location
-)
 
 
 def _paste_date_to_entries(window, date_entry, time_entry):

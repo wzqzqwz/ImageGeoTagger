@@ -38,7 +38,10 @@ from utils.i18n import _
 from utils.logging_utils import log_exc, log_warning
 from utils import cleanup_utils
 
-from config import RAW_EXTENSIONS, VIDEO_EXTENSIONS, AUDIO_EXTENSIONS, RAW_XMP_SIDECAR
+from config import (
+    RAW_EXTENSIONS, VIDEO_EXTENSIONS, AUDIO_EXTENSIONS, RAW_XMP_SIDECAR,
+    PIE_SUPPORTED_EXTENSIONS,
+)
 from utils.platform_utils import get_startupinfo, get_app_dir
 
 
@@ -596,8 +599,10 @@ def _exif_datetime_from_tags(tags):
     """
     for tag in ['EXIF DateTimeOriginal', 'Image DateTime', 'EXIF DateTimeDigitized']:
         if tag in tags:
-            dt_str = str(tags[tag])
-            if dt_str.strip():
+            # 部分相机/软件写入的日期带尾随空格（如 "2024:03:04 05:06:07 "），
+            # 不 strip 会导致 strptime 全部失败、日期被判为无
+            dt_str = str(tags[tag]).strip()
+            if dt_str:
                 for fmt in ['%Y:%m:%d %H:%M:%S', '%Y-%m-%d %H:%M:%S']:
                     try:
                         return datetime.strptime(dt_str, fmt)
@@ -808,6 +813,13 @@ def _parse_video_time_detailed(time_str):
             裸时间，未经任何转换。
     """
     try:
+        if time_str is None:
+            return None, False
+        # 统一去首尾空白：ExifTool 输出/外部文件可能带尾随空格或换行，
+        # 不 strip 会让后续所有 strptime 格式匹配失败
+        time_str = str(time_str).strip()
+        if not time_str:
+            return None, False
         common_formats = [
             "%Y:%m:%d %H:%M:%S",
             "%Y-%m-%d %H:%M:%S",
@@ -1055,8 +1067,8 @@ def _build_gps_exiftool_args(location_info):
 def update_image_gps(file_path, location_info):
     """将 GPS 信息写入图像文件
 
-    优先使用 piexif 库（纯 Python，速度快），
-    如果 piexif 失败则自动回退到 ExifTool。
+    JPEG 优先使用 piexif 库（纯 Python，速度快），
+    非 JPEG 图像（PNG/TIFF/WebP/HEIC 等）及 piexif 失败时自动走 ExifTool。
     处理过程中使用临时文件以确保数据安全。
 
     Args:
@@ -1066,6 +1078,13 @@ def update_image_gps(file_path, location_info):
     lat, lon, alt = _validate_location(location_info)
     orig_atime, orig_mtime, orig_crtime = _get_stat(file_path)
     ext = os.path.splitext(file_path)[1].lower()
+
+    # 非 JPEG 图像（PNG/TIFF/WebP/HEIC/GIF/BMP 等）piexif 无法写入（insert 仅支持
+    # JPEG/WebP，且无 EXIF 的 WebP 连 load 都会失败），直接走 ExifTool，
+    # 不再「先失败一次打完整 traceback 日志再回退」
+    if ext not in PIE_SUPPORTED_EXTENSIONS:
+        _write_gps_with_exiftool(file_path, location_info, orig_atime, orig_mtime, orig_crtime)
+        return
 
     # 同目录临时副本 + os.replace 原子替换；同目录不可写时抛错，
     # 由 except 分支回退 ExifTool（其写前备份与恢复路径更安全）。
@@ -1969,7 +1988,7 @@ def remove_gps_info(file_path):
       - RAW：本体含 GPS 时用 ExifTool 就地清除（overwrite_in_place），
         并清除 <file>.xmp sidecar 中的 GPS 标签（保留其它元数据）
       - 视频/音频：使用 ExifTool 清除所有 GPS 相关标签
-      - 图像：使用 piexif 清空 GPS IFD 数据
+      - 图像：JPEG 使用 piexif 清空 GPS IFD 数据，其它图像格式直接用 ExifTool
 
     Args:
         file_path: 文件路径
@@ -1990,6 +2009,10 @@ def remove_gps_info(file_path):
         if os.path.isfile(sidecar):
             _clear_sidecar_gps(sidecar)
     elif ext in VIDEO_EXTENSIONS or ext in AUDIO_EXTENSIONS:
+        _run_exiftool(['-GPS*=', '-XMP:GPS*='], file_path)
+    elif ext not in PIE_SUPPORTED_EXTENSIONS:
+        # 非 JPEG 图像（PNG/TIFF/WebP/HEIC/GIF/BMP 等）直接走 ExifTool：
+        # 一次清除 EXIF GPS 与 XMP GPS，避免 piexif 必然失败产生的 traceback 日志
         _run_exiftool(['-GPS*=', '-XMP:GPS*='], file_path)
     else:
         piexif_ok = False
@@ -2039,8 +2062,8 @@ def remove_gps_info(file_path):
 def update_image_date(file_path, new_datetime):
     """将日期信息写入图像文件
 
-    优先使用 piexif 库写入三个日期标签（DateTimeOriginal、DateTime、DateTimeDigitized），
-    失败时回退到 ExifTool。
+    JPEG 优先使用 piexif 库写入三个日期标签（DateTimeOriginal、DateTime、
+    DateTimeDigitized），失败时回退到 ExifTool；非 JPEG 图像直接用 ExifTool。
 
     Args:
         file_path: 图像文件路径
@@ -2048,6 +2071,11 @@ def update_image_date(file_path, new_datetime):
     """
     orig_atime, orig_mtime, orig_crtime = _get_stat(file_path)
     ext = os.path.splitext(file_path)[1].lower()
+
+    # 非 JPEG 图像（PNG/TIFF/WebP/HEIC/GIF/BMP 等）piexif 无法写回，直接走 ExifTool
+    if ext not in PIE_SUPPORTED_EXTENSIONS:
+        _write_date_with_exiftool(file_path, new_datetime, orig_atime, orig_mtime, orig_crtime)
+        return
 
     # 同目录临时副本 + os.replace 原子替换（见 update_image_gps 说明）；
     # 临时文件创建纳入 try，失败时同样回退 ExifTool
