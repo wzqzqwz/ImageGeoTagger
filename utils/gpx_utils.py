@@ -259,11 +259,19 @@ def _reject_unsafe_xml(gpx_file_path):
     return False
 
 
+def _truncate_fractional_seconds(s):
+    """把小数秒截断到 6 位（微秒）：>6 位（纳秒精度）使 strptime 的 %f 解析失败"""
+    if '.' in s:
+        s = re.sub(r'\.(\d{6})\d+', r'.\1', s)
+    return s
+
+
 def parse_gpx_time(time_str):
     """解析 GPX 时间字符串（将 UTC 转换为本地时间）
 
     GPX 时间通常采用 ISO 8601 格式并以 Z 结尾（UTC 时间），
-    此函数会将其自动转换为本地时区。
+    此函数会将其自动转换为本地时区。小数秒超过 6 位（纳秒时间戳）时
+    截断到微秒，与 datetime 微秒精度对齐。
 
     Args:
         time_str: GPX 时间字符串（如 "2024-01-15T10:30:00Z"）
@@ -271,44 +279,47 @@ def parse_gpx_time(time_str):
     Returns:
         datetime: 本地时间，解析失败返回 None
     """
-    try:
-        if not time_str:
-            return None
-        # XML 中 <time> 文本可能带首尾空白/换行（如元素内容换行书写），
-        # 统一 strip 后再解析；非字符串/None 直接返回 None 避免无谓异常日志
-        time_str = str(time_str).strip()
-        if not time_str:
-            return None
-        # 兼容小写 z 后缀：GPX 1.1 规定用大写 Z，但部分生成器输出小写 z
-        if time_str[-1] in ('Z', 'z'):
-            base_str = time_str[:-1]
+    if not time_str:
+        return None
+    # XML 中 <time> 文本可能带首尾空白/换行（如元素内容换行书写），
+    # 统一 strip 后再解析；非字符串/None 直接返回 None 避免无谓异常日志
+    s = str(time_str).strip()
+    if not s:
+        return None
+    s = _truncate_fractional_seconds(s)
+    # 兼容小写 z 后缀：GPX 1.1 规定用大写 Z，但部分生成器输出小写 z
+    if s[-1] in ('Z', 'z'):
+        base_str = s[:-1]
+        try:
             if '.' in base_str:
                 utc_time = datetime.strptime(base_str, "%Y-%m-%dT%H:%M:%S.%f")
             else:
                 utc_time = datetime.strptime(base_str, "%Y-%m-%dT%H:%M:%S")
-            utc_time = utc_time.replace(tzinfo=timezone.utc)
-            return utc_time.astimezone().replace(tzinfo=None)
-        elif '+' in time_str or time_str.count('-') > 2:
-            try:
-                s = time_str
-                if s[-1:] in ('Z', 'z'):
-                    s = s[:-1] + '+00:00'
-                dt = datetime.fromisoformat(s)
-                return dt.astimezone().replace(tzinfo=None)
-            except Exception:
-                log_exc()
-        if '.' in time_str:
-            return datetime.strptime(time_str, "%Y-%m-%dT%H:%M:%S.%f")
-        else:
-            return datetime.strptime(time_str, "%Y-%m-%dT%H:%M:%S")
-    except Exception:
-        log_exc()
-        for fmt in ["%Y-%m-%d %H:%M:%S", "%Y/%m/%d %H:%M:%S",
-                    "%Y-%m-%d %H:%M:%S.%f", "%Y/%m/%d %H:%M:%S.%f"]:
-            try:
-                return datetime.strptime(time_str, fmt)
-            except Exception:
-                continue
+        except ValueError:
+            return None
+        utc_time = utc_time.replace(tzinfo=timezone.utc)
+        return utc_time.astimezone().replace(tzinfo=None)
+    if '+' in s or s.count('-') > 2:
+        try:
+            dt = datetime.fromisoformat(s)
+            return dt.astimezone().replace(tzinfo=None)
+        except Exception:
+            # 不是合法带偏移时间，继续按普通格式尝试（不把用户数据问题
+            # 打成完整 traceback，避免畸形 GPX 批量扫描时刷屏）
+            pass
+    try:
+        if '.' in s:
+            return datetime.strptime(s, "%Y-%m-%dT%H:%M:%S.%f")
+        return datetime.strptime(s, "%Y-%m-%dT%H:%M:%S")
+    except ValueError:
+        pass
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y/%m/%d %H:%M:%S",
+                "%Y-%m-%d %H:%M:%S.%f", "%Y/%m/%d %H:%M:%S.%f"):
+        try:
+            return datetime.strptime(s, fmt)
+        except ValueError:
+            continue
+    log_warning(_("无法解析 GPX 时间: {0}").format(s[:64]))
     return None
 
 

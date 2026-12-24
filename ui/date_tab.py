@@ -7,6 +7,7 @@ import os
 import platform
 import threading
 import time
+import functools
 from datetime import datetime
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -103,6 +104,30 @@ def _classify_change_date(existing, has_parsed_date, skip_existing):
                 else FileStatus.PARSE_FAILED)
     return (FileStatus.PENDING_DATE_CHANGE if has_parsed_date
             else FileStatus.PARSE_FAILED)
+
+
+@functools.lru_cache(maxsize=4096)
+def _parse_original_date_dt(original_date):
+    """解析 original_date 字符串为 datetime（失败/空返回 None）
+
+    以字符串为键做有界缓存，替代原先写回 fi 字典的 '_original_dt_cache'：
+    日期字符串变化后自然失效，同时不向共享字典写入任何键。
+    """
+    if not original_date:
+        return None
+    try:
+        return datetime.strptime(original_date, '%Y-%m-%d %H:%M:%S')
+    except (ValueError, TypeError):
+        return None
+
+
+def _snapshot_date_rows(rows):
+    """导出用值快照：每条记录复制为独立字典
+
+    调用方在全局锁下调用；导出线程只读副本，后台处理线程回填/替换原字典
+    不会让导出结果出现半更新的中间态。
+    """
+    return [dict(fi) for fi in rows]
 
 
 class DateTab:
@@ -399,23 +424,14 @@ class DateTab:
         self._refilter_files_for_mode()
 
     def _cached_original_dt(self, fi):
-        """解析并缓存 original_date 为 datetime，避免主线程逐文件重复 strptime
+        """解析 original_date 为 datetime（按原始字符串缓存，不修改 fi）
 
         缓存键为 original_date 原始字符串：日期被处理/手动编辑更新后
-        字符串变化即自动失效，无需显式失效逻辑。
+        字符串变化即自动失效，无需显式失效逻辑。结果保存在模块级
+        lru_cache 中而非写回 fi 字典，保证 worker 线程只读 fi、不产生
+        写共享字典的竞态。
         """
-        cached = fi.get('original_date')
-        cache = fi.get('_original_dt_cache')
-        if cache is None or cache[0] != cached:
-            dt = None
-            if cached:
-                try:
-                    dt = datetime.strptime(cached, '%Y-%m-%d %H:%M:%S')
-                except (ValueError, TypeError):
-                    dt = None
-            cache = (cached, dt)
-            fi['_original_dt_cache'] = cache
-        return cache[1]
+        return _parse_original_date_dt(fi.get('original_date'))
 
     def _on_skip_option_change(self):
         """跳过选项变化时即时刷新预览状态（处理/扫描期间由禁用控件拦截）"""
@@ -824,6 +840,7 @@ class DateTab:
                 renamed = 0
                 total_rename = len(to_rename)
                 used_targets = set()
+                renamed_items = []  # (fi, target, actual_new_fn)，收尾在主线程写回
                 self.app.post_to_ui(lambda: self.progress_var.set(0))
                 self.app.post_to_ui(lambda t=total_rename: self.status_var.set(_("正在重命名... 0/") + str(t)))
                 for i, (fi, fp, new_fn) in enumerate(to_rename):
@@ -845,14 +862,10 @@ class DateTab:
                         _no_clobber_rename(fp, target)
                         self.app.post_to_ui(lambda n=os.path.basename(fp), an=actual_new_fn: self._append_log(
                             _("已重命名") + ": " + n + " → " + an + "\n"))
-                        # 磁盘操作完成后统一更新内存状态：若先把 status 置为
-                        # MANUALLY_RENAMED，post_to_ui 回调可能立即在主线程触发
-                        # _update_preview，读到"已标记但 path/filename 未更新"
-                        # 的中间态
-                        fi['path'] = target
-                        fi['filename'] = actual_new_fn
-                        fi['status'] = FileStatus.MANUALLY_RENAMED
-                        fi['manual_rename'] = True
+                        # worker 只写磁盘、不改写 fi 字典（Tk 主线程可能正在读
+                        # 同一字典刷新预览）：成功项收集后由收尾的主线程回调
+                        # _apply_rename_results 一次性写回 path/filename/status
+                        renamed_items.append((fi, target, actual_new_fn))
                         used_targets.add(target)
                         if actual_new_fn != new_fn:
                             self.app.post_to_ui(lambda an=actual_new_fn, o=new_fn: self._append_log(
@@ -869,7 +882,8 @@ class DateTab:
                         self.progress_var.set(d / t * 100),
                         self.status_var.set(_("正在重命名... ") + str(d) + "/" + str(t))))
                 failed = total_rename - renamed
-                self.app.post_to_ui(self._update_preview)
+                self.app.post_to_ui(
+                    lambda items=renamed_items: self._apply_rename_results(items))
                 self.app.post_to_ui(lambda r=renamed: self.status_var.set(
                     _("批量重命名完成，共重命名 ") + str(r) + _(" 个文件")))
                 if renamed:
@@ -887,6 +901,15 @@ class DateTab:
         thread = threading.Thread(target=worker, daemon=True)
         self.app.register_thread(thread)
         thread.start()
+
+    def _apply_rename_results(self, items):
+        """主线程统一写回批量重命名成功项并刷新预览（worker 不直接改写 fi）"""
+        for fi, target, actual_new_fn in items:
+            fi['path'] = target
+            fi['filename'] = actual_new_fn
+            fi['status'] = FileStatus.MANUALLY_RENAMED
+            fi['manual_rename'] = True
+        self._update_preview()
 
     def scan_files(self):
         folder = self.selected_directory.get()
@@ -935,7 +958,10 @@ class DateTab:
             # onerror 跳过无法访问的目录，避免一个无权限子目录中断整个扫描
             def _on_walk_error(exc):
                 pass
-            for r, _dirs, fs in os.walk(folder, onerror=_on_walk_error):
+            for r, dirs, fs in os.walk(folder, onerror=_on_walk_error):
+                # 跳过隐藏子目录（.Trashes/.Spotlight-V100 等系统目录）：
+                # 其中普通命名的照片不应被纳入扫描与后续写入
+                dirs[:] = [d for d in dirs if not d.startswith('.')]
                 for f in fs:
                     # 跳过隐藏文件（.igt_bak_*/.igt_tmp_* 备份临时文件、
                     # macOS AppleDouble ._* 等），避免被当作新照片处理
@@ -1421,36 +1447,35 @@ class DateTab:
         self.app.post_to_ui(lambda f=failed, s=skipped: CompletionDialog(self.app.root, 0, s, f))
 
     def _process_single_file_change_date(self, fi, dry_run, skip_existing):
+        """按文件名修改日期：返回需写回 fi 的字段字典
+
+        worker 线程只写磁盘，不直接改写 fi（Tk 主线程可能正读取同一字典）；
+        字段统一由 _execute_retry_loop 的消费线程以单次 dict.update 原子回填。
+        """
         if fi.get('scan_error'):
             # 扫描阶段读取失败：没有日期可用，保持 FAILED 与失败原因
-            fi['status'] = FileStatus.FAILED
-            return
+            return {'status': FileStatus.FAILED}
         if not dry_run:
             ok, msg, skipped = self.date_renamer.process_file(
                 fi['path'], skip_existing=skip_existing)
             if ok:
                 if skipped:
                     # 跳过不等于成功：不标 DATE_CHANGED、不覆盖 original_date
-                    fi['status'] = FileStatus.NO_DATE_NEEDED
-                else:
-                    fi['status'] = FileStatus.DATE_CHANGED
-                    fi['original_date'] = fi.get('new_date', None)
-            else:
-                fi['status'] = FileStatus.FAILED
-                fi['status_detail'] = msg
-        else:
-            # 试运行与实际执行保持一致：勾选"跳过已有拍摄日期"且文件已有日期时，
-            # 实际执行会被跳过（NO_DATE_NEEDED），试运行也不应显示为"将修改"
-            if skip_existing and fi.get('original_date'):
-                fi['status'] = FileStatus.NO_DATE_NEEDED
-            else:
-                fi['status'] = FileStatus.DRY_RUN_DATE_CHANGED
+                    return {'status': FileStatus.NO_DATE_NEEDED}
+                return {'status': FileStatus.DATE_CHANGED,
+                        'original_date': fi.get('new_date', None)}
+            return {'status': FileStatus.FAILED, 'status_detail': msg}
+        # 试运行与实际执行保持一致：勾选"跳过已有拍摄日期"且文件已有日期时，
+        # 实际执行会被跳过（NO_DATE_NEEDED），试运行也不应显示为"将修改"
+        if skip_existing and fi.get('original_date'):
+            return {'status': FileStatus.NO_DATE_NEEDED}
+        return {'status': FileStatus.DRY_RUN_DATE_CHANGED}
 
     def _process_single_file_rename(self, fi, dry_run, prefix_val, suffix_val):
+        """按拍摄日期重命名：返回需写回 fi 的字段字典（不直接改写 fi）"""
         if fi.get('scan_error'):
             # 扫描阶段读取失败：无日期可用，不能降级为"无拍摄日期"，保持 FAILED
-            fi['status'] = FileStatus.FAILED
-            return
+            return {'status': FileStatus.FAILED}
         fp = fi['path']
         # 复用扫描时缓存的 original_date（扫描已按 fallback_to_fs 解析过），
         # 避免重命名模式对每个文件重复读盘解析 EXIF
@@ -1460,77 +1485,73 @@ class DateTab:
             new_name = self._gen_new_name(fp, existing, fi, prefix=prefix_val, suffix=suffix_val)
             if new_name is None:
                 if fi.get('manual_rename'):
-                    fi['_new_filename_display'] = _('已手动重命名')
-                else:
-                    fi['status'] = FileStatus.NO_RENAME_NEEDED
-                    fi['_new_filename_display'] = _('与原文件名相同')
+                    return {'_new_filename_display': _('已手动重命名')}
+                return {'status': FileStatus.NO_RENAME_NEEDED,
+                        '_new_filename_display': _('与原文件名相同')}
             elif new_name:
-                fi['_new_filename_display'] = new_name
-                if not dry_run:
-                    new_path = os.path.join(os.path.dirname(fp), new_name)
-                    # 目标存在性不在此预检：直接进入下方编号重试循环，
-                    # 与预览/批量路径的"存在则自动编号"行为保持一致
-                    base_dir = os.path.dirname(fp)
-                    orig_stem, ext = os.path.splitext(new_name)
-                    target = new_path
-                    counter = 1
-                    renamed_to = None
-                    while True:
-                        try:
-                            _no_clobber_rename(fp, target)
-                            renamed_to = os.path.basename(target)
+                if dry_run:
+                    return {'status': FileStatus.DRY_RUN, 'status_detail': new_name,
+                            '_new_filename_display': new_name}
+                new_path = os.path.join(os.path.dirname(fp), new_name)
+                # 目标存在性不在此预检：直接进入下方编号重试循环，
+                # 与预览/批量路径的"存在则自动编号"行为保持一致
+                base_dir = os.path.dirname(fp)
+                orig_stem, ext = os.path.splitext(new_name)
+                target = new_path
+                counter = 1
+                renamed_to = None
+                while True:
+                    try:
+                        _no_clobber_rename(fp, target)
+                        renamed_to = os.path.basename(target)
+                        break
+                    except FileExistsError:
+                        # 编号名穷尽（10000 个候选全被占用）视为目标已存在
+                        if counter >= 10000:
                             break
-                        except FileExistsError:
-                            # 编号名穷尽（10000 个候选全被占用）视为目标已存在
-                            if counter >= 10000:
-                                break
-                            target = os.path.join(base_dir, f"{orig_stem}_{counter:03d}{ext}")
-                            counter += 1
-                        except OSError as e:
-                            # 真实系统错误（权限/磁盘/跨分区等）：报出实际原因，
-                            # 不再误报为"目标文件已存在"；必须置 FAILED 才能计入
-                            # 失败并进入重试轮次（否则被归为跳过且状态仍待重命名）
-                            fi['status'] = FileStatus.FAILED
-                            fi['status_detail'] = _("重命名失败: ") + str(e)
-                            return
-                    if renamed_to is None:
-                        fi['status'] = FileStatus.FAILED
-                        fi['status_detail'] = _("目标文件已存在: ") + new_name
-                        return
-                    fi['status'] = FileStatus.RENAMED
-                    fi['filename'] = renamed_to
-                    fi['path'] = target
-                else:
-                    fi['status'] = FileStatus.DRY_RUN
-                    fi['status_detail'] = new_name
-        else:
-            fi['status'] = FileStatus.NO_DATE_TAKEN
-            fi['_new_filename_display'] = _('无拍摄日期')
+                        target = os.path.join(base_dir, f"{orig_stem}_{counter:03d}{ext}")
+                        counter += 1
+                    except OSError as e:
+                        # 真实系统错误（权限/磁盘/跨分区等）：报出实际原因，
+                        # 不再误报为"目标文件已存在"；必须置 FAILED 才能计入
+                        # 失败并进入重试轮次（否则被归为跳过且状态仍待重命名）
+                        return {'status': FileStatus.FAILED,
+                                'status_detail': _("重命名失败: ") + str(e),
+                                '_new_filename_display': new_name}
+                if renamed_to is None:
+                    return {'status': FileStatus.FAILED,
+                            'status_detail': _("目标文件已存在: ") + new_name,
+                            '_new_filename_display': new_name}
+                return {'status': FileStatus.RENAMED, 'filename': renamed_to,
+                        'path': target, '_new_filename_display': new_name}
+        return {'status': FileStatus.NO_DATE_TAKEN,
+                '_new_filename_display': _('无拍摄日期')}
 
     def _process_single_file(self, fi, operation_mode, dry_run, skip_existing,
                              rename_prefix_val, rename_suffix_val):
+        """处理单个文件，返回 (结果分类, 需回填 fi 的字段字典)"""
         if fi.get('scan_error'):
             # 扫描阶段读取失败的占位记录：保持 FAILED，纳入失败统计与重试列表
-            fi['status'] = FileStatus.FAILED
-            return 'failed'
+            return 'failed', {'status': FileStatus.FAILED}
         try:
             if operation_mode == "change_date":
-                self._process_single_file_change_date(fi, dry_run, skip_existing)
+                updates = self._process_single_file_change_date(
+                    fi, dry_run, skip_existing)
             else:
-                self._process_single_file_rename(fi, dry_run, rename_prefix_val, rename_suffix_val)
+                updates = self._process_single_file_rename(
+                    fi, dry_run, rename_prefix_val, rename_suffix_val)
         except Exception as e:
             # 编程错误/意外异常也写入日志，避免静默变成"失败: xxx"且无法排障
             log_exc()
-            fi['status'] = FileStatus.FAILED
-            fi['status_detail'] = str(e)
+            return 'failed', {'status': FileStatus.FAILED, 'status_detail': str(e)}
 
-        st = fi.get('status')
+        st = updates.get('status', fi.get('status'))
         if st in (FileStatus.DATE_CHANGED, FileStatus.RENAMED, FileStatus.DRY_RUN, FileStatus.DRY_RUN_DATE_CHANGED):
-            return 'success'
+            return 'success', updates
         elif st == FileStatus.FAILED:
-            return 'failed'
+            return 'failed', updates
         else:
-            return 'skipped'
+            return 'skipped', updates
 
     def _execute_retry_loop(self, to_process, operation_mode, dry_run, skip_existing,
                             rename_prefix_val, rename_suffix_val):
@@ -1554,7 +1575,17 @@ class DateTab:
                                      dry_run, skip_existing, rename_prefix_val, rename_suffix_val)] = fi
                 for fut in as_completed(futs):
                     fi = futs[fut]
-                    fut.result()
+                    try:
+                        _outcome, updates = fut.result()
+                    except Exception as e:
+                        # 防御：_process_single_file 已兜底，避免单文件异常中断整批
+                        log_exc()
+                        updates = {'status': FileStatus.FAILED, 'status_detail': str(e)}
+                    if updates:
+                        # 单次 dict.update 在 GIL 下整体生效：Tk 主线程读取 fi 时
+                        # 只会看到更新前/更新后的完整状态，不会读到半更新的中间态
+                        # （worker 只写磁盘并返回数据，内存回填统一由本消费线程完成）
+                        fi.update(updates)
                     with lock:
                         done += 1
                     # 节流：每 5 个文件刷新一行，避免万级文件排队大量 Tk 回调
@@ -1845,12 +1876,20 @@ class DateTab:
         if not filename:
             return
 
-        # 写盘移入 worker 线程，避免万级文件时逐行写盘冻结 UI；
-        # 快照在锁下拷贝，扫描完成整体替换列表不影响本次导出的一致性
-        with self.app.lock:
-            snapshot = list(self.files_to_process)
-        ext = os.path.splitext(filename)[1].lower()
-        mode = self.operation_mode.get()
+        # 写盘移入 worker 线程，避免万级文件时逐行写盘冻结 UI。导出纳入
+        # 全局处理互斥，并在锁下把每条记录复制为独立字典（值快照）：导出
+        # 线程只读快照，不会读到被并发改写/替换的字典中间态
+        if not self.app.acquire_processing():
+            messagebox.showwarning(_("警告"), _("其他任务正在处理中，请等待完成"))
+            return
+        try:
+            with self.app.lock:
+                snapshot = _snapshot_date_rows(self.files_to_process)
+            ext = os.path.splitext(filename)[1].lower()
+            mode = self.operation_mode.get()
+        except Exception:
+            self.app.release_processing()
+            raise
 
         def worker():
             try:
@@ -1890,9 +1929,15 @@ class DateTab:
                 self.app.post_to_ui(lambda: self._btn_export.config(
                     state="disabled" if getattr(self, '_processing', False)
                     or getattr(self, '_scanning', False) else "normal"))
+                self.app.post_to_ui(self.app.release_processing)
 
-        self._exporting = True
-        self._btn_export.config(state="disabled")
-        t = threading.Thread(target=worker, daemon=True)
-        self.app.register_thread(t)
-        t.start()
+        try:
+            self._exporting = True
+            self._btn_export.config(state="disabled")
+            t = threading.Thread(target=worker, daemon=True)
+            self.app.register_thread(t)
+            t.start()
+        except Exception:
+            self._exporting = False
+            self.app.release_processing()
+            raise

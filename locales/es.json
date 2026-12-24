@@ -551,5 +551,6 @@
   "GPX 文件 {0} 声明坐标系为 {1}，已转换为 WGS84": "El archivo GPX {0} declara el sistema de coordenadas {1}; se convirtió a WGS84",
   "GPX 文件 {0} 坐标系声明冲突，已按 WGS84 处理": "El archivo GPX {0} tiene declaraciones de sistema de coordenadas en conflicto; se trata como WGS84",
   " 个文件读取失败，详见日志": " archivo(s) no se pudieron leer, consulte el registro",
-  "恢复文件大小与备份不一致": "El tamaño del archivo restaurado no coincide con la copia de seguridad"
+  "恢复文件大小与备份不一致": "El tamaño del archivo restaurado no coincide con la copia de seguridad",
+  "无法解析 GPX 时间: {0}": "No se pudo analizar la hora GPX: {0}"
 }

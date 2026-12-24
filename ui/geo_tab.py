@@ -3,6 +3,7 @@
 import tkinter as tk
 from tkinter import ttk, filedialog
 from ui import custom_msgbox as messagebox
+import copy
 import os
 import threading
 import urllib.parse
@@ -27,15 +28,68 @@ try:
 except ImportError:
     DND_FILES = None
 
-# RAW GPS 写入方式偏好持久化文件（与语言/窗口配置同目录）
-_RAW_MODE_CONFIG_DIR = app_data_dir()
-_RAW_MODE_CONFIG_FILE = os.path.join(_RAW_MODE_CONFIG_DIR, 'raw_write_mode.json')
+# RAW GPS 写入方式偏好持久化文件（与语言/窗口配置同目录）。
+# 路径按需解析，不在导入期固化 app_data_dir()。
+def _raw_mode_config_path():
+    return os.path.join(app_data_dir(), 'raw_write_mode.json')
+
+
+class _LogBatcher:
+    """线程安全的日志批量合并器（按批大小合并后交给 emit(batch_text)）
+
+    地理页写盘阶段 log_callback 会被多个 worker 线程并发调用：无锁的
+    「append + 判断长度 + 清空」会让两个线程同时触发 flush，把同一批日志
+    重复投递两次。append/flush 内部以同一把锁保护。
+    """
+
+    def __init__(self, emit, batch_size=20):
+        self._emit = emit
+        self._batch_size = batch_size
+        self._batch = []
+        self._lock = threading.Lock()
+
+    def append(self, msg):
+        with self._lock:
+            self._batch.append(msg)
+            should_flush = len(self._batch) >= self._batch_size
+        if should_flush:
+            self.flush()
+
+    def flush(self):
+        with self._lock:
+            if not self._batch:
+                return
+            batch = "\n".join(self._batch)
+            del self._batch[:]
+        self._emit(batch)
+
+
+def _snapshot_export_data(app):
+    """在全局锁下把地理页导出数据转为独立值副本
+
+    返回 (a_snap, b_snap, gps_list, init_a, init_b, updated_count)：
+      - a/b 中每个 MediaFileInfo 用 copy.copy 复制属性快照，导出线程只读副本；
+      - 轨迹点立刻转 dict，避免导出线程读取过程中对象被改写。
+    """
+    with app.lock:
+        a_snap = [copy.copy(f) for f in app.a]
+        b_snap = [copy.copy(f) for f in app.b]
+        gps_list = []
+        for p in app.gps_data:
+            if hasattr(p, 'to_dict'):
+                gps_list.append(p.to_dict())
+            elif isinstance(p, dict):
+                gps_list.append(dict(p))
+            else:
+                gps_list.append(p)
+        return (a_snap, b_snap, gps_list, app.initial_a_count,
+                app.initial_b_count, app.updated_count)
 
 
 def _load_raw_write_mode():
     """读取保存的 RAW 写入方式偏好；无偏好/损坏时返回 config 默认值"""
     try:
-        with open(_RAW_MODE_CONFIG_FILE, 'r', encoding='utf-8') as f:
+        with open(_raw_mode_config_path(), 'r', encoding='utf-8') as f:
             data = json.load(f)
             val = data.get('sidecar')
             if isinstance(val, bool):
@@ -48,8 +102,9 @@ def _load_raw_write_mode():
 def _save_raw_write_mode(sidecar):
     """持久化 RAW 写入方式偏好"""
     try:
-        os.makedirs(_RAW_MODE_CONFIG_DIR, exist_ok=True)
-        with open(_RAW_MODE_CONFIG_FILE, 'w', encoding='utf-8') as f:
+        path = _raw_mode_config_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, 'w', encoding='utf-8') as f:
             json.dump({'sidecar': bool(sidecar)}, f)
     except Exception:
         pass
@@ -594,22 +649,13 @@ class GeoTab:
         # 处理阶段日志按 20 条合并成一批投递：写盘阶段对每个文件都会
         # 回调一次（万级文件会产生数万条 Tk 回调），逐条插入+see 会
         # 阻塞主线程且 Text 无限增长。合并后 Tk 往返减少 20 倍。
-        _log_batch = []
-        _LOG_BATCH_SIZE = 20
-
-        def _flush_log_batch():
-            if not _log_batch:
-                return
-            batch = "\n".join(_log_batch)
-            del _log_batch[:]
-            self.root_after(lambda b=batch: (
+        # _LogBatcher 内部加锁：log_callback 由多个写盘线程并发调用，
+        # 无锁的 append/清空会把同一批日志重复投递或读到半清空列表
+        _log_batcher = _LogBatcher(
+            lambda b: self.root_after(lambda: (
                 self.result_text.insert(tk.END, b + "\n"),
-                self.result_text.see(tk.END)))
-
-        def log_callback(msg):
-            _log_batch.append(msg)
-            if len(_log_batch) >= _LOG_BATCH_SIZE:
-                _flush_log_batch()
+                self.result_text.see(tk.END))))
+        log_callback = _log_batcher.append
 
         updated, a_list, b_list = process_location_info(
             self.app.a, self.app.b, self.app.gps_data,
@@ -630,7 +676,7 @@ class GeoTab:
             self.app.updated_count = updated
 
         # 收尾：把不足一满批的剩余日志一次性刷入界面
-        _flush_log_batch()
+        _log_batcher.flush()
 
         summary = "\n" + _("===== 处理完成 =====") + "\n"
         summary += _("更新文件总数: ") + str(updated) + "\n"
@@ -731,21 +777,23 @@ class GeoTab:
             return
 
         # 主线程只弹保存对话框；写盘移入 worker 线程，避免万级文件时
-        # 逐条写盘冻结 UI。快照在全局锁下拷贝，导出期间后台任务
-        # 并发修改列表不影响本次导出内容的一致性
-        with self.app.lock:
-            a_snap = list(self.app.a)
-            b_snap = list(self.app.b)
-            gps_snap = list(self.app.gps_data)
-            init_a = self.app.initial_a_count
-            init_b = self.app.initial_b_count
-            upd = self.app.updated_count
-        ext = os.path.splitext(export_file)[1].lower()
+        # 逐条写盘冻结 UI。导出纳入全局处理互斥（防止导出期间后台任务回填
+        # 对象属性），并在锁下为每个结果对象创建独立值副本（copy.copy）：
+        # 导出线程只读副本，不会读到被并发改写的中间态（对象引用浅拷贝时
+        # 同一份 CSV/JSON 可能出现前几行旧值、后几行新值的撕裂）
+        if not self.app.acquire_processing():
+            messagebox.showwarning(_("处理中"), _("其他任务正在处理中，请等待完成"))
+            return
+        try:
+            (a_snap, b_snap, gps_data_list,
+             init_a, init_b, upd) = _snapshot_export_data(self.app)
+            ext = os.path.splitext(export_file)[1].lower()
+        except Exception:
+            self.app.release_processing()
+            raise
 
         def worker():
             try:
-                gps_data_list = [p.to_dict() if hasattr(p, 'to_dict') else p
-                                for p in gps_snap]
                 if ext == '.csv':
                     export_to_csv(export_file, a_snap, b_snap)
                 elif ext == '.json':
@@ -774,9 +822,15 @@ class GeoTab:
                 self.app.post_to_ui(lambda: self._btn_export.config(
                     state="disabled" if self.is_thread_running() else "normal"))
                 self.app.post_to_ui(lambda: setattr(self, '_exporting', False))
+                self.app.post_to_ui(self.app.release_processing)
 
-        self._exporting = True
-        self._btn_export.config(state="disabled")
-        t = threading.Thread(target=worker, daemon=True)
-        self.app.register_thread(t)
-        t.start()
+        try:
+            self._exporting = True
+            self._btn_export.config(state="disabled")
+            t = threading.Thread(target=worker, daemon=True)
+            self.app.register_thread(t)
+            t.start()
+        except Exception:
+            self._exporting = False
+            self.app.release_processing()
+            raise

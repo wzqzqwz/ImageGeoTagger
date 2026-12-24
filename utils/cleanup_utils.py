@@ -348,9 +348,9 @@ def cleanup_folder(folder, *, backup_grace_seconds=DEFAULT_BACKUP_GRACE_SECONDS,
     except Exception:
         return stats
     for r, dirs, files in walker:
-        # 跳过隐藏子目录（.Trashes、._* 系统目录等），但根目录保留
-        if r != folder:
-            dirs[:] = [d for d in dirs if not d.startswith('.')]
+        # 跳过隐藏子目录（.Trashes、._* 系统目录等）：对所有层级统一生效
+        # （含根目录；根目录自身是用户显式选择的清理目标，不受影响）
+        dirs[:] = [d for d in dirs if not d.startswith('.')]
         if not recursive:
             dirs[:] = []
         for name in files:

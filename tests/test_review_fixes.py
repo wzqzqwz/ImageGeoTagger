@@ -249,21 +249,22 @@ class TestDryRunSkipExisting:
         from models.media_file import FileStatus
         self_obj = DateTab.__new__(DateTab)
         fi = {'original_date': '2024-01-15 10:30:45', 'new_date': '2024-02-01 08:00:00'}
-        DateTab._process_single_file_change_date(
+        # 返回待回填字典（worker 不直接改写 fi），回填后状态与旧版一致
+        updates = DateTab._process_single_file_change_date(
             self_obj, fi, dry_run=True, skip_existing=True)
-        assert fi['status'] == FileStatus.NO_DATE_NEEDED
+        assert updates['status'] == FileStatus.NO_DATE_NEEDED
 
     def test_dry_run_without_existing_or_without_skip(self):
         from ui.date_tab import DateTab
         from models.media_file import FileStatus
         self_obj = DateTab.__new__(DateTab)
         fi = {'original_date': None}
-        DateTab._process_single_file_change_date(
+        updates = DateTab._process_single_file_change_date(
             self_obj, fi, dry_run=True, skip_existing=True)
-        assert fi['status'] == FileStatus.DRY_RUN_DATE_CHANGED
+        assert updates['status'] == FileStatus.DRY_RUN_DATE_CHANGED
 
         fi2 = {'original_date': '2024-01-15 10:30:45',
                'new_date': '2024-02-01 08:00:00'}
-        DateTab._process_single_file_change_date(
+        updates2 = DateTab._process_single_file_change_date(
             self_obj, fi2, dry_run=True, skip_existing=False)
-        assert fi2['status'] == FileStatus.DRY_RUN_DATE_CHANGED
+        assert updates2['status'] == FileStatus.DRY_RUN_DATE_CHANGED

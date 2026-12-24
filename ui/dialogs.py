@@ -677,6 +677,11 @@ class EditCoordinatesDialog:
                 messagebox.showerror(_("错误"), _("纬度和经度必须同时填写或同时留空"), parent=self.window)
                 self._release_if_acquired()
                 return
+            if lat_val is None and lon_val is None:
+                # 经纬度同时留空表示清除位置信息：remove_gps_info 会清掉文件内
+                # 全部 GPS 标签（含 GPSAltitude），因此高度也必须置空，不能把
+                # 用户残留输入的高度写回内存（否则界面显示有高度而磁盘已无高度）
+                alt_val = None
             if lat_val is not None and not -90 <= lat_val <= 90:
                 messagebox.showerror(_("错误"), _("纬度必须在-90到90之间"), parent=self.window)
                 self._release_if_acquired()

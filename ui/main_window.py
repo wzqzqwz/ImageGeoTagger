@@ -16,9 +16,11 @@ from utils.logging_utils import log_exc
 from utils.platform_utils import _thread_is_alive
 from utils.app_paths import app_data_dir
 
-# 窗口配置写入用户数据目录，避免打包版写入 _MEIPASS 临时目录导致永久失效
-CONFIG_DIR = app_data_dir()
-CONFIG_FILE = os.path.join(CONFIG_DIR, 'window_config.json')
+# 窗口配置写入用户数据目录，避免打包版写入 _MEIPASS 临时目录导致永久失效。
+# 路径按需解析，不在导入期固化 app_data_dir()（否则运行时修改
+# IMAGE_TAGGER_DATA_DIR 不生效）。
+def _window_config_path():
+    return os.path.join(app_data_dir(), 'window_config.json')
 
 
 def _calc_tab_width_for(idx, measure):
@@ -175,7 +177,7 @@ class MainWindow:
 
     def _load_window_geometry(self):
         try:
-            with open(CONFIG_FILE, 'r', encoding='utf-8') as f:
+            with open(_window_config_path(), 'r', encoding='utf-8') as f:
                 cfg = json.load(f)
                 return cfg.get('geometry')
         except Exception:
@@ -183,8 +185,9 @@ class MainWindow:
 
     def _save_window_geometry(self):
         try:
-            os.makedirs(CONFIG_DIR, exist_ok=True)
-            with open(CONFIG_FILE, 'w', encoding='utf-8') as f:
+            path = _window_config_path()
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, 'w', encoding='utf-8') as f:
                 json.dump({'geometry': self.root.geometry()}, f)
         except Exception:
             pass

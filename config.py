@@ -49,6 +49,25 @@ ALL_MEDIA_EXTENSIONS = IMAGE_EXTENSIONS | VIDEO_EXTENSIONS | AUDIO_EXTENSIONS
 # 又多一次同目录临时文件复制）。
 PIE_SUPPORTED_EXTENSIONS = {'.jpg', '.jpeg'}
 
+# exifread 3.5.x 实际能解析的图像格式（JPEG / PNG / WebP / HEIC / JPEG XL 与
+# TIFF 系 RAW）。对不在此集合的格式（GIF / BMP / TGA / EXR / HDR、CR3 / RAF /
+# X3F、音频、视频等）调用 exifread 只会让它向日志处理器打印
+# "File format not recognized."（每个文件一条）并且拿不到任何标签，
+# 因此读取路径必须先按此集合过滤，再由 PIL / ExifTool / QuickTime 兜底。
+EXIFREAD_EXTENSIONS = {
+    '.jpg', '.jpeg', '.png', '.webp', '.heic', '.heif', '.jxl',
+    '.tif', '.tiff',
+    # TIFF 系 RAW
+    '.nef', '.cr2', '.arw', '.dng', '.orf', '.rw2', '.pef', '.srw',
+    '.kdc', '.dcr', '.erf', '.mrw', '.mef', '.mos', '.iiq', '.nrw',
+    '.fff', '.sr2', '.srf', '.cap', '.raw', '.3fr', '.r3d', '.bay', '.rsd',
+}
+
+# 无标准 EXIF 容器（或 EXIF 不被 exifread 支持）的图像格式：本程序经 ExifTool
+# 写入时元数据落入 XMP（XMP-exif / XMP-tiff），exifread 与 Pillow 都读不到，
+# 扫描回读需用 ExifTool 读取 EXIF:/XMP:/Composite: GPS 键。
+EXIFTOOL_XMP_GPS_EXTENSIONS = {'.gif', '.bmp', '.tga', '.exr', '.hdr'}
+
 # Date-time patterns for filename parsing
 # WARNING: Patterns without 4-digit year (e.g. YYMMDD) are ambiguous with DDMMYY.
 # Year-first patterns are placed first to take priority. If you encounter date

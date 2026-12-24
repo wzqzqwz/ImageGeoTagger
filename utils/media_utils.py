@@ -12,7 +12,7 @@ import re
 from datetime import datetime
 from pathlib import Path
 
-from config import ALL_MEDIA_EXTENSIONS, DATETIME_PATTERNS
+from config import ALL_MEDIA_EXTENSIONS, DATETIME_PATTERNS, EXIFREAD_EXTENSIONS
 from utils.exif_utils import read_exif_datetime, read_quicktime_datetime
 
 
@@ -136,10 +136,14 @@ def get_existing_datetime(file_path, fallback_to_fs=True):
     if not file_path.exists():
         return None
 
-    # 第一优先级：EXIF 日期
-    dt = read_exif_datetime(file_path)
-    if dt is not None:
-        return dt
+    # 第一优先级：EXIF 日期（仅对 exifread 可识别的图像格式调用；
+    # 音频/视频/GIF/BMP 等 exifread 不能识别，调用只会打印
+    # "File format not recognized." 且拿不到标签，直接跳过）
+    ext = file_path.suffix.lower()
+    if ext in EXIFREAD_EXTENSIONS:
+        dt = read_exif_datetime(file_path)
+        if dt is not None:
+            return dt
 
     # 第二优先级：QuickTime 日期（仅视频文件）
     if file_path.suffix.lower() in QUICKTIME_EXTENSIONS:

@@ -551,5 +551,6 @@
   "GPX 文件 {0} 声明坐标系为 {1}，已转换为 WGS84": "GPX file {0} declares coordinate system {1}; converted to WGS84",
   "GPX 文件 {0} 坐标系声明冲突，已按 WGS84 处理": "GPX file {0} has conflicting coordinate system declarations; treated as WGS84",
   " 个文件读取失败，详见日志": " file(s) failed to read, see log for details",
-  "恢复文件大小与备份不一致": "Restored file size does not match backup"
+  "恢复文件大小与备份不一致": "Restored file size does not match backup",
+  "无法解析 GPX 时间: {0}": "Failed to parse GPX time: {0}"
 }

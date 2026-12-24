@@ -12,9 +12,11 @@ _CURRENT_LANG = 'zh'
 
 _LANG_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'locales')
 
-# 用户手动选择的语言偏好持久化文件（与日志同目录）
-_LANG_CONFIG_DIR = app_data_dir()
-_LANG_CONFIG_FILE = os.path.join(_LANG_CONFIG_DIR, 'lang.json')
+# 用户手动选择的语言偏好持久化文件（与日志同目录）。
+# 路径按需解析：不在模块导入期固化 app_data_dir()，运行时/测试修改
+# IMAGE_TAGGER_DATA_DIR 后才能立即生效。
+def _lang_config_path():
+    return os.path.join(app_data_dir(), 'lang.json')
 
 _SUPPORTED = {
     'zh': '中文',
@@ -82,7 +84,7 @@ def _detect_system_lang():
 def _load_saved_lang():
     """读取用户保存的语言偏好，无偏好/损坏时返回 None"""
     try:
-        with open(_LANG_CONFIG_FILE, 'r', encoding='utf-8') as f:
+        with open(_lang_config_path(), 'r', encoding='utf-8') as f:
             data = json.load(f)
             code = data.get('lang')
             if code in _SUPPORTED:
@@ -95,8 +97,9 @@ def _load_saved_lang():
 def _save_lang(lang_code):
     """持久化用户选择的语言"""
     try:
-        os.makedirs(_LANG_CONFIG_DIR, exist_ok=True)
-        with open(_LANG_CONFIG_FILE, 'w', encoding='utf-8') as f:
+        path = _lang_config_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, 'w', encoding='utf-8') as f:
             json.dump({'lang': lang_code}, f)
     except Exception:
         pass

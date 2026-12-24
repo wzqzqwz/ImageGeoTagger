@@ -14,7 +14,7 @@ icon_dir = os.path.join(app_dir, 'icons')
 exiftool_dir = os.path.join(app_dir, 'exiftool')
 
 # 从 __init__.py 动态读取版本号，避免发版时遗漏同步 spec 里的版本号
-_app_version = '3.1.15'
+_app_version = '3.1.16'
 try:
     _init_path = os.path.join(app_dir, '__init__.py')
     with open(_init_path, 'r', encoding='utf-8') as _f:
@@ -52,6 +52,17 @@ if os.path.isdir(exiftool_dir):
         for f in files:
             src = os.path.join(root, f)
             exiftool_datas.append((src, rel_root))
+
+# 源码仓库不含 exiftool/（.gitignore 排除）：缺失时若静默继续，会产出不含
+# ExifTool 的可执行文件，非 JPEG 图像（PNG/TIFF/WebP/HEIC/GIF）、RAW、视频、
+# 音频的写入与非 JPEG 日期补读将全部失败。除非显式设置 IGT_ALLOW_NO_EXIFTOOL=1，
+# 否则直接中止构建并提示放置位置。
+if not exiftool_datas and os.environ.get('IGT_ALLOW_NO_EXIFTOOL') != '1':
+    raise SystemExit(
+        '构建中止：未找到 exiftool/ 目录（应包含当前平台的 exiftool 脚本/'
+        '可执行文件与 perl 库）。请先按 README「打包为独立可执行文件」说明'
+        '放入 ExifTool；如确需构建不含 ExifTool 的版本，请设置环境变量 '
+        'IGT_ALLOW_NO_EXIFTOOL=1。')
 
 a = Analysis(
     [entry_point],

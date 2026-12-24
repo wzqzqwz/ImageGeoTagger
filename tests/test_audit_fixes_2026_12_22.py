@@ -28,7 +28,7 @@ class TestDateProcessorPathInputs:
     @pytest.mark.parametrize('name, target_attr', [
         ('2020-01-02_03-04-05.nef', 'update_raw_date'),
         ('2020-01-02_03-04-05.cr3', 'update_raw_date'),
-        ('2020-01-02_03-04-05.webp', 'update_raw_date'),
+        ('2020-01-02_03-04-05.webp', 'update_image_date'),
         ('2020-01-02_03-04-05.mp4', 'update_video_date'),
         ('2020-01-02_03-04-05.mp3', 'update_audio_date'),
         ('2020-01-02_03-04-05.jpg', 'update_image_date'),
@@ -496,15 +496,18 @@ class TestScanErrorPlaceholderLifecycle:
         assert len(files_copy) == 2
         assert failed not in to_process
         # 直接调用也保持 FAILED（尤其重命名分支不能降级为"无拍摄日期"）
-        dt.DateTab._process_single_file_rename(tab, failed, False, '', '')
-        assert failed['status'] == FileStatus.FAILED
-        assert failed['status_detail'] == 'boom'
-        dt.DateTab._process_single_file_change_date(tab, failed, False, False)
-        assert failed['status'] == FileStatus.FAILED
+        upd = dt.DateTab._process_single_file_rename(tab, failed, False, '', '')
+        assert upd['status'] == FileStatus.FAILED
+        upd = dt.DateTab._process_single_file_change_date(tab, failed, False, False)
+        assert upd['status'] == FileStatus.FAILED
+        # 占位记录上原有的失败原因不被覆盖
         assert failed['status_detail'] == 'boom'
         for mode in ('change_date', 'rename_file'):
-            assert dt.DateTab._process_single_file(
-                tab, failed, mode, False, False, '', '') == 'failed'
+            outcome, updates = dt.DateTab._process_single_file(
+                tab, failed, mode, False, False, '', '')
+            assert outcome == 'failed'
+            assert updates['status'] == FileStatus.FAILED
+            failed.update(updates)
             assert failed['status'] == FileStatus.FAILED
             assert failed['status_detail'] == 'boom'
 

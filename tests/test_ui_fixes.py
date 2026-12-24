@@ -44,8 +44,13 @@ class TestRenameFailureStatus:
             def _gen_new_name(self, *a, **kw):
                 return 'new_name.jpg'
 
-        dt.DateTab._process_single_file_rename(
+        # 修复（第五轮审核 P4-1）：worker 不再直接改写 fi，改为返回待回填字段字典
+        updates = dt.DateTab._process_single_file_rename(
             FakeSelf(), fi, dry_run=False, prefix_val='', suffix_val='')
+        assert updates['status'] == FileStatus.FAILED
+        assert 'permission denied' in updates.get('status_detail', '')
+        # 直调方（非 worker）可自行回填，行为与旧版最终状态一致
+        fi.update(updates)
         assert fi['status'] == FileStatus.FAILED
         assert 'permission denied' in fi.get('status_detail', '')
 
@@ -73,9 +78,11 @@ class TestRenameFailureStatus:
                 return dt.DateTab._process_single_file_rename(
                     self, fi, dry_run, prefix_val, suffix_val)
 
-        result = dt.DateTab._process_single_file(
+        outcome, updates = dt.DateTab._process_single_file(
             FakeSelf(), fi, 'rename', False, False, '', '')
-        assert result == 'failed'
+        assert outcome == 'failed'
+        fi.update(updates)
+        assert fi['status'] == FileStatus.FAILED
         # 确认走的是 OSError 分支而非替身对象缺方法导致的 AttributeError
         assert 'denied' in fi.get('status_detail', '')
 

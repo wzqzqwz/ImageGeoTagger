@@ -27,6 +27,8 @@ import atexit
 import time
 import functools
 import hashlib
+import logging
+import weakref
 from collections import deque
 from datetime import datetime, timezone, timedelta
 
@@ -38,9 +40,18 @@ from utils.i18n import _
 from utils.logging_utils import log_exc, log_warning
 from utils import cleanup_utils
 
+# exifread 未配置 logging handler 时会经 logging.lastResort 把每条 WARNING
+# （如 "File format not recognized."、"PNG file does not have exif data."）
+# 直接打印到控制台，不进应用日志。挂 NullHandler 阻止这种刷屏：读取失败已由
+# 空标签/None 返回值正常表达，调用方无需控制台噪音。
+try:
+    logging.getLogger('exifread').addHandler(logging.NullHandler())
+except Exception:
+    pass
+
 from config import (
     RAW_EXTENSIONS, VIDEO_EXTENSIONS, AUDIO_EXTENSIONS, RAW_XMP_SIDECAR,
-    PIE_SUPPORTED_EXTENSIONS,
+    PIE_SUPPORTED_EXTENSIONS, EXIFREAD_EXTENSIONS,
 )
 from utils.platform_utils import get_startupinfo, get_app_dir
 
@@ -152,14 +163,18 @@ class _StayOpenWorker:
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             bufsize=0, startupinfo=get_startupinfo())
         self._stderr_thread = threading.Thread(
-            target=self._read_stderr, daemon=True, name='exiftool-stderr')
+            target=self._read_stderr, args=(self.proc,), daemon=True,
+            name='exiftool-stderr')
         self._stderr_thread.start()
 
-    def _read_stderr(self):
+    def _read_stderr(self, proc=None):
         enc = f'cp{self.code_page}' if os.name == 'nt' else 'utf-8'
+        target = proc if proc is not None else self.proc
+        if target is None:
+            return
         try:
             while True:
-                line = self.proc.stderr.readline()
+                line = target.stderr.readline()
                 if not line:
                     break
                 with self._stderr_lock:
@@ -175,6 +190,8 @@ class _StayOpenWorker:
         # 超时看门狗必须杀"创建时捕获的那个进程"：若期间进程已被
         # _restart 替换，操作 self.proc 会杀掉新进程导致无谓失败
         target = proc if proc is not None else self.proc
+        if target is None:
+            return
         try:
             target.kill()
         except Exception:
@@ -183,6 +200,17 @@ class _StayOpenWorker:
             target.wait(timeout=5)
         except Exception:
             pass
+        # 关闭三条管道（stdin/stdout/stderr）并释放 Popen 引用：只 kill+wait
+        # 不关流会泄漏管道两端的 fd，空闲回收后反复重建进程池时会持续累积，
+        # 长时间运行最终耗尽进程 fd 上限（Too many open files）
+        for stream in (target.stdin, target.stdout, target.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+        if target is self.proc:
+            self.proc = None
 
     def _restart(self):
         self._kill()
@@ -194,8 +222,13 @@ class _StayOpenWorker:
 
     # ---------- 命令执行 ----------
     def _run_command(self, args, enc, timeout):
+        # 固定本次命令使用的进程对象：看门狗超时时会 kill 并置 self.proc=None，
+        # 后续读写必须基于同一个局部引用，避免与重启/回收交错时访问到 None
+        proc = self.proc
+        if proc is None:
+            raise _PoolExecutionError(_("ExifTool 常驻进程不存在"))
         # 超时看门狗：readline 是阻塞调用，超时只能靠杀进程解除
-        watchdog = threading.Timer(timeout, self._kill, args=(self.proc,))
+        watchdog = threading.Timer(timeout, self._kill, args=(proc,))
         watchdog.daemon = True
         watchdog.start()
         try:
@@ -205,12 +238,12 @@ class _StayOpenWorker:
 
             stderr_start_total = _stderr_count()
             data = ''.join(a + '\n' for a in args) + '-execute\n'
-            self.proc.stdin.write(data.encode(enc, errors='replace'))
-            self.proc.stdin.flush()
+            proc.stdin.write(data.encode(enc, errors='replace'))
+            proc.stdin.flush()
 
             out_parts = []
             while True:
-                line = self.proc.stdout.readline()
+                line = proc.stdout.readline()
                 if not line:
                     raise _PoolExecutionError(_("ExifTool 常驻进程意外退出"))
                 text = line.decode(enc, errors='replace')
@@ -240,6 +273,13 @@ class _StayOpenWorker:
             else:
                 stderr_text = ''
             return ''.join(out_parts), stderr_text
+        except _PoolExecutionError:
+            raise
+        except (ValueError, AttributeError) as e:
+            # 超时看门狗调用的 _kill 会关闭管道并把 self.proc 置 None：
+            # 对已关闭流读写抛 ValueError，统一转为执行层故障，交由
+            # run() 重启重试或调用方回退独立进程模式
+            raise _PoolExecutionError(_("ExifTool 常驻进程已关闭")) from e
         finally:
             watchdog.cancel()
 
@@ -271,7 +311,7 @@ class _StayOpenWorker:
                         _("文件名包含当前编码无法表示的字符，已回退独立进程模式"))
             for attempt in range(2):
                 try:
-                    if self.dead or self.proc.poll() is not None:
+                    if self.dead or self.proc is None or self.proc.poll() is not None:
                         self._restart()
                     return self._run_command(args, enc, timeout)
                 except _PoolExecutionError:
@@ -323,7 +363,10 @@ class _ExifToolPool:
                     pass
             self.workers = []
             raise
-        atexit.register(self.close)
+        # 不在此处 atexit.register(self.close)：每次注册绑定方法，CPython
+        # atexit.unregister 无法可靠移除，重建一轮就永久累积一条回调并
+        # 持有整个池对象。改由模块级单一回调遍历弱引用集合统一关闭
+        _live_pools.add(self)
 
     def run(self, args, timeout=60):
         with self._sem:
@@ -366,11 +409,33 @@ class _ExifToolPool:
                 w._kill()
             except Exception:
                 pass
+        # 释放 worker 引用并移出存活集合：否则已关闭的池对象仍被模块级
+        # 容器持有（含全部 worker 与进程对象）。close 可能被空闲回收与
+        # 进程退出重复调用，discard 对不存在的对象安全
+        self.workers = []
+        try:
+            _live_pools.discard(self)
+        except Exception:
+            pass
         return True
 
 
 _pool_lock = threading.Lock()
 _pool_cache = {}
+# 存活进程池的弱引用集合：仅供模块级退出回调使用，不阻止对象回收
+_live_pools = weakref.WeakSet()
+
+
+def _close_pools_at_exit():
+    """解释器退出时关闭仍存活（尚未关闭）的 ExifTool 常驻进程池"""
+    for pool in list(_live_pools):
+        try:
+            pool.close()
+        except Exception:
+            pass
+
+
+atexit.register(_close_pools_at_exit)
 _pool_idle_timer = None
 # 池创建失败后的重试冷却（秒）：期间直接返回 None，
 # 避免 exiftool 不可用时每次写入都重复构造整个进程池（数十次进程启动）
@@ -611,6 +676,12 @@ def _exif_datetime_from_tags(tags):
     return None
 
 
+def _can_exifread(file_path):
+    """扩展名是否在 exifread 可识别范围内（否则 exifread 会打印 unrecognized）"""
+    ext = os.path.splitext(os.fspath(file_path))[1].lower()
+    return ext in EXIFREAD_EXTENSIONS
+
+
 def read_exif_datetime(file_path):
     """读取图像文件的 EXIF 拍摄日期
 
@@ -626,6 +697,10 @@ def read_exif_datetime(file_path):
         datetime or None: 解析成功返回 datetime 对象，失败返回 None
         如果 EXIF 中存在日期标签但解析失败，返回 None
     """
+    # 音频/视频/GIF/BMP 等 exifread 不能识别的格式直接返回 None：
+    # exifread 会向标准输出打印 "File format not recognized."，且拿不到标签
+    if not _can_exifread(file_path):
+        return None
     try:
         with open(file_path, 'rb') as f:
             tags = exifread.process_file(f, details=False)
@@ -649,6 +724,8 @@ def extract_exif_metadata(file_path):
     Returns:
         tuple: (拍摄日期, 纬度, 经度, 高度)，失败返回 (None, None, None, None)
     """
+    if not _can_exifread(file_path):
+        return None, None, None, None
     try:
         with open(file_path, 'rb') as f:
             tags = exifread.process_file(f, details=False)
@@ -721,24 +798,40 @@ def read_quicktime_datetime(file_path):
                 if len(sub_header) < ATOM_HEADER_SIZE:
                     break
                 sub_size, sub_type = struct.unpack('>I4s', sub_header)
-                if sub_size == 0:
+                header_len = ATOM_HEADER_SIZE
+                if sub_size == 1:
+                    # 64 位扩展尺寸（QuickTime 合法值，大视频的 free/wide 常见）：
+                    # atom 头共 16 字节；不处理会按 1 字节步进逐字节扫描 moov，
+                    # 通常再也找不到 mvhd，返回 None（与 _find_moov 的处理保持一致）
+                    ext = f.read(8)
+                    if len(ext) < 8:
+                        break
+                    sub_size = struct.unpack('>Q', ext)[0]
+                    header_len = ATOM_HEADER_SIZE + 8
+                    if sub_size < header_len:
+                        break
+                elif sub_size == 0:
+                    # 0 表示延伸至 moov 末尾（规范允许）
+                    sub_size = moov_end - search_pos
+                elif sub_size < ATOM_HEADER_SIZE:
+                    # 损坏防护：2~7 是非法尺寸（atom 头至少 8 字节）
                     break
                 if sub_type == b'mvhd':
                     # mvhd: 读取版本字节和 creation time
-                    # 布局：8字节atom头 + 1字节版本 + 3字节flags，
-                    # v0: creation_time 4字节（偏移12）；v1: creation_time 8字节（偏移12）
-                    read_len = min(sub_size, ATOM_HEADER_SIZE + 28) if sub_size > 0 else ATOM_HEADER_SIZE + 28
+                    # 布局：atom头 + 1字节版本 + 3字节flags，
+                    # v0: creation_time 4字节（偏移 +4）；v1: creation_time 8字节（偏移 +4）
+                    read_len = min(sub_size, header_len + 28)
                     f.seek(search_pos)
                     mvhd_data = f.read(read_len)
-                    if len(mvhd_data) < ATOM_HEADER_SIZE + 5:
+                    if len(mvhd_data) < header_len + 5:
                         break
-                    ver = mvhd_data[ATOM_HEADER_SIZE]
+                    ver = mvhd_data[header_len]
                     if ver == 0:
-                        qt_time = struct.unpack('>I', mvhd_data[ATOM_HEADER_SIZE + 4:ATOM_HEADER_SIZE + 8])[0]
+                        qt_time = struct.unpack('>I', mvhd_data[header_len + 4:header_len + 8])[0]
                     else:
-                        if len(mvhd_data) < ATOM_HEADER_SIZE + 12:
+                        if len(mvhd_data) < header_len + 12:
                             break
-                        qt_time = struct.unpack('>Q', mvhd_data[ATOM_HEADER_SIZE + 4:ATOM_HEADER_SIZE + 12])[0]
+                        qt_time = struct.unpack('>Q', mvhd_data[header_len + 4:header_len + 12])[0]
                     utc_dt = (datetime(1904, 1, 1) + timedelta(seconds=qt_time)).replace(tzinfo=timezone.utc)
                     return utc_dt.astimezone().replace(tzinfo=None)
                 search_pos += sub_size
@@ -829,10 +922,14 @@ def _parse_video_time_detailed(time_str):
             "%Y-%m-%dT%H:%M:%S.%fZ",
         ]
         is_utc = False
-        # 兼容小写 z 后缀（部分非标准生成器输出），统一按 UTC 处理
+        # 小数秒超过 6 位（纳秒时间戳）：%f 只接受 1~6 位，先截断到微秒，
+        # 否则高精度记录仪/部分手机导出的时间会被静默丢弃
+        time_str = re.sub(r'\.(\d{6})\d+', r'.\1', time_str)
+        # 兼容小写 z 与大小写混合的 UTC 后缀（部分非标准生成器输出），统一按 UTC 处理
         if time_str[-1:] in ('Z', 'z') or 'UTC' in time_str.upper():
             is_utc = True
-            time_str = time_str.rstrip('Zz').replace('UTC', '').strip()
+            time_str = re.sub(r'(?i)z$', '', time_str).strip()
+            time_str = re.sub(r'(?i)\s*utc\s*$', '', time_str).strip()
 
         # 显式时区偏移（ExifTool 常输出 ...+08:00 / ...-05:00）：
         # 用带 %z 的格式解析，再转成本地时间，保证与照片/GPX 的
@@ -861,7 +958,7 @@ def _parse_video_time_detailed(time_str):
             except ValueError:
                 continue
     except Exception:
-        log_exc()
+        log_exc('时间字符串解析异常')
     return None, False
 
 
@@ -1052,9 +1149,12 @@ def _build_gps_exiftool_args(location_info):
         f'-GPSLongitudeRef={"E" if lon >= 0 else "W"}',
     ]
     if alt is not None:
+        # # 强制按原始数值写入：EXIF/XMP 的 GPSAltitudeRef 带 PrintConv，
+        # 不加 # 时字符串 "1" 会被 ExifTool 逆映射成 0（海平面以上），
+        # 负高度往返后变成正值（实测 ExifTool 13.33）
         args += [
             f'-GPSAltitude={abs(alt)}',
-            f'-GPSAltitudeRef={"0" if alt >= 0 else "1"}'
+            f'-GPSAltitudeRef#={"0" if alt >= 0 else "1"}'
         ]
     else:
         # 高度为空 = 清除文件中原有的 GPS 高度标签，
@@ -1374,11 +1474,18 @@ def _run_exiftool_impl(args, file_path, strict=False, external_backup=None,
                 if os.path.getsize(tmp_path) == 0:
                     raise IOError(_("ExifTool 临时文件为空"))
                 shutil.copy2(tmp_path, file_path)
-                os.remove(tmp_path)
-                restore_ok = True  # 挽救成功，走成功路径清理备份
-                return
             except Exception:
                 log_exc()
+            else:
+                # 新内容已完整落盘：先标记成功，再清理 tmp。清理失败（unlink
+                # 被拒的环境常常同时拦截 rename）绝不能回滚刚写入的新数据，
+                # 否则会把已挽救的结果覆盖回旧备份
+                restore_ok = True  # 挽救成功，走成功路径清理备份
+                try:
+                    _clear_stale_exiftool_tmp(tmp_path)
+                except Exception:
+                    log_exc()
+                return
         # 任何失败路径：用备份恢复原文件，然后重新抛出。
         # 若失败后文件状态签名与写入前完全一致，说明 ExifTool 没有改动
         # 原文件（常见于容器不支持该标签 / 只读校验失败），跳过整文件恢复，
@@ -1775,7 +1882,7 @@ def _write_raw_gps_sidecar(file_path, lat, lon, alt):
     if alt is not None:
         args += [
             f'-XMP:GPSAltitude={abs(alt)}',
-            f'-XMP:GPSAltitudeRef={"0" if alt >= 0 else "1"}',
+            f'-XMP:GPSAltitudeRef#={"0" if alt >= 0 else "1"}',
         ]
     else:
         args += ['-XMP:GPSAltitude=', '-XMP:GPSAltitudeRef=']
@@ -1853,9 +1960,9 @@ def update_video_gps(file_path, location_info):
                 if alt is not None:
                     alt_method = [
                         f'-XMP:GPSAltitude={abs(alt)}',
-                        f'-XMP:GPSAltitudeRef={"0" if alt >= 0 else "1"}',
+                        f'-XMP:GPSAltitudeRef#={"0" if alt >= 0 else "1"}',
                         f'-GPSAltitude={abs(alt)}',
-                        f'-GPSAltitudeRef={"0" if alt >= 0 else "1"}',
+                        f'-GPSAltitudeRef#={"0" if alt >= 0 else "1"}',
                     ]
                 else:
                     alt_method = ['-XMP:GPSAltitude=', '-XMP:GPSAltitudeRef=',
@@ -1920,7 +2027,7 @@ def update_audio_gps(file_path, location_info):
                 if alt is not None:
                     alt_method = [
                         f'-XMP:GPSAltitude={abs(alt)}',
-                        f'-XMP:GPSAltitudeRef={"0" if alt >= 0 else "1"}',
+                        f'-XMP:GPSAltitudeRef#={"0" if alt >= 0 else "1"}',
                     ]
                 else:
                     alt_method = ['-XMP:GPSAltitude=', '-XMP:GPSAltitudeRef=']
@@ -2117,7 +2224,12 @@ def _write_date_with_exiftool(file_path, new_datetime, orig_atime, orig_mtime, o
 
 @_synchronized_file
 def update_raw_date(file_path, new_datetime):
-    """使用 ExifTool 将日期写入 RAW 文件"""
+    """使用 ExifTool 将日期写入 RAW 文件
+
+    仅用于 RAW_EXTENSIONS 中的相机 RAW（EXIF 标签：DateTimeOriginal /
+    DateTime / CreateDate）；非 JPEG 普通图像与杂项 RAW 走 update_image_date，
+    使所有入口写入的日期标签集一致。
+    """
     orig_atime, orig_mtime, orig_crtime = _get_stat(file_path)
     d = new_datetime.strftime("%Y:%m:%d %H:%M:%S")
     args = [f'-DateTimeOriginal={d}', f'-DateTime={d}', f'-CreateDate={d}']
@@ -2281,6 +2393,8 @@ def extract_exif_gps(file_path):
     Returns:
         tuple: (纬度, 经度, 高度)，失败返回 (None, None, None)
     """
+    if not _can_exifread(file_path):
+        return None, None, None
     try:
         with open(file_path, 'rb') as f:
             tags = exifread.process_file(f, details=False)
@@ -2460,10 +2574,14 @@ def extract_raw_gps_with_exiftool(file_path):
 
 _DATE_TAG_KEYS = (
     'EXIF:DateTimeOriginal', 'Composite:DateTimeOriginal',
+    # GIF/BMP 等无 EXIF 容器格式：本程序经 ExifTool 写入的日期被映射到
+    # XMP-exif / XMP-tiff 组，必须列入才能回读（否则写入成功却扫描不到日期）
+    'XMP:DateTimeOriginal',
     'EXIF:CreateDate', 'EXIF:DateTimeDigitized',
     'QuickTime:MediaCreateDate', 'QuickTime:CreateDate',
     'QuickTime:CreationDate', 'Keys:CreationDate',
     'XMP:CreateDate', 'XMP:DateCreated',
+    'XMP:DateTimeDigitized', 'XMP:DateTime',
 )
 
 
@@ -2500,6 +2618,53 @@ def extract_media_datetime_exiftool(file_path):
     except (ValueError, TypeError, OSError):
         log_exc()
     return None
+
+
+def extract_image_gps_with_exiftool(file_path):
+    """用 ExifTool 读取图像文件的 GPS 坐标（EXIF / XMP / Composite 兜底）
+
+    无标准 EXIF 容器的图像（GIF 等，见 config.EXIFTOOL_XMP_GPS_EXTENSIONS）
+    经本程序写入时 GPS 落在 XMP-exif 组，exifread 与 Pillow 都读不到；
+    此处以一次 `-j -G -n` 读取，依次尝试 EXIF: → XMP: → Composite: 键，
+    返回 (纬度, 经度, 高度)；无 GPS 或读取失败返回 (None, None, None)。
+
+    Args:
+        file_path: 文件路径
+
+    Returns:
+        tuple: (纬度, 经度, 高度)
+    """
+    file_path = os.fspath(file_path)
+    md_list = _run_exiftool_json([file_path])
+    if not md_list:
+        return None, None, None
+    md = md_list[0]
+    try:
+        def _num(v):
+            try:
+                f = float(v)
+            except (TypeError, ValueError):
+                return None
+            return f if math.isfinite(f) else None
+
+        for prefix in ('EXIF', 'XMP', 'Composite'):
+            lat = _num(md.get(f'{prefix}:GPSLatitude'))
+            lon = _num(md.get(f'{prefix}:GPSLongitude'))
+            if lat is None or lon is None:
+                continue
+            if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+                continue
+            alt = _num(md.get(f'{prefix}:GPSAltitude'))
+            if alt is not None:
+                # EXIF/XMP 的 GPSAltitude 为无符号值，负高度由 GPSAltitudeRef
+                # 表示（0=海平面以上，1=以下）；-n 下为数值，也兼容文本形式
+                ref = md.get(f'{prefix}:GPSAltitudeRef')
+                if ref in (1, '1') or (isinstance(ref, str) and 'below' in ref.lower()):
+                    alt = -abs(alt)
+            return lat, lon, alt
+    except Exception:
+        log_exc()
+    return None, None, None
 
 
 def _parse_gps_coordinates(value):

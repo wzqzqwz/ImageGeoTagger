@@ -13,11 +13,12 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from config import (
     VIDEO_EXTENSIONS, AUDIO_EXTENSIONS, ALL_MEDIA_EXTENSIONS, RAW_EXTENSIONS,
-    PIE_SUPPORTED_EXTENSIONS,
+    PIE_SUPPORTED_EXTENSIONS, EXIFTOOL_XMP_GPS_EXTENSIONS,
 )
 from utils.exif_utils import (
     extract_exif_metadata, extract_pil_gps, extract_video_gps_with_exiftool,
-    extract_raw_gps_with_exiftool, extract_media_datetime_exiftool
+    extract_raw_gps_with_exiftool, extract_media_datetime_exiftool,
+    extract_image_gps_with_exiftool,
 )
 from utils.gpx_utils import parse_gpx_file
 from utils.media_utils import get_file_creation_datetime
@@ -80,7 +81,11 @@ def scan_folder(folder_path, progress_callback=None, only_process_with_date=Fals
     try:
         if not os.path.isdir(folder_path):
             return [], [], [], 0, 0
-        for r, _dirs, fs in os.walk(folder_path, onerror=_on_walk_error):
+        for r, dirs, fs in os.walk(folder_path, onerror=_on_walk_error):
+            # 跳过隐藏子目录（.Trashes/.Spotlight-V100/.fseventsd 等系统目录）：
+            # 隐藏目录里的普通命名媒体文件（如已删除的 IMG_0001.jpg）不应
+            # 被纳入扫描，否则后续处理会改写废纸篓/系统目录中的文件
+            dirs[:] = [d for d in dirs if not d.startswith('.')]
             for f in fs:
                 # 跳过隐藏文件：本程序的写前备份（.igt_bak_*）与临时副本
                 # （.igt_tmp_*）保留媒体扩展名，不跳过会被当作新照片重复
@@ -192,11 +197,14 @@ def _extract_file_info(file_path, only_process_with_date=False):
     if ext not in ALL_MEDIA_EXTENSIONS:
         return info
 
-    # 音频文件：跳过 ExifTool 探测（音频极少含 GPS，且每次调用都要
-    # 启动一个子进程，批量扫描千级 MP3 时开销巨大），日期直接回退
-    # 文件系统创建/修改时间；视频仍需 ExifTool 提取 GPS 与时间
+    # 音频文件：勾选「只处理有原始日期的文件」时必须用 ExifTool 准确判断音频
+    # 是否已有拍摄日期（m4a/mp3 等可携带 XMP/QuickTime 日期），否则带日期的
+    # 音频会被误跳过；未勾选时保持零 ExifTool 调用（批量扫描千级 MP3 时
+    # 逐文件探测开销大），日期直接回退文件系统创建/修改时间
     if ext in AUDIO_EXTENSIONS:
-        if not only_process_with_date:
+        if only_process_with_date:
+            info.dt = extract_media_datetime_exiftool(file_path)
+        else:
             dt = get_file_creation_datetime(Path(file_path))
             if not dt:
                 try:
@@ -258,6 +266,17 @@ def _extract_file_info(file_path, only_process_with_date=False):
         et_dt = extract_media_datetime_exiftool(file_path)
         if et_dt is not None:
             info.dt = et_dt
+
+    # GIF/BMP 等无标准 EXIF 容器的图像：写入的 GPS 落在 XMP 组，exifread 与
+    # Pillow 都读不到；用 ExifTool 读取 EXIF:/XMP:/Composite: GPS 键回读，
+    # 保证写入成功即可被重新扫描识别（否则位置信息重扫后消失）
+    if (info.latitude is None and info.longitude is None
+            and ext in EXIFTOOL_XMP_GPS_EXTENSIONS):
+        et_lat, et_lon, et_alt = extract_image_gps_with_exiftool(file_path)
+        if et_lat is not None and et_lon is not None:
+            info.latitude = et_lat
+            info.longitude = et_lon
+            info.altitude = et_alt
 
     # 如果仍然没有日期信息，使用文件修改时间作为备选
     # 但仅在只处理有日期的模式关闭时使用

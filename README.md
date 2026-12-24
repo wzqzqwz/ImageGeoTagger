@@ -14,7 +14,7 @@
 
 - Windows 7+ / macOS 10.12+ / Linux (X11 桌面环境)
 - Python 3.9+
-- ExifTool（可选但推荐，用于 RAW/视频/音频文件处理）
+- ExifTool（可选但推荐：RAW、视频、音频以及非 JPEG 图像（PNG/TIFF/WebP/HEIC 等）的元数据读写依赖它；JPEG 的读写不依赖 ExifTool）
 
 ## 快速开始
 
@@ -34,7 +34,7 @@ python -m main
 
 ### Windows
 
-- 自带 `exiftool/exiftool.exe`（项目内已内置，无需额外安装）
+- ExifTool：源码仓库**不包含** `exiftool/`（已由 `.gitignore` 排除）。请从 [exiftool.org](https://exiftool.org) 下载 Windows 版，把 `exiftool.exe` 连同 `exiftool_files/` 放到项目根目录的 `exiftool/` 下（或将 `exiftool.exe` 安装到系统 PATH）；运行与打包前都必须先放好
 - Python 从 [python.org](https://www.python.org) 安装（勾选 tcl/tk 组件）
 
 ### Linux (Debian/Ubuntu 示例)
@@ -43,7 +43,7 @@ python -m main
 sudo apt install python3 python3-tk
 pip install -r requirements.txt
 # 可选依赖：
-#   ExifTool（RAW/视频/音频处理）：sudo apt install libimage-exiftool-perl
+#   ExifTool（RAW/视频/音频/非 JPEG 图像处理）：sudo apt install libimage-exiftool-perl
 #   xdg-utils（打开文件/文件夹）：sudo apt install xdg-utils
 #   gio 或 trash-cli（移至回收站）：sudo apt install trash-cli
 ```
@@ -53,8 +53,17 @@ pip install -r requirements.txt
 ```bash
 brew install python-tk
 pip install -r requirements.txt
-# 可选：brew install exiftool
+# ExifTool（RAW/视频/音频/非 JPEG 图像处理）：brew install exiftool
 ```
+
+## 格式说明
+
+- **JPEG**：GPS 与日期读写由 piexif 完成，不依赖 ExifTool
+- **PNG / TIFF / WebP / HEIC**：GPS 与日期写入经 ExifTool 写入 EXIF（本程序可重新扫描回读）
+- **GIF**：无标准 EXIF 容器，GPS 与日期经 ExifTool 写入 XMP（本程序可重新扫描回读）
+- **RAW**：GPS 默认写入同名 `.xmp` sidecar（不修改 RAW 本体），日期写入 RAW 的 EXIF 标签
+- **视频 / 音频**：日期与 GPS 通过 ExifTool 写入容器标签；WAV/MP3 等部分容器不支持写入，会明确报错
+- **BMP**：可扫描查看与导出，但 ExifTool 不支持写入 BMP 的 GPS/日期，处理时会明确报错「暂不支持写入 .BMP 文件格式」
 
 ## 项目结构
 
@@ -96,10 +105,11 @@ pyinstaller ImageGeoTagger.spec
 ```
 
 - 必须在**目标操作系统**上打包（PyInstaller 不支持跨平台交叉编译）
-- 生成产物：`dist/ImageGeoTagger`（macOS/Linux）或 `dist/ImageGeoTagger.exe`（Windows）
-- 打包前请将 `exiftool/` 目录替换为当前平台对应的 ExifTool：
-  - Windows：`exiftool.exe`
-  - macOS/Linux：`exiftool` 脚本（macOS 可用 `brew install exiftool` 后复制，Linux 同理）
+- 生成产物：`dist/ImageGeoTagger`（Linux）或 `dist/ImageGeoTagger.exe`（Windows）；macOS 额外生成标准应用包 `dist/ImageGeoTagger.app`
+- 打包前必须把 `exiftool/` 目录替换为当前平台对应的 ExifTool（源码仓库不含该目录）：
+  - Windows：`exiftool.exe`（连同 `exiftool_files/` 一并放入 `exiftool/`）
+  - macOS/Linux：`exiftool` 脚本与 `lib/` 等 perl 库（macOS 可用 `brew install exiftool` 后复制，Linux 同理）
+- `ImageGeoTagger.spec` 在未找到 `exiftool/` 时会中止构建并提示（避免静默产出缺少内置 ExifTool 的残缺包）；确需构建不带 ExifTool 的版本时可设置环境变量 `IGT_ALLOW_NO_EXIFTOOL=1`（不推荐：非 JPEG 图像/RAW/视频/音频功能将不可用）
 - spec 已按平台自动选择图标（Windows `.ico` / macOS `.icns` / Linux `.png`）与 UPX 压缩
 
 ## 多语言支持

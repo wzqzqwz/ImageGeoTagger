@@ -118,9 +118,11 @@ class TestDateProcessorNonJpegDispatch:
     @pytest.mark.parametrize('name, target_attr', [
         ('2020-01-02_03-04-05.jpg', 'update_image_date'),
         ('2020-01-02_03-04-05.jpeg', 'update_image_date'),
-        ('2020-01-02_03-04-05.png', 'update_raw_date'),
-        ('2020-01-02_03-04-05.tif', 'update_raw_date'),
-        ('2020-01-02_03-04-05.webp', 'update_raw_date'),
+        # 第五轮审核 P3-1：非 JPEG 图像统一走 update_image_date（ExifTool，
+        # 标签集 DateTimeOriginal/DateTime/DateTimeDigitized 与其它入口一致）
+        ('2020-01-02_03-04-05.png', 'update_image_date'),
+        ('2020-01-02_03-04-05.tif', 'update_image_date'),
+        ('2020-01-02_03-04-05.webp', 'update_image_date'),
     ])
     def test_process_file_dispatch_and_exiftool_read(self, tmp_path, monkeypatch,
                                                      name, target_attr):
