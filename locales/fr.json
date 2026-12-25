@@ -570,5 +570,8 @@
   "自动重试恢复原文件仍失败，已保留备份: ": "La nouvelle tentative de restauration automatique a échoué ; sauvegarde conservée : ",
   "写入失败（详情见日志）": "Échec de l'écriture (voir le journal pour plus de détails)",
   "文件正被其他程序占用，请关闭后重试": "Le fichier est utilisé par un autre programme. Veuillez le fermer et réessayer",
-  "（其余失败详见日志）": " (voir le journal pour les autres échecs)"
+  "（其余失败详见日志）": " (voir le journal pour les autres échecs)",
+  "停止": "Arrêter",
+  "备份正处于延迟恢复保护中，已跳过": "La sauvegarde est protégée en attente de restauration et a été ignorée",
+  "暂未找到完整恢复备份，已保留待恢复记录稍后重试: ": "Sauvegarde de restauration complète introuvable pour l'instant ; restauration en attente conservée pour un nouvel essai : "
 }

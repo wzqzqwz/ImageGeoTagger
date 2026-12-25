@@ -163,8 +163,10 @@ class TestRestoreFailurePreservesOriginalBackup:
         assert f.read_bytes() == original
         assert not os.path.exists(e.backup_path)
 
-    def test_missing_backup_drops_pending_without_false_kept_message(
+    def test_missing_backup_keeps_pending_with_accurate_message(
             self, tmp_path, monkeypatch):
+        # R23-4 更新：备份暂缺（如外置盘未挂载）时不再丢弃待恢复记录、不再静默，
+        # 而是保留记录与保护，并发出不误报「已保留备份」的可读提示。
         import utils.exif_utils as eu
         f = tmp_path / 'b.NEF'
         f.write_bytes(b'broken')
@@ -173,10 +175,13 @@ class TestRestoreFailurePreservesOriginalBackup:
                                      orig_times=None, orig_size=10)
         logs = []
         restored, remaining = eu.retry_pending_restores(logs.append)
-        assert (restored, remaining) == (0, 0)
-        assert eu.pending_restore_count() == 0
-        assert logs == []
-        assert not eu.cleanup_utils.is_protected_backup_path(str(fake_backup))
+        assert (restored, remaining) == (0, 1)
+        assert eu.pending_restore_count() == 1
+        assert len(logs) == 1 and 'b.NEF' in logs[0]
+        assert '暂未找到完整恢复备份' in logs[0]
+        assert '已保留备份' not in logs[0]
+        assert str(tmp_path) not in logs[0]
+        assert eu.cleanup_utils.is_protected_backup_path(str(fake_backup))
 
 
 class TestMultiMethodStopsOnRestorePending:
@@ -377,7 +382,7 @@ class TestRound18LocaleKeys:
             data = json.load(open(
                 os.path.join(root, 'locales', lang + '.json'),
                 encoding='utf-8'))
-            assert len(data) == 572, (lang, len(data))
+            assert len(data) == 575, (lang, len(data))
             for k in keys:
                 assert k in data and data[k], (lang, k)
             assert old not in data

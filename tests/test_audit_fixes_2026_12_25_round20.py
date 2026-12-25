@@ -722,6 +722,6 @@ class TestRound20LocaleKeys:
                 os.path.join(os.path.dirname(os.path.dirname(
                     os.path.abspath(__file__))), 'locales', lang + '.json'),
                 encoding='utf-8'))
-            assert len(data) == 572, (lang, len(data))
+            assert len(data) == 575, (lang, len(data))
             for k in keys:
                 assert k in data and data[k], (lang, k)

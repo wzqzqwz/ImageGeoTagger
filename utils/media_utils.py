@@ -88,8 +88,10 @@ def parse_datetime_from_filename(filename):
     # 去掉文件扩展名，只解析文件名的 stem 部分
     name_without_ext = Path(filename).stem
     # 日期页会纳入 .igt_bak_* 备份文件：先剥掉程序写前备份前缀
-    # （.igt_bak_YYYYMMDD-HHMMSS_），避免把备份生成时间误解析为拍摄时间
-    name_without_ext = re.sub(r'^\.igt_bak_\d{8}-\d{6}_', '', name_without_ext)
+    # （.igt_bak_YYYYMMDD-HHMMSS_），避免把备份生成时间误解析为拍摄时间；
+    # 对备份文件再次写入会产生多层嵌套前缀，必须一次性连续剥掉所有层，
+    # 否则内层备份的 YYYYMMDD-HHMMSS 会被后续正则误当原照片拍摄时间。
+    name_without_ext = re.sub(r'^(?:\.igt_bak_\d{8}-\d{6}_)+', '', name_without_ext)
     for pattern in DATETIME_PATTERNS:
         match = re.search(pattern, name_without_ext)
         if match:

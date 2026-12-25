@@ -570,5 +570,8 @@
   "自动重试恢复原文件仍失败，已保留备份: ": "El reintento automático de restauración falló; copia conservada: ",
   "写入失败（详情见日志）": "Error de escritura (consulte el registro para más detalles)",
   "文件正被其他程序占用，请关闭后重试": "El archivo está siendo utilizado por otro programa. Ciérrelo e inténtelo de nuevo",
-  "（其余失败详见日志）": " (consulte el registro para ver otros errores)"
+  "（其余失败详见日志）": " (consulte el registro para ver otros errores)",
+  "停止": "Detener",
+  "备份正处于延迟恢复保护中，已跳过": "La copia de seguridad está protegida a la espera de restauración y se omitió",
+  "暂未找到完整恢复备份，已保留待恢复记录稍后重试: ": "Aún no se encontró una copia de restauración completa; restauración pendiente conservada para reintentar más tarde: "
 }

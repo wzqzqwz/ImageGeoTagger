@@ -88,6 +88,27 @@ def _no_clobber_rename(src, dst):
                 raise
 
 
+def _move_raw_sidecar_after_rename(src, dst):
+    """本体重命名成功后联动移动程序管理的 ``<src>.xmp`` sidecar 到 ``<dst>.xmp``。
+
+    返回 None 表示成功或无需移动；返回字符串表示 sidecar 未成功跟随（非致命，
+    本体已完成改名），异常完整路径写入日志，返回文案为不含路径的可读原因。
+    绝不覆盖目标位置已存在的 sidecar。
+    """
+    src_xmp = f"{src}.xmp"
+    dst_xmp = f"{dst}.xmp"
+    try:
+        if not os.path.isfile(src_xmp):
+            return None
+        _no_clobber_rename(src_xmp, dst_xmp)
+        return None
+    except Exception as e:
+        log_warning(
+            f"sidecar 随本体重命名移动失败: {src_xmp} -> {dst_xmp} - "
+            f"{type(e).__name__}: {e}")
+        return format_write_error(e, src_xmp)
+
+
 # 内部 Treeview 列标识符（作为列 ID 使用，用户可见表头经 _() 翻译）
 _DATE_COL_IDS = ('序号', '文件名', '文件拍摄日期', '文件名日期', '新文件名', '状态')
 
@@ -161,12 +182,18 @@ class DateTab:
 
         self.date_sort_column = None
         self.date_sort_reverse = False
+        self._stop_event = threading.Event()
+        self._main_task_running = False
 
         self.create_interface()
 
     def rebuild_ui(self):
         self.status_var.set(_("就绪"))
-        self.process_btn.config(text=_("开始更改日期"))
+        if getattr(self, '_main_task_running', False):
+            self.process_btn.config(text=_("停止"), command=self.stop_processing)
+        else:
+            self.process_btn.config(text=self._original_process_btn_text(),
+                                    command=self.start_processing)
         self.scan_btn.config(text=_("扫描文件"))
         self._lbl_folder.config(text=_("文件夹路径:"))
         self._btn_browse.config(text=_("浏览..."))
@@ -186,6 +213,8 @@ class DateTab:
         for cid in _DATE_COL_IDS:
             self.date_tree.heading(cid, text=_(cid))
         self._on_mode_change()
+        if getattr(self, '_main_task_running', False):
+            self._set_ui_processing_state(True)
         self._show_usage_instructions()
 
     def create_interface(self):
@@ -694,6 +723,11 @@ class DateTab:
             if p not in seen:
                 seen.add(p)
                 paths.append(p)
+        if any(is_protected_backup_path(p) for p in paths):
+            paths = [p for p in paths if not is_protected_backup_path(p)]
+            messagebox.showwarning(
+                _("警告"), _("备份正处于延迟恢复保护中，已跳过"),
+                parent=self.app.root)
         count = len(paths)
         if not count:
             return
@@ -713,12 +747,33 @@ class DateTab:
             # 顶层兜底：回收站调用异常时线程不能静默死亡，
             # 否则 release_processing 永不执行、全局互斥锁被永久占用
             try:
-                success, failed = send_to_recycle_bin(paths)
+                # 二次保护检查：确认弹窗期间新进入延迟恢复保护的备份不移走
+                run_paths = [p for p in paths if not is_protected_backup_path(p)]
+                newly_protected = [p for p in paths if is_protected_backup_path(p)]
+                # RAW 的 GPS 等元数据可能存于 <file>.xmp sidecar：一并移入回收站，
+                # 避免本体移走后遗留孤儿 sidecar；计数仍只按媒体文件统计
+                sidecars = [p + '.xmp' for p in run_paths
+                            if os.path.isfile(p + '.xmp')]
+                _raw_ok, raw_failed = send_to_recycle_bin(run_paths + sidecars)
+                run_set = set(run_paths)
+                failed = [(p, e) for p, e in raw_failed if p in run_set]
+                for p, e in raw_failed:
+                    if p not in run_set:
+                        log_warning(f"sidecar 移至回收站失败: {p} - {e}")
+                success = len(run_paths) - len(failed)
+                paths_cb = run_paths
+                if newly_protected:
+                    self.app.post_to_ui(
+                        lambda n=len(newly_protected): self._append_log(
+                            _("备份正处于延迟恢复保护中，已跳过") + ": " + str(n) + "\n"))
             except Exception as e:
                 log_exc()
                 # 兜底必须保存全路径：_apply_delete_results 用全路径
                 # 与列表项匹配，存 basename 会导致"文件未删但列表全移除"
                 success, failed = 0, [(p, str(e)) for p in paths]
+                paths_cb = paths
+            self.app.post_to_ui(
+                lambda s=success, f=failed, p=paths_cb: self._apply_delete_results(s, f, p))
             self.app.post_to_ui(
                 lambda s=success, f=failed, p=paths: self._apply_delete_results(s, f, p))
 
@@ -780,6 +835,11 @@ class DateTab:
     def _rename_single_locked(self, file_info, item_id):
         current = file_info.get('filename', '')
         file_path = file_info.get('path', '')
+        if is_protected_backup_path(file_path):
+            messagebox.showwarning(
+                _("警告"), _("备份正处于延迟恢复保护中，已跳过"),
+                parent=self.app.root)
+            return
         new_name = messagebox.askstring(_("重命名文件"),
                                          _("请输入新的文件名（当前：") + current + _("）:"),
                                          initialvalue=current,
@@ -812,6 +872,11 @@ class DateTab:
             messagebox.showerror(_("错误"), _("目标文件已存在: ") + new_name)
             return
 
+        if is_protected_backup_path(file_path):
+            messagebox.showwarning(
+                _("警告"), _("备份正处于延迟恢复保护中，已跳过"),
+                parent=self.app.root)
+            return
         try:
             _no_clobber_rename(str(file_path), new_path)
         except FileExistsError:
@@ -823,6 +888,9 @@ class DateTab:
             messagebox.showerror(
                 _("错误"), _("重命名失败: ") + format_write_error(e, file_path))
             return
+        sidecar_err = _move_raw_sidecar_after_rename(str(file_path), new_path)
+        if sidecar_err:
+            self._append_log(_("警告") + ": " + sidecar_err + "\n")
         file_info['path'] = new_path
         file_info['filename'] = new_name
         file_info['status'] = FileStatus.MANUALLY_RENAMED
@@ -869,6 +937,8 @@ class DateTab:
         for fi, file_path in candidates:
             if fi.get('status') != FileStatus.PENDING_RENAME:
                 continue
+            if is_protected_backup_path(file_path):
+                continue
             # 不能用树列显示文本当目标名：_gen_new_name 返回 None 时
             # 该列显示的是本地化占位符（"已手动重命名"/"与原文件名相同"），
             # 直接使用会把文件改成垃圾名。这里重新计算真实目标名。
@@ -901,13 +971,26 @@ class DateTab:
 
         def worker():
             try:
+                # worker 二次过滤：确认对话框到后台执行之间新进入保护的备份跳过
+                active = [(fi, fp, n) for (fi, fp, n) in to_rename
+                          if not is_protected_backup_path(fp)]
+                skipped_prot = len(to_rename) - len(active)
+                if skipped_prot:
+                    self.app.post_to_ui(
+                        lambda n=skipped_prot: self._append_log(
+                            _("备份正处于延迟恢复保护中，已跳过") + ": " + str(n) + "\n"))
+                if not active:
+                    self.app.post_to_ui(
+                        lambda: self.status_var.set(
+                            _("备份正处于延迟恢复保护中，已跳过")))
+                    return
                 renamed = 0
-                total_rename = len(to_rename)
+                total_rename = len(active)
                 used_targets = set()
                 renamed_items = []  # (fi, target, actual_new_fn)，收尾在主线程写回
                 self.app.post_to_ui(lambda: self.progress_var.set(0))
                 self.app.post_to_ui(lambda t=total_rename: self.status_var.set(_("正在重命名... 0/") + str(t)))
-                for i, (fi, fp, new_fn) in enumerate(to_rename):
+                for i, (fi, fp, new_fn) in enumerate(active):
                     base_dir = os.path.dirname(fp)
                     orig_stem, ext = os.path.splitext(new_fn)
                     target = os.path.join(base_dir, new_fn)
@@ -924,6 +1007,11 @@ class DateTab:
                     actual_new_fn = os.path.basename(target)
                     try:
                         _no_clobber_rename(fp, target)
+                        sidecar_err = _move_raw_sidecar_after_rename(fp, target)
+                        if sidecar_err:
+                            self.app.post_to_ui(
+                                lambda e=sidecar_err: self._append_log(
+                                    _("警告") + ": " + e + "\n"))
                         self.app.post_to_ui(lambda n=os.path.basename(fp), an=actual_new_fn: self._append_log(
                             _("已重命名") + ": " + n + " → " + an + "\n"))
                         # worker 只写磁盘、不改写 fi 字典（Tk 主线程可能正在读
@@ -960,7 +1048,9 @@ class DateTab:
                     self.app.post_to_ui(lambda m=msg: messagebox.showinfo(
                         _("批量重命名"), m, parent=self.app.root))
             finally:
-                schedule_folder_cleanup(getattr(self, '_last_scan_folder', '') or '')
+                schedule_folder_cleanup(
+                    getattr(self, '_last_scan_folder', '') or '',
+                    keep_backup_files=True)
                 self.app.post_to_ui(lambda: setattr(self, '_processing', False))
                 self.app.post_to_ui(lambda: self._set_ui_processing_state(False))
                 self.app.post_to_ui(self.app.release_processing)
@@ -1181,7 +1271,9 @@ class DateTab:
             self.app.post_to_ui(
                 lambda: self._append_log(_("扫描失败\n")))
         finally:
-            schedule_folder_cleanup(folder)
+            # 日期页把非保护 .igt_bak_* 纳入恢复候选：清理残留临时文件，
+            # 但绝不自动删除刚列出给用户恢复的备份文件
+            schedule_folder_cleanup(folder, keep_backup_files=True)
             self.app.post_to_ui(lambda: setattr(self, '_scanning', False))
             self.app.post_to_ui(lambda: self._set_ui_processing_state(False))
             self.app.post_to_ui(self.app.release_processing)
@@ -1467,23 +1559,52 @@ class DateTab:
             messagebox.showwarning(_("警告"), _("其他任务正在处理中，请等待完成"))
             return
         self._processing = True
+        self._stop_event = threading.Event()
+        self._main_task_running = True
         dry_run = self.dry_run.get()
         operation_mode = self.operation_mode.get()
         skip_existing = self.skip_existing.get()
         rename_prefix_val = self.rename_prefix.get()
         rename_suffix_val = self.rename_suffix.get()
         self.date_renamer.dry_run = dry_run
+        self._set_ui_processing_state(True)
         thread = threading.Thread(
             target=self._process_thread,
             args=(dry_run, operation_mode, skip_existing,
-                  rename_prefix_val, rename_suffix_val))
+                  rename_prefix_val, rename_suffix_val, self._stop_event))
         thread.daemon = True
         self.app.register_thread(thread)
         thread.start()
 
+    def _original_process_btn_text(self):
+        mode_var = getattr(self, 'operation_mode', None)
+        mode = mode_var.get() if mode_var is not None and hasattr(mode_var, 'get') else 'change_date'
+        return _("开始更改日期") if mode == "change_date" else _("开始重命名")
+
+    def stop_processing(self):
+        """点击「停止」：置位协作式停止标志并把按钮恢复原按钮文字（收尾后恢复可点击）"""
+        ev = getattr(self, '_stop_event', None)
+        if ev is not None:
+            ev.set()
+
+        def _revert_btn():
+            self.process_btn.config(text=self._original_process_btn_text(),
+                                    state="disabled", command=self.start_processing)
+            try:
+                self.status_var.set(_("操作被取消"))
+            except Exception:
+                pass
+        self.app.post_to_ui(_revert_btn)
+
     def _set_ui_processing_state(self, disabled):
         state = "disabled" if disabled else "normal"
-        self.app.post_to_ui(lambda: self.process_btn.config(state=state))
+        if disabled and getattr(self, '_main_task_running', False):
+            self.app.post_to_ui(lambda: self.process_btn.config(
+                text=_("停止"), state="normal", command=self.stop_processing))
+        else:
+            self.app.post_to_ui(lambda: self.process_btn.config(
+                text=self._original_process_btn_text(), state=state,
+                command=self.start_processing))
         self.app.post_to_ui(lambda: self.scan_btn.config(state=state))
         self.app.post_to_ui(lambda: self.dry_run_check.config(state=state))
         self.app.post_to_ui(lambda: self._chk_skip_existing.config(state=state))
@@ -1611,6 +1732,9 @@ class DateTab:
                 while True:
                     try:
                         _no_clobber_rename(fp, target)
+                        sidecar_err = _move_raw_sidecar_after_rename(fp, target)
+                        if sidecar_err:
+                            log_warning(f"重命名后 sidecar 未同步: {fp} - {sidecar_err}")
                         renamed_to = os.path.basename(target)
                         break
                     except FileExistsError:
@@ -1637,8 +1761,13 @@ class DateTab:
                 '_new_filename_display': _('无拍摄日期')}
 
     def _process_single_file(self, fi, operation_mode, dry_run, skip_existing,
-                             rename_prefix_val, rename_suffix_val):
+                             rename_prefix_val, rename_suffix_val, stop_event=None):
         """处理单个文件，返回 (结果分类, 需回填 fi 的字段字典)"""
+        ev = stop_event if stop_event is not None else getattr(self, '_stop_event', None)
+        if ev is not None and ev.is_set():
+            # 用户点击停止后尚未开始的文件：保持原待处理状态（updates=None），
+            # 下次点击开始可直接继续剩余文件
+            return 'skipped', None
         if is_protected_backup_path(fi.get('path', '')):
             return 'skipped', {'status': FileStatus.SKIPPED}
         if fi.get('scan_error'):
@@ -1667,25 +1796,39 @@ class DateTab:
             return 'skipped', updates
 
     def _execute_retry_loop(self, to_process, operation_mode, dry_run, skip_existing,
-                            rename_prefix_val, rename_suffix_val):
+                            rename_prefix_val, rename_suffix_val, stop_event=None):
         lock = threading.Lock()
         max_workers = min(32, (os.cpu_count() or 4) * 2)
+        ev = stop_event if stop_event is not None else getattr(self, '_stop_event', None)
+
+        def _is_stopped():
+            return ev is not None and ev.is_set()
+
         prev_failed_ids = None
         for retry_round in range(5):
+            if _is_stopped():
+                break
             done = 0
             total_to_process = len(to_process)
             if not to_process:
                 break
             if retry_round > 0:
-                time.sleep(0.5 * retry_round ** 2)
-                self.app.post_to_ui(lambda r=retry_round, c=len(to_process): (
-                    self.status_var.set(_("重试第 ") + str(r) + _(" 轮, 剩余 ") + str(c) + _(" 个文件..."))))
+                # 退避等待可被停止信号立即唤醒，不再空等数秒
+                if ev is not None:
+                    if ev.wait(0.5 * retry_round ** 2):
+                        break
+                else:
+                    time.sleep(0.5 * retry_round ** 2)
+                if not _is_stopped():
+                    self.app.post_to_ui(lambda r=retry_round, c=len(to_process): (
+                        self.status_var.set(_("重试第 ") + str(r) + _(" 轮, 剩余 ") + str(c) + _(" 个文件..."))))
 
             with ThreadPoolExecutor(max_workers=max_workers) as pool:
                 futs = {}
                 for fi in to_process:
                     futs[pool.submit(self._process_single_file, fi, operation_mode,
-                                     dry_run, skip_existing, rename_prefix_val, rename_suffix_val)] = fi
+                                     dry_run, skip_existing, rename_prefix_val,
+                                     rename_suffix_val, ev)] = fi
                 for fut in as_completed(futs):
                     fi = futs[fut]
                     try:
@@ -1705,7 +1848,7 @@ class DateTab:
                     # 节流：每 5 个文件刷新一行，避免万级文件排队大量 Tk 回调
                     if done % 5 == 0 or done == total_to_process:
                         self.app.post_to_ui(lambda f=fi: self._update_preview_row(f))
-                    if done % 5 == 0 or done == total_to_process:
+                    if (done % 5 == 0 or done == total_to_process) and not _is_stopped():
                         pct = done / total_to_process * 100
                         self.app.post_to_ui(lambda p=pct, d=done, t=total_to_process: (
                             self.progress_var.set(p),
@@ -1740,7 +1883,9 @@ class DateTab:
             log_exc()
 
     def _process_thread(self, dry_run, operation_mode, skip_existing,
-                        rename_prefix_val='', rename_suffix_val=''):
+                        rename_prefix_val='', rename_suffix_val='', stop_event=None):
+        self._main_task_running = True
+        ev = stop_event if stop_event is not None else getattr(self, '_stop_event', None)
         try:
             self.app.post_to_ui(lambda: self.status_var.set(_("处理中...")))
             self._set_ui_processing_state(True)
@@ -1756,13 +1901,18 @@ class DateTab:
 
             self.app.post_to_ui(lambda: self.progress_var.set(0))
             self._execute_retry_loop(to_process, operation_mode, dry_run,
-                                     skip_existing, rename_prefix_val, rename_suffix_val)
+                                     skip_existing, rename_prefix_val, rename_suffix_val,
+                                     stop_event=ev)
 
             # 本批其它文件全部处理完后，重试恢复写入失败且保留备份的文件
             self._retry_pending_restores_logged()
 
-            self.app.post_to_ui(lambda: self.progress_var.set(100))
-            self.app.post_to_ui(lambda: self.status_var.set(_("处理完成")))
+            stopped = bool(ev is not None and ev.is_set())
+            if stopped:
+                self.app.post_to_ui(lambda: self.status_var.set(_("操作被取消")))
+            else:
+                self.app.post_to_ui(lambda: self.progress_var.set(100))
+                self.app.post_to_ui(lambda: self.status_var.set(_("处理完成")))
             # 兜底刷新预览，保证节流跳过的行最终一致
             self.app.post_to_ui(self._update_preview)
 
@@ -1771,18 +1921,28 @@ class DateTab:
                                                          FileStatus.DRY_RUN, FileStatus.DRY_RUN_DATE_CHANGED))
             final_failed = sum(1 for fi in self.files_to_process if fi.get('status') == FileStatus.FAILED)
             final_skipped = total - final_success - final_failed
-            self.app.post_to_ui(
-                lambda: self._append_log(
-                    "\n" + _("处理完成") + _punct("！\n", "!\n") + _("成功: ") + str(final_success) +
-                    _("\n跳过: ") + str(final_skipped) + _("\n失败: ") + str(final_failed) + "\n"))
-            self.app.post_to_ui(
-                lambda s=final_success, k=final_skipped, f=final_failed:
-                    CompletionDialog(self.app.root, s, k, f))
+            if stopped:
+                self.app.post_to_ui(
+                    lambda s=final_success, k=final_skipped, f=final_failed:
+                        self._append_log("\n" + _("操作被取消") + " - " +
+                                         _("成功: ") + str(s) + _("\n跳过: ") + str(k) +
+                                         _("\n失败: ") + str(f) + "\n"))
+            else:
+                self.app.post_to_ui(
+                    lambda: self._append_log(
+                        "\n" + _("处理完成") + _punct("！\n", "!\n") + _("成功: ") + str(final_success) +
+                        _("\n跳过: ") + str(final_skipped) + _("\n失败: ") + str(final_failed) + "\n"))
+                self.app.post_to_ui(
+                    lambda s=final_success, k=final_skipped, f=final_failed:
+                        CompletionDialog(self.app.root, s, k, f))
         except Exception:
             log_exc()
             self.app.post_to_ui(lambda: self.status_var.set(_("处理失败")))
         finally:
-            schedule_folder_cleanup(getattr(self, '_last_scan_folder', '') or '')
+            self._main_task_running = False
+            schedule_folder_cleanup(
+                getattr(self, '_last_scan_folder', '') or '',
+                keep_backup_files=True)
             self._set_ui_processing_state(False)
             self.app.post_to_ui(lambda: setattr(self, '_processing', False))
             self.app.post_to_ui(self.app.release_processing)

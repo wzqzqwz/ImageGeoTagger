@@ -49,7 +49,7 @@ class _App:
 def _run_date_scan(tmp_path, monkeypatch, mode='change_date'):
     monkeypatch.setattr(dt, 'log_exc', lambda *a, **k: '')
     monkeypatch.setattr(dt, 'log_warning', lambda *a, **k: '')
-    monkeypatch.setattr(dt, 'schedule_folder_cleanup', lambda folder: None)
+    monkeypatch.setattr(dt, 'schedule_folder_cleanup', lambda *a, **k: None)
     monkeypatch.setattr(dt, 'get_existing_datetime', lambda *a, **k: None)
     monkeypatch.setattr(dt, 'get_file_creation_datetime', lambda *a, **k: None)
     monkeypatch.setattr(dt, 'extract_media_datetime_exiftool', lambda *a, **k: None)

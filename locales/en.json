@@ -570,5 +570,8 @@
   "自动重试恢复原文件仍失败，已保留备份: ": "Automatic restore retry still failed; backup preserved: ",
   "写入失败（详情见日志）": "Write failed (see log for details)",
   "文件正被其他程序占用，请关闭后重试": "The file is in use by another program. Please close it and try again",
-  "（其余失败详见日志）": " (see log for other failures)"
+  "（其余失败详见日志）": " (see log for other failures)",
+  "停止": "Stop",
+  "备份正处于延迟恢复保护中，已跳过": "Backup is protected pending restore and was skipped",
+  "暂未找到完整恢复备份，已保留待恢复记录稍后重试: ": "Complete restore backup not found yet; pending restore kept for later retry: "
 }

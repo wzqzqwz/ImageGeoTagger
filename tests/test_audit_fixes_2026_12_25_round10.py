@@ -529,7 +529,7 @@ class TestDateTabWalkErrorWarning:
         obj.app = self._App()
         warnings = []
         monkeypatch.setattr(dt, 'log_warning', warnings.append)
-        monkeypatch.setattr(dt, 'schedule_folder_cleanup', lambda f: None)
+        monkeypatch.setattr(dt, 'schedule_folder_cleanup', lambda *a, **k: None)
 
         def fake_walk(folder, onerror=None):
             if with_error and onerror:

@@ -428,7 +428,8 @@ def is_leftover_name(name):
 
 
 def cleanup_folder(folder, *, backup_grace_seconds=DEFAULT_BACKUP_GRACE_SECONDS,
-                   recursive=True, dry_run=False, active_check=None):
+                   recursive=True, dry_run=False, active_check=None,
+                   keep_backup_files=False):
     """扫描并自动清理一个目录下本程序产生的残留临时/备份文件。
 
     Args:
@@ -437,6 +438,9 @@ def cleanup_folder(folder, *, backup_grace_seconds=DEFAULT_BACKUP_GRACE_SECONDS,
         recursive: 是否递归子目录。
         dry_run: True 时只统计不删除。
         active_check: 可选 callable(path)->bool，判断文件是否正在被写入。
+        keep_backup_files: True 时跳过所有 .igt_bak_* 备份清理（日期页等把
+            备份文件纳入用户恢复列表的入口必须传 True，避免刚列出的备份
+            被收尾自动清理物理删除）。
 
     Returns:
         dict: removed / freed_bytes / failed / protected / kept_recent /
@@ -517,6 +521,9 @@ def cleanup_folder(folder, *, backup_grace_seconds=DEFAULT_BACKUP_GRACE_SECONDS,
                     continue
 
                 if name.startswith(BAK_PREFIX):
+                    if keep_backup_files:
+                        stats['kept_recent'].append(path)
+                        continue
                     if is_protected_backup_path(path):
                         # 等待延迟重试恢复的原始备份，绝不自动删除
                         stats['protected'].append(path)

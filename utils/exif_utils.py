@@ -1933,16 +1933,22 @@ def retry_pending_restores(log_callback=None):
             source = p
             break
         if not source:
+            # 备份文件暂时不在原路径（如外置盘未挂载、网络卷断开或用户暂时移动）
+            # 或大小不完整时，绝不能丢弃待恢复记录：保留记录与路径保护，
+            # 待后续批次/挂载恢复后继续重试；界面给出不含路径的明确提示。
             has_any_backup = any(p and os.path.exists(p)
                                  for p in (backup_path, keep_path))
             log_warning(
-                f"延迟恢复失败（未找到完整备份，已放弃自动恢复）: "
+                f"延迟恢复暂未找到完整备份（保留待恢复记录稍后重试）: "
                 f"{file_path} - 原始备份: {backup_path or keep_path}")
-            _drop_pending_restore(key)
             if has_any_backup:
                 _emit_restore_message(
                     log_callback,
                     _("自动重试恢复原文件仍失败，已保留备份: ") + base_name)
+            else:
+                _emit_restore_message(
+                    log_callback,
+                    _("暂未找到完整恢复备份，已保留待恢复记录稍后重试: ") + base_name)
             continue
 
         try:

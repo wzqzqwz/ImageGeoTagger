@@ -147,12 +147,17 @@ class GeoTab:
         self._threshold_min_cache = DEFAULT_TIME_THRESHOLD_MINUTES
         # 导出进行中标志：防止重复点击并发写同一文件
         self._exporting = False
+        self._stop_event = threading.Event()
+        self._geo_process_active = False
 
         self.create_interface()
 
     def rebuild_ui(self):
         self.extract_btn.config(text=_("提取图像信息"))
-        self.process_btn.config(text=_("处理位置信息"))
+        if getattr(self, '_geo_process_active', False):
+            self.process_btn.config(text=_("停止"), command=self.stop_processing)
+        else:
+            self.process_btn.config(text=_("处理位置信息"), command=self.start_process_thread)
         self.status_var.set(_("就绪：请选择文件夹"))
         self._lbl_folder.config(text=_("文件夹路径:"))
         self._btn_browse.config(text=_("浏览..."))
@@ -169,6 +174,8 @@ class GeoTab:
             _("直接写入 RAW 本体（旧方式，部分相机可能读不了）"),
         )
         self._raw_write_combo.current(0 if self.raw_write_sidecar.get() else 1)
+        if getattr(self, '_geo_process_active', False):
+            self.update_ui_state(True)
         self.show_usage_instructions()
 
     def create_interface(self):
@@ -347,8 +354,14 @@ class GeoTab:
 
     def update_ui_state(self, processing, thread=None):
         state = "disabled" if processing else "normal"
+        stoppable = bool(processing and getattr(self, '_geo_process_active', False))
         self.extract_btn.config(state=state)
-        self.process_btn.config(state=state)
+        if stoppable:
+            self.process_btn.config(text=_("停止"), state="normal",
+                                    command=self.stop_processing)
+        else:
+            self.process_btn.config(text=_("处理位置信息"), state=state,
+                                    command=self.start_process_thread)
         self._btn_show.config(state=state)
         self._btn_export.config(state=state)
         # 处理期间禁用 RAW 写入方式下拉框：切换会让同一批次混用
@@ -356,6 +369,7 @@ class GeoTab:
         self._raw_write_combo.config(state="disabled" if processing else "readonly")
         if processing:
             return
+        self._geo_process_active = False
         # 只清除"自己"的线程状态，避免旧线程的结束回调误清新线程状态。
         # 迟到回调（thread 非 None 且不等于当前线程）一律不清理：
         # 此时锁可能属于日期页/编辑对话框任务（它们不注册 current_thread），
@@ -373,8 +387,10 @@ class GeoTab:
         if not cleared:
             # 锁仍被其它任务持有（本回调未清理任何状态）：
             # 按钮保持禁用，避免 UI 显示可用而实际被互斥拒绝
+            self._geo_process_active = False
             self.extract_btn.config(state="disabled")
-            self.process_btn.config(state="disabled")
+            self.process_btn.config(text=_("处理位置信息"), state="disabled",
+                                    command=self.start_process_thread)
             self._btn_show.config(state="disabled")
             self._btn_export.config(state="disabled")
 
@@ -383,6 +399,22 @@ class GeoTab:
             return (self.app.current_thread is not None and
                     _thread_is_alive(self.app.current_thread) and
                     self.app.is_processing)
+
+    def stop_processing(self):
+        """点击「停止」：置位停止标志并把按钮恢复原按钮形式（收尾完成后恢复可点击）"""
+        ev = getattr(self, '_stop_event', None)
+        if ev is not None:
+            ev.set()
+        self._geo_process_active = False
+
+        def _revert_btn():
+            self.process_btn.config(text=_("处理位置信息"), state="disabled",
+                                    command=self.start_process_thread)
+            try:
+                self.status_var.set(_("操作被取消"))
+            except Exception:
+                pass
+        self.root_after(_revert_btn)
 
     def start_extract_thread(self):
         if self.is_thread_running():
@@ -405,6 +437,8 @@ class GeoTab:
 
         self.progress_var.set(0)
         self.status_var.set(_("迭代进度: 0/0"))
+        self._geo_process_active = False
+        self._stop_event = threading.Event()
         self.update_ui_state(True)
         self.result_text.config(state='normal')
         self.result_text.delete(1.0, tk.END)
@@ -455,6 +489,8 @@ class GeoTab:
                 target=self._process_wrapper,
                 args=(), daemon=True)
             self.app.current_thread = t
+        self._geo_process_active = True
+        self._stop_event = threading.Event()
         self.update_ui_state(True)
         self.app.register_thread(t)
         t.start()
@@ -629,8 +665,15 @@ class GeoTab:
         # 节流：进度按 1% 粒度、日志每 20 个文件更新一次
         _last_pct = [None]
         _log_count = [0]
+        _stop_ev = getattr(self, '_stop_event', None)
+
+        def _cancelled():
+            return _stop_ev is not None and _stop_ev.is_set()
 
         def progress_callback(pct, processed=0, total=0, label=None):
+            if _cancelled():
+                # 停止置位后不再回写进度/状态，避免覆盖「操作被取消」
+                return
             p = int(pct)
             if _last_pct[0] != p or p >= 100:
                 _last_pct[0] = p
@@ -643,6 +686,8 @@ class GeoTab:
                         lambda t=text: self.status_var.set(t))
 
         def iteration_callback(iteration, max_iter):
+            if _cancelled():
+                return
             self.root_after(
                 lambda i=iteration, m=max_iter: self.status_var.set(
                     _("迭代 ") + str(i) + "/" + str(m)))
@@ -669,6 +714,7 @@ class GeoTab:
             iteration_callback=iteration_callback,
             log_callback=log_callback,
             lock=self.app.lock,
+            should_stop=(_stop_ev.is_set if _stop_ev is not None else None),
         )
 
         with self.app.lock:
@@ -683,13 +729,18 @@ class GeoTab:
         # 收尾：把不足一满批的剩余日志一次性刷入界面
         _log_batcher.flush()
 
-        summary = "\n" + _("===== 处理完成 =====") + "\n"
+        stopped = _cancelled()
+        title = ("===== " + _("操作被取消") + " =====") if stopped else _("===== 处理完成 =====")
+        summary = "\n" + title + "\n"
         summary += _("更新文件总数: ") + str(updated) + "\n"
         summary += _("剩余没有位置信息的文件: ") + str(len(b_list)) + "\n"
         self.root_after(lambda: self.result_text.insert(tk.END, summary))
         self.root_after(lambda: self.result_text.see(tk.END))
         self.root_after(lambda: self.result_text.config(state='disabled'))
-        self.root_after(lambda: self.progress_var.set(100))
+        if stopped:
+            self.root_after(lambda: self.status_var.set(_("操作被取消")))
+        else:
+            self.root_after(lambda: self.progress_var.set(100))
 
     def show_location_in_map(self, file_info):
         if file_info.latitude is None or file_info.longitude is None:

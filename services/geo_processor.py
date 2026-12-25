@@ -57,7 +57,7 @@ def process_location_info(a_list, b_list, gps_data,
                           threshold_minutes=DEFAULT_TIME_THRESHOLD_MINUTES,
                           max_iterations=MAX_ITERATIONS, progress_callback=None,
                           iteration_callback=None, log_callback=None,
-                          lock=None):
+                          lock=None, should_stop=None):
     """处理无 GPS 文件的位置信息
 
     通过时间匹配算法，为没有 GPS 坐标的文件分配位置。
@@ -79,6 +79,23 @@ def process_location_info(a_list, b_list, gps_data,
     """
     if lock is None:
         lock = threading.Lock()
+
+    def _stopping():
+        """协作式停止检查（用户点击「停止」时置位）：返回 True 后不再启动新写入"""
+        if should_stop is None:
+            return False
+        try:
+            return bool(should_stop())
+        except Exception:
+            return False
+
+    def _write_guarded(path, loc):
+        # 已在池中执行但尚未开始写盘的后续任务在检查到停止后直接放弃，
+        # 返回 False 让调用方按「跳过（非失败）」处理
+        if _stopping():
+            return False
+        _update_file_location(path, loc)
+        return True
 
     # 重置上次运行遗留的写入失败重试计数：一次临时故障不应耗尽
     # 后续运行的重试额度（_write_retries 存于文件对象上会跨运行累积）
@@ -140,7 +157,7 @@ def process_location_info(a_list, b_list, gps_data,
 
     try:
         # 迭代处理，直到没有文件可以匹配或达到最大迭代次数
-        while iteration < max_iterations and updated_in_iteration:
+        while iteration < max_iterations and updated_in_iteration and not _stopping():
             with lock:
                 has_b = bool(b_list)
             if not has_b:
@@ -168,6 +185,10 @@ def process_location_info(a_list, b_list, gps_data,
                 )] = img
 
             for fut in as_completed(futs):
+                if _stopping():
+                    # 用户已停止：不再消费/回调剩余匹配任务（池中已提交任务由
+                    # finally 的 shutdown(wait=True) 安全收尾），未写入项留在 b_list
+                    break
                 try:
                     result = fut.result()
                 except Exception:
@@ -193,20 +214,24 @@ def process_location_info(a_list, b_list, gps_data,
                     updated_in_iteration = True
 
             # 将本轮匹配到的文件写入实际的 GPS 数据
-            if updated_files:
+            if updated_files and not _stopping():
                 write_total = len(updated_files)
                 write_done = 0
                 write_futs = {}
                 for f, loc in updated_files:
-                    write_futs[write_pool.submit(_update_file_location, f.path, loc)] = (f, loc)
+                    write_futs[write_pool.submit(_write_guarded, f.path, loc)] = (f, loc)
                 moved_files = []
                 for wfut in as_completed(write_futs):
                     f, loc = write_futs[wfut]
                     succeeded = False
                     err_msg = ""
                     try:
-                        wfut.result()
+                        wrote = wfut.result()
                         write_done += 1
+                        if not wrote:
+                            # 因用户停止而未写入的文件：保持 b_list 原状与未重试状态，
+                            # 下次点击「处理位置信息」可继续处理（不再刷进度回调覆盖停止提示）
+                            continue
                         moved_files.append((f, loc))
                         succeeded = True
                     except Exception as write_err:
