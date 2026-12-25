@@ -22,10 +22,12 @@ from config import (
     DEFAULT_TIME_THRESHOLD_MINUTES, MAX_ITERATIONS,
 )
 from utils.exif_utils import (
-    update_image_gps, update_raw_gps, update_video_gps, update_audio_gps
+    update_image_gps, update_raw_gps, update_video_gps, update_audio_gps,
+    preflight_backup_writability, retry_pending_restores,
+    has_pending_restore, RestorePendingError, WriteTimeoutError, format_write_error,
 )
 from utils.i18n import _
-from utils.logging_utils import log_exc
+from utils.logging_utils import log_exc, log_warning
 from utils.datetime_utils import to_local_naive
 
 
@@ -84,6 +86,37 @@ def process_location_info(a_list, b_list, gps_data,
         for img in b_list:
             if getattr(img, '_write_retries', 0):
                 img._write_retries = 0
+        preflight_paths = [
+            getattr(img, 'path', None)
+            for img in b_list
+            if getattr(img, 'path', None)
+            and getattr(img, 'dt', None) and img.dt != datetime.min
+        ]
+
+    # 批量写入前只做一次写前备份可写性预检：当程序目录/数据目录/临时目录
+    # 以及所有源文件目录都不可写时一次性提示并中止，避免每个文件在备份
+    # 阶段失败后反复重试(1/3)(2/3)(3/3)刷屏。只要有任一可用位置（包括
+    # 源文件同目录兜底）就继续正常处理。
+    if preflight_paths:
+        try:
+            backup_ok, backup_msg = preflight_backup_writability(
+                preflight_paths)
+        except Exception:
+            log_exc()
+            backup_ok, backup_msg = True, ''
+        if not backup_ok:
+            if log_callback:
+                try:
+                    log_callback(backup_msg)
+                except Exception:
+                    log_exc()
+            # 本批虽然因备份目录不可写而中止，上一批遗留的待恢复文件仍可能
+            # 位于其它可写目录，必须给予一次批末恢复重试机会。
+            try:
+                retry_pending_restores(log_callback=log_callback)
+            except Exception:
+                log_exc()
+            return 0, a_list, b_list
 
     updated_count = 0
 
@@ -178,9 +211,33 @@ def process_location_info(a_list, b_list, gps_data,
                         succeeded = True
                     except Exception as write_err:
                         write_done += 1
-                        err_msg = str(write_err) if str(write_err) else type(write_err).__name__
-                        retries = getattr(f, '_write_retries', 0) + 1
-                        f._write_retries = retries
+                        is_restore_pending = isinstance(
+                            write_err, RestorePendingError) or \
+                            bool(getattr(write_err, 'restore_pending', False))
+                        is_timeout = isinstance(write_err, WriteTimeoutError) or \
+                            bool(getattr(write_err, 'is_timeout', False))
+                        # 结果区只显示可读原因（不含绝对路径/Errno/ExifTool 原文），
+                        # 完整异常写入 imagegeotagger.log 便于排障
+                        err_msg = format_write_error(write_err, f.path)
+                        if not is_restore_pending:
+                            try:
+                                log_warning(
+                                    f"写入位置失败: {f.path} - "
+                                    f"{type(write_err).__name__}: {write_err}")
+                            except Exception:
+                                log_exc()
+                        if is_restore_pending:
+                            # 原文件待延迟恢复：本批不再重复写入同一文件
+                            # （避免在未恢复的文件上重复写入/反复报告失败），
+                            # 本批其它文件处理完后统一重试恢复
+                            f._write_retries = 3
+                            f._restore_pending = True
+                        elif is_timeout:
+                            # 网络盘/慢盘超时不得跨迭代重放，避免 3 轮放大。
+                            f._write_retries = 3
+                        else:
+                            retries = getattr(f, '_write_retries', 0) + 1
+                            f._write_retries = retries
                     # 回调无论成功失败都要执行，但回调异常绝不能干扰业务结果判定
                     try:
                         if log_callback:
@@ -189,6 +246,10 @@ def process_location_info(a_list, b_list, gps_data,
                                 log_callback(
                                     _("已更新: ") + f"{f.filename} - "
                                     + _("位置: ") + f"({loc['latitude']:.8f}, {loc['longitude']:.8f})"
+                                )
+                            elif is_restore_pending or is_timeout:
+                                log_callback(
+                                    _("写入失败") + ": " + f"{f.filename} - " + err_msg
                                 )
                             else:
                                 log_callback(
@@ -238,6 +299,13 @@ def process_location_info(a_list, b_list, gps_data,
         except Exception:
             log_exc()
 
+    # 本批其它所有文件处理完成（所有写入任务已结束）后，统一重试恢复
+    # 写入失败且自动恢复失败的文件（备份受保护，恢复成功才清理）。
+    try:
+        retry_pending_restores(log_callback=log_callback)
+    except Exception:
+        log_exc()
+
     # 最终按时间排序两个列表（统一时区后再排序）
     with lock:
         a_list.sort(key=lambda x: _to_local_naive(x.dt) if x.dt else datetime.min)
@@ -264,6 +332,11 @@ def _match_single_image(img_info, sorted_ref, threshold_minutes, max_retries=3):
         匹配成功返回 (MediaFileInfo, dict)，否则返回 None
     """
     if img_info.dt is None or img_info.dt == datetime.min:
+        return None
+
+    # 该文件写入失败后原文件恢复失败、正等待延迟重试恢复：本批不再重复写入，
+    # 待其它文件全部处理完后统一恢复（避免在未恢复的文件上继续写入）
+    if has_pending_restore(getattr(img_info, 'path', None)):
         return None
 
     # 写入失败次数已达上限，不再重试
@@ -424,41 +497,3 @@ def find_files_with_same_location(app, target_lat, target_lon, target_alt,
                 elif alt is not None and abs(alt - target_alt) < alt_tolerance:
                     matches.append(f)
     return matches
-
-
-def batch_update_same_location_files(app, target_lat, target_lon, target_alt,
-                                      new_lat, new_lon, new_alt,
-                                      tolerance=1e-6, alt_tolerance=1.0):
-    """批量更新所有具有相同位置的文件
-
-    将所有与目标位置相同的文件更新为新的位置信息。
-
-    Args:
-        app: 主应用对象
-        target_lat/lon/alt: 要匹配的目标位置
-        new_lat/lon/alt: 新的位置信息
-        tolerance: 经纬度比较容差（度）
-        alt_tolerance: 高度比较容差（米）
-
-    Returns:
-        tuple: (成功数, 失败数)
-    """
-    matches = find_files_with_same_location(app, target_lat, target_lon,
-                                             target_alt, tolerance,
-                                             alt_tolerance=alt_tolerance)
-    success = 0
-    failed = 0
-    for f in matches:
-        try:
-            loc = {'latitude': new_lat, 'longitude': new_lon, 'altitude': new_alt}
-            _update_file_location(f.path if hasattr(f, 'path') else '', loc)
-            # 属性回填加锁，避免与主线程列表渲染/结果窗口刷新并发读到半更新状态
-            with app.lock:
-                f.latitude = new_lat
-                f.longitude = new_lon
-                f.altitude = new_alt
-            success += 1
-        except Exception:
-            log_exc()
-            failed += 1
-    return success, failed

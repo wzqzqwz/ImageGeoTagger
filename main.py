@@ -68,7 +68,7 @@ def main():
     hide_console_window()
     # 初始化文件日志（打包版隐藏控制台后异常仍可写入 ~/.imagegeotagger/ 排查）
     setup_logging()
-    # 后台清理陈旧的写前备份缓存（~/.imagegeotagger/backups）
+    # 后台清理陈旧的写前备份缓存（程序所在目录/backups 与旧版数据目录/backups）
     purge_backup_cache_async()
 
     root = None

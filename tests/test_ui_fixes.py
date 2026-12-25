@@ -35,6 +35,8 @@ class TestRenameFailureStatus:
         def fake_rename(a, b):
             raise PermissionError('permission denied')
 
+        log_msgs = []
+        monkeypatch.setattr(dt, 'log_warning', log_msgs.append)
         monkeypatch.setattr(dt, '_no_clobber_rename', fake_rename)
 
         class FakeSelf:
@@ -48,11 +50,13 @@ class TestRenameFailureStatus:
         updates = dt.DateTab._process_single_file_rename(
             FakeSelf(), fi, dry_run=False, prefix_val='', suffix_val='')
         assert updates['status'] == FileStatus.FAILED
-        assert 'permission denied' in updates.get('status_detail', '')
+        # 第二十轮 P3-1：界面状态只显示可读中文，原始错误写入日志
+        assert updates.get('status_detail') == '重命名失败: 没有写入权限'
         # 直调方（非 worker）可自行回填，行为与旧版最终状态一致
         fi.update(updates)
         assert fi['status'] == FileStatus.FAILED
-        assert 'permission denied' in fi.get('status_detail', '')
+        assert fi.get('status_detail') == '重命名失败: 没有写入权限'
+        assert any('permission denied' in m and str(src) in m for m in log_msgs)
 
     def test_oserror_counts_as_failed_in_process_single_file(self, tmp_path, monkeypatch):
         import ui.date_tab as dt
@@ -64,6 +68,8 @@ class TestRenameFailureStatus:
             'original_date': '2024-01-15 10:30:45',
             'status': FileStatus.PENDING_RENAME,
         }
+        log_msgs = []
+        monkeypatch.setattr(dt, 'log_warning', log_msgs.append)
         monkeypatch.setattr(dt, '_no_clobber_rename',
                             lambda a, b: (_ for _ in ()).throw(PermissionError('denied')))
 
@@ -84,7 +90,8 @@ class TestRenameFailureStatus:
         fi.update(updates)
         assert fi['status'] == FileStatus.FAILED
         # 确认走的是 OSError 分支而非替身对象缺方法导致的 AttributeError
-        assert 'denied' in fi.get('status_detail', '')
+        assert fi.get('status_detail') == '重命名失败: 没有写入权限'
+        assert any('denied' in m and str(src) in m for m in log_msgs)
 
 
 class TestLocaleKeys:

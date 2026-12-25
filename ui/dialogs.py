@@ -11,11 +11,11 @@ from tkinter import ttk
 from ui import custom_msgbox as messagebox
 from ui.tk_safe import pulse_progress
 from utils.i18n import _
-from utils.logging_utils import log_exc
+from utils.logging_utils import log_exc, log_warning
 from utils.media_utils import format_gps_coord, format_gps_for_clipboard
 from utils.exif_utils import (
     update_image_gps, update_raw_gps, update_video_gps, update_audio_gps,
-    remove_gps_info
+    remove_gps_info, retry_pending_restores, format_write_error
 )
 from config import RAW_EXTENSIONS, VIDEO_EXTENSIONS, AUDIO_EXTENSIONS
 from models.media_file import FileStatus, get_val, status_text
@@ -33,6 +33,26 @@ MAP_SELECTOR_URL_BACKUP = "https://maps.apple.com"
 
 # 坐标类型选项（内部代码与界面显示文案一一对应）
 _COORD_SYSTEMS = ('wgs84', 'gcj02', 'bd09')
+
+
+def _format_batch_failure_text(errors, limit=5):
+    """组合批量写入失败的可读原因（最多展示 limit 条，其余仅写日志）。"""
+    items = list(errors or [])
+    lines = [_("失败: ") + f"{name} - {reason}" for name, reason in items[:limit]]
+    if len(items) > limit:
+        lines.append(_("（其余失败详见日志）"))
+    return "\n".join(lines)
+
+
+def _warn_batch_failures(parent, errors):
+    """批量操作有失败时弹出可读原因；提示本身失败不影响收尾流程。"""
+    text = _format_batch_failure_text(errors)
+    if not text:
+        return
+    try:
+        messagebox.showwarning(_("部分失败"), text, parent=parent)
+    except Exception:
+        log_exc()
 
 
 def _resolve_live_item_id(tree, item_id, file_info):
@@ -1102,7 +1122,25 @@ class EditCoordinatesDialog:
                 write_job()
             except Exception as e:
                 log_exc()
-                self.app.post_to_ui(lambda err=str(e): self._show_apply_error(err))
+                # 单文件编辑不存在“其它待处理文件”：若写入失败且备份已保留，
+                # 立即重试恢复一次（失败则继续保留受保护的备份）
+                try:
+                    retry_pending_restores()
+                except Exception:
+                    log_exc()
+                # 弹窗/状态区只显示可读原因（不含绝对路径/Errno/ExifTool 原文）；原文已由 log_exc 记录
+                try:
+                    fi = getattr(self, 'file_info', None)
+                    if isinstance(fi, dict):
+                        file_path = fi.get('path')
+                    else:
+                        file_path = getattr(fi, 'path', None) if fi is not None else None
+                    if not file_path:
+                        file_path = getattr(self, 'file_path', None)
+                    user_err = format_write_error(e, file_path)
+                except Exception:
+                    user_err = format_write_error(e)
+                self.app.post_to_ui(lambda err=user_err: self._show_apply_error(err))
                 return
             self.app.post_to_ui(on_success)
 
@@ -1189,7 +1227,8 @@ class EditCoordinatesDialog:
                 # 预检后直接报错，避免 ExifTool 命中同目录同名新文件写错数据
                 if not os.path.exists(self.file_info.path):
                     raise FileNotFoundError(
-                        _("文件已被移动或删除: ") + self.file_info.path)
+                        _("文件已被移动或删除: ")
+                        + os.path.basename(str(self.file_info.path)))
                 if lat_val is None and lon_val is None:
                     remove_gps_info(self.file_info.path)
                 else:
@@ -1317,6 +1356,11 @@ class EditCoordinatesDialog:
 
         def process_one(f):
             try:
+                # 文件可能在编辑期间被外部移动/删除：预检后直接报错，避免
+                # 对已不存在的路径写入（RAW sidecar 否则会生成孤儿 .xmp）
+                if not os.path.isfile(f.path):
+                    raise FileNotFoundError(
+                        _("文件已被移动或删除: ") + os.path.basename(str(f.path)))
                 loc = {'latitude': lat_val, 'longitude': lon_val, 'altitude': alt_val}
                 ext = os.path.splitext(f.path)[1].lower()
                 if ext in RAW_EXTENSIONS:
@@ -1330,12 +1374,15 @@ class EditCoordinatesDialog:
                 # 工作线程只写磁盘，不修改 MediaFileInfo 属性，
                 # 属性更新统一在主线程 _finish_same_location_batch 中加锁完成，避免撕裂读
                 return True, ('set', f, lat_val, lon_val, alt_val)
-            except Exception:
-                return False, None
+            except Exception as e:
+                # 完整原因写日志；界面只展示可读文案（不含绝对路径/Errno）
+                log_warning(f"批量更新相同位置失败: {f.path} - {type(e).__name__}: {e}")
+                return False, format_write_error(e, f.path)
 
         def batch_worker():
             done = 0
             batch_failures = 0
+            failure_errors = []
             moves = []
             _lock = threading.Lock()
             try:
@@ -1349,6 +1396,8 @@ class EditCoordinatesDialog:
                         else:
                             with _lock:
                                 batch_failures += 1
+                                failure_errors.append(
+                                    (os.path.basename(str(futs[fut].path)), move or _("写入失败")))
                         with _lock:
                             done += 1
                         if rw and (done % 5 == 0 or done == total):
@@ -1356,8 +1405,14 @@ class EditCoordinatesDialog:
                                 lambda d=done, t=total: self._update_batch_progress(rw, d, t))
             except Exception:
                 log_exc()
+            # 本批其它文件全部处理完后，重试恢复写入失败且保留备份的文件
+            try:
+                retry_pending_restores()
+            except Exception:
+                log_exc()
             self.app.post_to_ui(
-                lambda: self._finish_same_location_batch(batch_failures, total, moves))
+                lambda errs=failure_errors: self._finish_same_location_batch(
+                    batch_failures, total, moves, errs))
 
         t = threading.Thread(target=batch_worker, daemon=True)
         self.app.register_thread(t)
@@ -1372,7 +1427,8 @@ class EditCoordinatesDialog:
         except Exception:
             log_exc()
 
-    def _finish_same_location_batch(self, batch_failures, total, moves=None):
+    def _finish_same_location_batch(self, batch_failures, total, moves=None,
+                                    errors=None):
         rw = self.results_window
         try:
             if rw:
@@ -1380,10 +1436,14 @@ class EditCoordinatesDialog:
             if batch_failures > 0:
                 if rw:
                     rw.progress_label.config(text=_("部分失败: ") + str(batch_failures) + _(" 个失败"))
+                    _warn_batch_failures(getattr(self, 'window', None), errors)
                 else:
-                    messagebox.showwarning(_("部分失败"),
-                        _("有 ") + str(batch_failures) + _(" 个相同位置的文件更新失败"),
-                        parent=self.window)
+                    if errors:
+                        _warn_batch_failures(getattr(self, 'window', None), errors)
+                    else:
+                        messagebox.showwarning(_("部分失败"),
+                            _("有 ") + str(batch_failures) + _(" 个相同位置的文件更新失败"),
+                            parent=self.window)
         except Exception:
             log_exc()
         if moves:
@@ -1500,7 +1560,8 @@ class EditCoordinatesDialog:
                 # 文件可能在编辑期间被外部改名/移动/删除：预检后直接报错
                 if not os.path.exists(self.file_info.path):
                     raise FileNotFoundError(
-                        _("文件已被移动或删除: ") + self.file_info.path)
+                        _("文件已被移动或删除: ")
+                        + os.path.basename(str(self.file_info.path)))
                 remove_gps_info(self.file_info.path)
 
             self._async_apply_to_file(_clear_job, _finish_clear)
@@ -1650,7 +1711,25 @@ class EditShootingDateDialog:
                 write_job()
             except Exception as e:
                 log_exc()
-                self.app.post_to_ui(lambda err=str(e): self._show_apply_error(err))
+                # 单文件编辑不存在“其它待处理文件”：若写入失败且备份已保留，
+                # 立即重试恢复一次（失败则继续保留受保护的备份）
+                try:
+                    retry_pending_restores()
+                except Exception:
+                    log_exc()
+                # 弹窗/状态区只显示可读原因（不含绝对路径/Errno/ExifTool 原文）；原文已由 log_exc 记录
+                try:
+                    fi = getattr(self, 'file_info', None)
+                    if isinstance(fi, dict):
+                        file_path = fi.get('path')
+                    else:
+                        file_path = getattr(fi, 'path', None) if fi is not None else None
+                    if not file_path:
+                        file_path = getattr(self, 'file_path', None)
+                    user_err = format_write_error(e, file_path)
+                except Exception:
+                    user_err = format_write_error(e)
+                self.app.post_to_ui(lambda err=user_err: self._show_apply_error(err))
                 return
             self.app.post_to_ui(on_success)
 
@@ -1711,6 +1790,11 @@ class EditShootingDateDialog:
             return
 
         def _write_job():
+            # 文件可能在编辑期间被外部改名/移动/删除：预检后直接报错，
+            # 避免对已不存在的路径写入（RAW sidecar 否则会生成孤儿 .xmp）
+            if not os.path.exists(self.file_path):
+                raise FileNotFoundError(
+                    _("文件已被移动或删除: ") + os.path.basename(str(self.file_path)))
             if new_dt is not None:
                 update_file_shooting_date(self.file_path, new_dt, self.file_ext)
             else:
@@ -1913,20 +1997,28 @@ class BatchDateEditDialog:
             from services.date_processor import update_file_shooting_date
 
             def process_one(fi):
+                fp = get_val(fi, 'path', '')
                 try:
-                    fp = get_val(fi, 'path', '')
+                    # 文件可能在编辑期间被外部移动/删除：预检后给出可读错误
+                    if not os.path.isfile(str(fp)):
+                        raise FileNotFoundError(
+                            _("文件已被移动或删除: ") + os.path.basename(str(fp)))
                     ext = os.path.splitext(str(fp))[1].lower()
                     update_file_shooting_date(str(fp), new_dt, ext)
                     # 工作线程只写磁盘；内存对象（original_date/status 等）
                     # 由主线程 poll 收尾时在互斥锁内统一回填，避免无锁并发写
                     return True, None, fi
                 except Exception as e:
-                    return False, str(e), None
+                    # 完整错误写日志；界面只展示可读原因（不含绝对路径/Errno）
+                    log_warning(
+                        f"批量修改拍摄日期失败: {fp} - {type(e).__name__}: {e}")
+                    return False, format_write_error(e, str(fp)), None
 
             prog_total = len(self.selected_files)
             prog_done = [0]
             prog_success = [0]
             prog_failed = [0]
+            prog_failed_errors = []
             prog_moved = []
             prog_lock = threading.Lock()
             prog_move_lock = threading.Lock()
@@ -1936,7 +2028,7 @@ class BatchDateEditDialog:
                     with ThreadPoolExecutor(max_workers=min(8, (os.cpu_count() or 4) * 2)) as pool:
                         futs = {pool.submit(process_one, fi): fi for fi in self.selected_files}
                         for fut in as_completed(futs):
-                            ok, _, fi = fut.result()
+                            ok, err, fi = fut.result()
                             with prog_lock:
                                 if ok:
                                     prog_success[0] += 1
@@ -1944,10 +2036,19 @@ class BatchDateEditDialog:
                                         prog_moved.append(fi)
                                 else:
                                     prog_failed[0] += 1
+                                    failed_fi = futs[fut]
+                                    prog_failed_errors.append((
+                                        os.path.basename(str(get_val(failed_fi, 'path', ''))),
+                                        err or _("写入失败")))
                                 prog_done[0] += 1
                 except Exception:
                     log_exc()
                 finally:
+                    # 本批其它文件全部处理完后，重试恢复写入失败且保留备份的文件
+                    try:
+                        retry_pending_restores()
+                    except Exception:
+                        log_exc()
                     # 主窗口已销毁导致 poll 停止轮询时，在此兜底释放互斥锁，
                     # 避免全局锁被永久占用（_app_closing 为纯 Python 标志，
                     # 工作线程安全；不得用 _root_alive 的 winfo_exists）
@@ -1965,12 +2066,13 @@ class BatchDateEditDialog:
                         d = prog_done[0]
                         s = prog_success[0]
                         f = prog_failed[0]
+                        errors = list(prog_failed_errors)
                     if not alive:
                         with prog_move_lock:
                             moved = list(prog_moved)
                             prog_moved.clear()
                         self._apply_moves(moved, new_dt)
-                        self._finish_up(s, f)
+                        self._finish_up(s, f, errors)
                         return
                     if prog_total > 0:
                         pct = d / prog_total * 100
@@ -2032,7 +2134,7 @@ class BatchDateEditDialog:
             self.app.release_processing()
             self._processing_acquired = False
 
-    def _finish_up(self, success, failed):
+    def _finish_up(self, success, failed, errors=None):
         try:
             rw = self.app.geo_tab.result_window
             if rw and hasattr(rw, 'progress_bar'):
@@ -2047,6 +2149,8 @@ class BatchDateEditDialog:
             except Exception:
                 log_exc()
         self._release_if_acquired()
+        if failed and errors:
+            _warn_batch_failures(getattr(self.app, 'root', None), errors)
 
     def _root_alive(self):
         try:
@@ -2322,6 +2426,11 @@ class BatchLocationEditDialog:
 
         def process_one(fi):
             try:
+                # 文件可能在编辑期间被外部移动/删除：预检后给出可读错误，
+                # 避免对已不存在的路径写入（RAW sidecar 否则会生成孤儿 .xmp）
+                if not os.path.isfile(fi.path):
+                    raise FileNotFoundError(
+                        _("文件已被移动或删除: ") + os.path.basename(str(fi.path)))
                 ext = os.path.splitext(str(fi.path))[1].lower()
                 # 工作线程只写磁盘，不修改 MediaFileInfo 属性，
                 # 属性更新统一在主线程 _on_loc_batch_done 中加锁完成，避免撕裂读
@@ -2340,13 +2449,18 @@ class BatchLocationEditDialog:
                     remove_gps_info(fi.path)
                     return True, ('clear', fi, None, None, None)
             except Exception as e:
-                return False, str(e)
+                # 完整错误写日志；界面只展示可读原因（不含绝对路径/Errno）
+                log_warning(
+                    f"批量修改位置信息失败: {getattr(fi, 'path', '')} - "
+                    f"{type(e).__name__}: {e}")
+                return False, format_write_error(e, getattr(fi, 'path', ''))
 
         def process():
             total = len(self.selected_files)
             success = 0
             failed = 0
             moves = []
+            failure_errors = []
             _lock = threading.Lock()
             try:
                 self.app.post_to_ui(lambda: self._update_results_progress(0, _("处理中...")))
@@ -2363,6 +2477,9 @@ class BatchLocationEditDialog:
                         else:
                             with _lock:
                                 failed += 1
+                                failure_errors.append((
+                                    os.path.basename(str(getattr(futs[fut], 'path', ''))),
+                                    move_info or _("写入失败")))
                         with _lock:
                             done += 1
                         if done % 5 == 0 or done == total:
@@ -2370,13 +2487,19 @@ class BatchLocationEditDialog:
                                 self._update_results_progress(d / t * 100,
                                                               _("进度: ") + str(d) + "/" + str(total))
                             ))
-                self.app.post_to_ui(lambda s=success, f=failed, mv=moves:
-                                    self._on_loc_batch_done(s, f, mv))
+                self.app.post_to_ui(lambda s=success, f=failed, mv=moves,
+                                    errs=failure_errors:
+                                    self._on_loc_batch_done(s, f, mv, errs))
             except Exception:
                 log_exc()
                 # 异常时不再走 _on_loc_batch_done（moves 可能不完整），只释放锁
                 self.app.post_to_ui(self._release_if_acquired)
             finally:
+                # 本批其它文件全部处理完后，重试恢复写入失败且保留备份的文件
+                try:
+                    retry_pending_restores()
+                except Exception:
+                    log_exc()
                 # 主窗口已销毁导致 post_to_ui 回调不再执行时，兜底释放互斥锁
                 # （_app_closing 为纯 Python 标志，工作线程安全）
                 if self._app_closing():
@@ -2386,7 +2509,7 @@ class BatchLocationEditDialog:
         self.app.register_thread(t)
         t.start()
 
-    def _on_loc_batch_done(self, success, failed, moves=None):
+    def _on_loc_batch_done(self, success, failed, moves=None, errors=None):
         self._update_results_progress(100, _("完成: ") + str(success) + _("成功/") + str(failed) + _("失败"))
         if moves:
             with self.app.lock:
@@ -2423,6 +2546,8 @@ class BatchLocationEditDialog:
                 rw.progress_label.config(text=_("完成: ") + str(success) + _("成功/") + str(failed) + _("失败"))
         except Exception:
             log_exc()
+        if failed and errors:
+            _warn_batch_failures(getattr(self.app, 'root', None), errors)
 
 
 class GpxPointDetails:

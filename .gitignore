@@ -36,6 +36,7 @@ window_config.json
 
 # WorkBuddy 本地工作数据
 .workbuddy/
+.workbuddy-ai/
 
 # Temp archives
 ImageGeoTagger_v*.zip

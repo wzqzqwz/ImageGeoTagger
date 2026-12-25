@@ -22,6 +22,7 @@ import tempfile
 import subprocess
 import json
 import math
+import errno
 import threading
 import atexit
 import time
@@ -54,6 +55,7 @@ from config import (
     PIE_SUPPORTED_EXTENSIONS, EXIFREAD_EXTENSIONS, PIL_UNSUPPORTED_EXTENSIONS,
 )
 from utils.platform_utils import get_startupinfo, get_app_dir
+from utils.app_paths import is_network_path
 
 
 # RAW GPS 写入方式（运行时可切换，默认值来自 config.RAW_XMP_SIDECAR）
@@ -90,10 +92,235 @@ class _PoolExecutionError(Exception):
     """常驻进程池执行层故障（超时/进程退出等），调用方应回退独立进程模式"""
 
 
+class _PoolTimeoutError(_PoolExecutionError):
+    """ExifTool 常驻池执行超时（看门狗已杀进程）
+
+    与普通执行层故障不同：超时说明单文件写入已耗时超过上限（常见于
+    网络盘/慢盘上的 RAW、视频大文件），回退独立进程再跑一遍只会让用户
+    再等一个 timeout 并留下新的 _exiftool_tmp 残留，因此调用方应直接
+    报错并恢复原文件，不再重试。
+    """
+
+
+class BackupError(Exception):
+    """写前备份失败（中止写入）的异常。
+
+    面向用户/结果窗口的异常文案只包含「无法创建写入前备份：<简短原因>」，
+    不拼接目录路径、临时备份文件名和底层 errno（这些细节只写日志）；
+    完整诊断信息保存在 detail 属性，便于日志/排障使用。
+    """
+
+    def __init__(self, user_message, detail=''):
+        super().__init__(user_message)
+        self.detail = detail
+
+
+class WriteTimeoutError(Exception):
+    """ExifTool 写入超时；调用方不得更换容器方法或再次批内重试。"""
+
+    def __init__(self, user_message, detail=''):
+        super().__init__(detail or user_message)
+        self.user_message = user_message
+        self.is_timeout = True
+        self.detail = detail or user_message
+
+
+class RestorePendingError(Exception):
+    """写入失败且原文件自动恢复失败：备份已保留，待本批其它文件处理完后重试恢复。
+
+    面向结果窗口只显示精简提示（不含任何路径/Errno）；完整路径与底层异常
+    保存在属性里并写入 imagegeotagger.log，供延迟恢复与排障使用。
+    """
+
+    def __init__(self, user_message, file_path, backup_path, keep_path='',
+                 detail='', write_error=None, keep_copy_ok=False):
+        super().__init__(user_message)
+        self.file_path = os.fspath(file_path) if file_path else ''
+        self.backup_path = os.fspath(backup_path) if backup_path else ''
+        self.keep_path = os.fspath(keep_path) if keep_path else ''
+        self.detail = detail
+        self.write_error = write_error
+        self.keep_copy_ok = bool(keep_copy_ok)
+        # 标记异常类别：批量处理器据此不对同一文件继续重复写入/重试
+        self.restore_pending = True
+
+
+def _classify_storage_error(exc):
+    """把备份/存储异常归类为使用者能看懂的原因（用于结果区文案）。
+
+    详细异常类型/errno/路径只写 imagegeotagger.log，不展示给最终使用者。
+    """
+    code = getattr(exc, 'errno', None)
+    text = str(exc).lower() if exc is not None else ''
+    if isinstance(exc, PermissionError) or code in (
+            errno.EACCES, errno.EPERM, errno.EROFS):
+        return _("没有写入权限")
+    if code in (errno.ENOSPC, getattr(errno, 'EDQUOT', errno.ENOSPC)) or \
+            'no space' in text or 'disk full' in text:
+        return _("磁盘空间不足")
+    _busy_codes = tuple(getattr(errno, name) for name in (
+        'EBUSY', 'ETXTBSY') if hasattr(errno, name))
+    if code in _busy_codes:
+        return _("文件正被其他程序占用，请关闭后重试")
+    _io_codes = tuple(getattr(errno, name) for name in (
+        'EIO', 'ENXIO', 'ESTALE', 'ETIMEDOUT', 'ENOTCONN',
+        'EHOSTUNREACH', 'ENETUNREACH') if hasattr(errno, name))
+    if code in _io_codes:
+        return _("存储设备或网络盘不可用")
+    if isinstance(exc, (IsADirectoryError, NotADirectoryError,
+                        FileNotFoundError)):
+        return _("备份目录或临时目录不可用")
+    if 'permission' in text or 'operation not permitted' in text:
+        return _("没有写入权限")
+    return _("备份目录或临时目录不可用")
+
+
+def _join_reasons(reasons):
+    """去重后拼接简短原因（保持出现顺序）。"""
+    uniq = []
+    for r in reasons:
+        if r and r not in uniq:
+            uniq.append(r)
+    return _("、").join(uniq)
+
+
+def _attach_user_message(exc, message):
+    """给异常附加面向用户的简短原因（不改动 str(exc)，供内部逻辑/日志使用）。
+
+    内部逻辑（如识别 "renaming temporary"、测试断言底层原因）依赖原始异常文本，
+    结果窗口/状态列则通过 format_write_error 读取 user_message 显示可读原因。
+    """
+    try:
+        exc.user_message = message
+    except Exception:
+        pass
+    return exc
+
+
+# 判定一段文本是否已适合直接展示给用户：不能含绝对路径/Errno/临时文件名，
+# 且必须是本地化（含非 ASCII 字符）的短消息；英文 ExifTool 原文一律走通用提示。
+_ABS_PATH_RE = re.compile(
+    r"(?:^|[\s'\"(（:：])(?:[A-Za-z]:[\\/]|/[^\s'\"）)]+)")
+_RAW_ERROR_MARKERS = (
+    'Errno', '.igt_bak_', '.igt_restore_', '_exiftool_tmp', 'Traceback',
+)
+
+
+def _is_displayable_reason(text):
+    if not text or '\n' in text or '\r' in text:
+        return False
+    if any(m in text for m in _RAW_ERROR_MARKERS):
+        return False
+    if _ABS_PATH_RE.search(text):
+        return False
+    return any(ord(ch) > 127 for ch in text)
+
+
+def _missing_file_reason(file_path=None):
+    """缺失文件的面向用户提示（只带文件名，不带目录）。"""
+    name = ''
+    if file_path:
+        try:
+            name = os.path.basename(os.fspath(file_path))
+        except Exception:
+            name = ''
+    return (_("文件已被移动或删除: ") + name) if name else _("文件不存在")
+
+
+def format_write_error(error, file_path=None):
+    """把写入/重命名异常转换为面向用户的简短原因（不含完整路径与 Errno）。
+
+    - BackupError / RestorePendingError 已是面向用户文案，原样返回；
+    - exif_utils 内已附加 user_message 的异常（ExifTool 原始 stderr、超时等）优先；
+    - 文件缺失/权限/存储类 OSError 按类型与 errno 归类；
+    - 其余已本地化且不含路径的短消息沿用，英文/含路径原文统一为通用提示。
+    完整异常原文由各抛错点/调用方写入 imagegeotagger.log。
+    """
+    if error is None:
+        return ''
+    if isinstance(error, (BackupError, RestorePendingError)):
+        return str(error)
+    user_msg = getattr(error, 'user_message', None)
+    if user_msg:
+        return user_msg
+    if isinstance(error, FileNotFoundError):
+        return _missing_file_reason(file_path)
+    if isinstance(error, PermissionError):
+        return _("没有写入权限")
+    if isinstance(error, OSError):
+        reason = _classify_storage_error(error)
+        # 目录类默认原因不适用于普通写入失败：退回通用提示，避免误导为“备份目录”
+        if reason == _("备份目录或临时目录不可用"):
+            return _("写入失败（详情见日志）")
+        return reason
+    text = (str(error) or '').strip()
+    if _is_displayable_reason(text):
+        return text
+    return _("写入失败（详情见日志）")
+
+
+def _timeout_user_message(timeout):
+    """写入超时的面向用户提示（不含路径；完整路径只写日志）。"""
+    return (_("ExifTool 写入超时") + f"（{timeout} " + _("秒") + "） - "
+            + _("文件过大或存储/网络盘速度过慢"))
+
+
+def _make_write_timeout_error(timeout, file_path):
+    """构造带专用类型的超时异常，完整路径只放 detail/str 供日志使用。"""
+    user_message = _timeout_user_message(timeout)
+    detail = (_("ExifTool 写入超时") + f"（{timeout} " + _("秒") + "）: "
+              + str(file_path) + " - " + _("文件过大或存储/网络盘速度过慢"))
+    return WriteTimeoutError(user_message, detail)
+
+
+def _classified_exiftool_error(raw_text, file_path=None):
+    """把 ExifTool 原始 stderr 包装为异常：str 保留原文，user_message 为可读原因。
+
+    保留 str(exc) 原文是为了让 _run_exiftool_impl 继续识别
+    "renaming temporary" 等关键字并执行 tmp 内容挽救；结果窗口通过
+    format_write_error 只显示 user_message，完整原文写入日志。
+    """
+    raw = (raw_text or '').strip()[:500]
+    low = raw.lower()
+    if ('no such file or directory' in low or 'file not found' in low
+            or "doesn't exist" in low or "not found or can't be read" in low):
+        msg = _missing_file_reason(file_path)
+    elif ('permission denied' in low or 'error creating file' in low
+          or 'error opening file' in low or 'access is denied' in low
+          or 'operation not permitted' in low or 'read-only' in low
+          or 'read only' in low or 'error writing' in low):
+        msg = _("没有写入权限")
+    elif ('no space left' in low or 'disk quota' in low
+          or 'disk full' in low):
+        msg = _("磁盘空间不足")
+    elif ('resource busy' in low or 'in use' in low
+          or 'sharing violation' in low or 'being used by another' in low):
+        msg = _("文件正被其他程序占用，请关闭后重试")
+    else:
+        msg = _("写入失败（详情见日志）")
+    try:
+        log_warning(f"ExifTool 写入失败: {file_path} - {raw}")
+    except Exception:
+        pass
+    return _attach_user_message(Exception(raw), msg)
+
+
+# 网络盘上大文件整文件重写的并发上限：每次写入都要先完整复制原文件做备份，
+# 再让 ExifTool 整文件重写。网络盘（SMB/NAS/NFS）上同时十几路 30MB 级读写
+# 会把带宽打满，导致备份复制超时失败（"无法创建写入前备份"）、ExifTool 写
+# 超时（进程被杀留下 _exiftool_tmp）等连锁失败。仅对「网络盘 + 超过阈值」
+# 的文件限流；本地盘（SSD/HDD/APFS）保持原有并发，不受此限制。
+BIG_WRITE_THRESHOLD_BYTES = 8 * 1024 * 1024
+BIG_WRITE_MAX_CONCURRENT = 3
+_big_write_semaphore = threading.BoundedSemaphore(BIG_WRITE_MAX_CONCURRENT)
+
+
 # per-file 写锁：日期页/地理页/编辑对话框的任务可能并发写同一文件
 # （ExifTool 同名 tmp 文件互删、备份互相覆盖），按绝对路径串行化。
 _file_locks_guard = threading.Lock()
-_file_locks = {}
+# 仅保存弱引用：持锁或等待中的调用方持有强引用，并发互斥不受影响；
+# 文件处理完成后条目可被回收，避免大批量不同路径永久累积锁对象。
+_file_locks = weakref.WeakValueDictionary()
 
 
 def _per_file_lock(file_path):
@@ -148,6 +375,9 @@ class _StayOpenWorker:
         self.code_page = code_page
         self.lock = threading.Lock()
         self.dead = False
+        # 本次命令是否因看门狗超时被终止：run() 的 OSError/BrokenPipe 分支
+        # 据此避免把超时误判为普通进程故障而重启重放命令
+        self._timeout_hit = False
         self._stderr_lines = deque()
         # stderr 行由守护线程 append、命令线程 list() 读取，需要同一把锁，
         # 否则迭代/长度读取与 append 并发会抛 RuntimeError（deque mutated）
@@ -215,10 +445,17 @@ class _StayOpenWorker:
     def _restart(self):
         self._kill()
         self.dead = False
+        self._timeout_hit = False
         with self._stderr_lock:
             self._stderr_lines.clear()
             self._stderr_trimmed = 0
         self._start()
+
+    @staticmethod
+    def _timeout_error(timeout):
+        """构造超时异常（统一文案，供 EOF / ValueError / OSError 路径复用）"""
+        return _PoolTimeoutError(
+            _("ExifTool 写入超时") + f"（{timeout} " + _("秒") + "）")
 
     # ---------- 命令执行 ----------
     def _run_command(self, args, enc, timeout):
@@ -227,8 +464,18 @@ class _StayOpenWorker:
         proc = self.proc
         if proc is None:
             raise _PoolExecutionError(_("ExifTool 常驻进程不存在"))
-        # 超时看门狗：readline 是阻塞调用，超时只能靠杀进程解除
-        watchdog = threading.Timer(timeout, self._kill, args=(proc,))
+        self._timeout_hit = False
+        # 超时看门狗：readline 是阻塞调用，超时只能靠杀进程解除。
+        # 单独记录超时标志：杀进程后读管道只会看到 EOF/ValueError/OSError，
+        # 需要靠该标志把失败归类为「超时」并给用户明确提示，而不是误报
+        # 成进程意外退出后再次重试撞上残留 tmp。
+        timed_out = threading.Event()
+
+        def _on_timeout():
+            timed_out.set()
+            self._kill(proc)
+
+        watchdog = threading.Timer(timeout, _on_timeout)
         watchdog.daemon = True
         watchdog.start()
         try:
@@ -245,6 +492,9 @@ class _StayOpenWorker:
             while True:
                 line = proc.stdout.readline()
                 if not line:
+                    if timed_out.is_set():
+                        self._timeout_hit = True
+                        raise self._timeout_error(timeout)
                     raise _PoolExecutionError(_("ExifTool 常驻进程意外退出"))
                 text = line.decode(enc, errors='replace')
                 # 只有独占一行的 {ready} 才是命令结束标记：元数据值里可能
@@ -275,10 +525,14 @@ class _StayOpenWorker:
             return ''.join(out_parts), stderr_text
         except _PoolExecutionError:
             raise
-        except (ValueError, AttributeError) as e:
+        except (ValueError, AttributeError, OSError) as e:
             # 超时看门狗调用的 _kill 会关闭管道并把 self.proc 置 None：
-            # 对已关闭流读写抛 ValueError，统一转为执行层故障，交由
-            # run() 重启重试或调用方回退独立进程模式
+            # 对已关闭流读写可能抛 ValueError，也可能抛 OSError/BrokenPipeError
+            # （如 EBADF/EIO），统一按超时标志归类为 _PoolTimeoutError，
+            # 避免 run() 的 OSError 分支把超时误当普通故障重试一次。
+            if timed_out.is_set():
+                self._timeout_hit = True
+                raise self._timeout_error(timeout) from e
             raise _PoolExecutionError(_("ExifTool 常驻进程已关闭")) from e
         finally:
             watchdog.cancel()
@@ -314,11 +568,21 @@ class _StayOpenWorker:
                     if self.dead or self.proc is None or self.proc.poll() is not None:
                         self._restart()
                     return self._run_command(args, enc, timeout)
+                except _PoolTimeoutError:
+                    # 超时不重试：再跑一遍只会在同一文件上撞到刚被杀进程
+                    # 留下的 <file>_exiftool_tmp，报出与根因无关的
+                    # "Temporary file already exists"
+                    self.dead = True
+                    raise
                 except _PoolExecutionError:
                     self.dead = True
                     continue
                 except (BrokenPipeError, OSError, UnicodeError) as e:
                     self.dead = True
+                    # 兜底：即使异常从 _run_command 的 OSError 捕获之外逸出
+                    # （如重启过程），只要本次命令已因超时被杀，也绝不重试
+                    if getattr(self, '_timeout_hit', False):
+                        raise self._timeout_error(timeout) from e
                     if attempt == 0:
                         continue
                     raise _PoolExecutionError(str(e)) from e
@@ -1258,35 +1522,62 @@ def _sync_jpeg_xmp_gps(file_path, lat, lon, alt):
         else:
             args += ['-XMP:GPSAltitude=', '-XMP:GPSAltitudeRef=']
         _run_exiftool(args, file_path, strict=True)
+    except RestorePendingError:
+        raise
     except Exception:
         log_exc()
+
+
+# 日期更新时需同步的既有 XMP 日期标签（ExifTool 默认组前缀键名）。
+# 只同步文件里本来就有的标签，不给无 XMP 的文件新增 XMP 段；
+# XMP:DateTime 对应 XMP-tiff:DateTime（-DateTime 在部分容器的映射）。
+_XMP_DATE_SYNC_TAGS = (
+    'XMP:CreateDate',
+    'XMP:ModifyDate',
+    'XMP:DateTimeOriginal',
+    'XMP:DateTimeDigitized',
+    'XMP:DateCreated',
+    'XMP:DateTime',
+)
+
+
+def _collect_xmp_date_sync_args(file_path, date_str):
+    """探测文件已存在的 XMP 日期标签，返回对应的 -XMP:xxx=... 参数列表。
+
+    普通 JPEG 先用 jpeg_has_xmp 快速判断，无 XMP 时不启动 ExifTool；
+    其它格式/含 XMP 的 JPEG 经常驻池只读探测一次（失败返回 [] 不抛出，
+    调用方按无 XMP 处理，不阻断已成功的日期写入主流程）。
+    """
+    try:
+        ext = os.path.splitext(os.fspath(file_path))[1].lower()
+        if ext in PIE_SUPPORTED_EXTENSIONS and not jpeg_has_xmp(file_path):
+            return []
+        md_list = _run_exiftool_json([file_path])
+        if not md_list:
+            return []
+        md = md_list[0]
+        if not isinstance(md, dict) or 'Error' in md:
+            return []
+        return [f'-{key}={date_str}'
+                for key in _XMP_DATE_SYNC_TAGS if key in md]
+    except Exception:
+        log_exc()
+        return []
 
 
 def _sync_jpeg_xmp_date(file_path, date_str):
     """piexif 更新 JPEG EXIF 日期后，同步文件中既有 XMP 日期标签
 
     仅在 JPEG 含 XMP 段且探测到相应 XMP 日期键时更新，避免 XMP 残留旧日期。
+    覆盖 XMP:DateTime（XMP-tiff:DateTime）在内的全部候选日期标签。
     """
-    if not jpeg_has_xmp(file_path):
+    args = _collect_xmp_date_sync_args(file_path, date_str)
+    if not args:
         return
     try:
-        md_list = _run_exiftool_json([file_path])
-        if not md_list:
-            return
-        md = md_list[0]
-        if 'Error' in md:
-            return
-        date_mapping = (
-            ('XMP:CreateDate', f'-XMP:CreateDate={date_str}'),
-            ('XMP:DateCreated', f'-XMP:DateCreated={date_str}'),
-            ('XMP:DateTimeOriginal', f'-XMP:DateTimeOriginal={date_str}'),
-            ('XMP:DateTimeDigitized', f'-XMP:DateTimeDigitized={date_str}'),
-            ('XMP:ModifyDate', f'-XMP:ModifyDate={date_str}'),
-        )
-        args = [arg for key, arg in date_mapping if key in md]
-        if not args:
-            return
         _run_exiftool(args, file_path, strict=True)
+    except RestorePendingError:
+        raise
     except Exception:
         log_exc()
 
@@ -1404,6 +1695,12 @@ def _safe_remove(path):
     处理流程，因此这里统一捕获 Exception 并告警，由用户择机手动清理。
     """
     try:
+        if cleanup_utils.is_protected_backup_path(path):
+            log_warning(f"备份处于延迟恢复保护中，暂不删除: {path}")
+            return
+    except Exception:
+        log_exc()
+    try:
         os.remove(path)
     except FileNotFoundError:
         pass
@@ -1425,10 +1722,14 @@ def _clear_stale_exiftool_tmp(stale_tmp):
     卷等环境 unlink 可能被拒（Operation not permitted）而 rename 可用，
     此时把残留 tmp 改名到同目录隐藏文件让位，避免整次写入失败；改名后的
     残留不阻塞后续写入，仅占空间，可由用户手动清理。
+
+    Returns:
+        bool: 清理成功（原路径已不存在）返回 True；删除/改名都失败、残留
+        仍占着目标名时返回 False（调用方应中止写入并给出明确提示）。
     """
     _safe_remove(stale_tmp)
     if not os.path.exists(stale_tmp):
-        return
+        return True
     stale_dir = os.path.dirname(os.path.abspath(stale_tmp))
     moved = os.path.join(
         stale_dir, f".igt_stale_tmp_{time.time_ns()}_tmp")
@@ -1439,6 +1740,17 @@ def _clear_stale_exiftool_tmp(stale_tmp):
         log_warning(f"残留临时文件删除失败，已改名让位（可手动清理）: {stale_tmp} -> {moved}")
     except Exception as e:
         log_warning(f"残留临时文件清理失败（可手动清理）: {stale_tmp} - {e}")
+    return not os.path.exists(stale_tmp)
+
+
+def _stale_tmp_blocked_message(stale_tmp):
+    """残留 tmp 无法删除/改名让位时的错误文案。
+
+    保留英文关键词 "Temporary file already exists"：便于对照 ExifTool 文档
+    与历史日志检索，同时附上本地化说明与需要手动删除的文件路径。
+    """
+    return (_("无法清理上次残留的临时文件（Temporary file already exists），"
+              "已中止写入，请手动删除该文件后重试: ") + str(stale_tmp))
 
 
 def _restore_from_backup(backup_path, file_path, consume_backup=False):
@@ -1471,6 +1783,202 @@ def _restore_from_backup(backup_path, file_path, consume_backup=False):
     except Exception:
         _safe_remove(tmp_path)
         raise
+
+
+# ---------------------------------------------------------------------------
+# 恢复失败待重试队列
+#
+# 写入失败且用备份恢复原文件也失败时，原始备份是唯一完整原始副本：
+#   1. 立即登记保护（cleanup_utils.protect_backup_path），调用方 finally、
+#      清理线程在恢复完成前都不能删除/截断它；
+#   2. 尝试再复制一份 <原文件>.igt_backup_<时间戳> 到原文件同目录；即使
+#      复制失败（目录不可写/被锁等），原始备份也保留在登记路径；
+#   3. 记入待恢复队列，本批其它文件全部处理完后调用
+#      retry_pending_restores() 统一重试恢复；成功即清理备份，失败则继续
+#      保留备份与记录，供后续批次再次尝试。
+# ---------------------------------------------------------------------------
+_PENDING_RESTORE_LOCK = threading.Lock()
+_PENDING_RESTORES = {}  # key: realpath(file_path) -> record dict
+
+
+def _restore_key(file_path):
+    try:
+        return os.path.realpath(os.path.abspath(os.fspath(file_path)))
+    except Exception:
+        return os.path.abspath(os.fspath(file_path))
+
+
+def _register_pending_restore(file_path, backup_path, keep_path='',
+                              orig_times=None, orig_size=None):
+    """登记待延迟恢复的文件与保留备份，并保护备份不被删除/截断。"""
+    key = _restore_key(file_path)
+    file_abs = os.path.abspath(os.fspath(file_path))
+    backup_abs = os.path.abspath(os.fspath(backup_path)) if backup_path else ''
+    keep_abs = os.path.abspath(os.fspath(keep_path)) if keep_path else ''
+    record = {
+        'file_path': file_abs,
+        'backup_path': backup_abs,
+        'keep_path': keep_abs,
+        'orig_times': orig_times,
+        'orig_size': orig_size,
+    }
+    with _PENDING_RESTORE_LOCK:
+        _PENDING_RESTORES[key] = record
+    for p in (backup_abs, keep_abs):
+        if p:
+            try:
+                cleanup_utils.protect_backup_path(p)
+            except Exception:
+                log_exc()
+    return record
+
+
+def _drop_pending_restore(key):
+    """移除一条待恢复记录并解除其备份保护（不删除文件）。"""
+    with _PENDING_RESTORE_LOCK:
+        record = _PENDING_RESTORES.pop(key, None)
+    if record:
+        for p in (record.get('backup_path'), record.get('keep_path')):
+            if p:
+                try:
+                    cleanup_utils.unprotect_backup_path(p)
+                except Exception:
+                    log_exc()
+    return record
+
+
+def has_pending_restore(file_path):
+    """该文件是否在等待延迟重试恢复（存在则本批不应再对其重复写入）。"""
+    if not file_path:
+        return False
+    try:
+        key = _restore_key(file_path)
+    except Exception:
+        return False
+    with _PENDING_RESTORE_LOCK:
+        return key in _PENDING_RESTORES
+
+
+def pending_restore_count():
+    with _PENDING_RESTORE_LOCK:
+        return len(_PENDING_RESTORES)
+
+
+def clear_pending_restores():
+    """清空待恢复队列并解除全部保护（仅用于测试隔离/重置）。"""
+    with _PENDING_RESTORE_LOCK:
+        records = list(_PENDING_RESTORES.values())
+        _PENDING_RESTORES.clear()
+    for rec in records:
+        for p in (rec.get('backup_path'), rec.get('keep_path')):
+            if p:
+                try:
+                    cleanup_utils.unprotect_backup_path(p)
+                except Exception:
+                    log_exc()
+
+
+def _emit_restore_message(log_callback, message):
+    if not log_callback:
+        return
+    try:
+        log_callback(message)
+    except Exception:
+        log_exc()
+
+
+def retry_pending_restores(log_callback=None):
+    """在本批其它文件全部处理完后，再次尝试用保留的备份恢复失败文件。
+
+    每个待恢复文件只尝试一次；成功则恢复文件内容与原始时间戳，并清理
+    原始备份与保留副本；失败则继续保留备份与记录（受保护，后续批次可再试）。
+    完整路径与异常细节写入 imagegeotagger.log；log_callback 只收到面向
+    使用者的精简消息（仅文件名）。
+
+    Returns:
+        tuple[int, int]: (本次成功恢复数, 仍待恢复数)
+    """
+    with _PENDING_RESTORE_LOCK:
+        snapshot = [(k, dict(v)) for k, v in _PENDING_RESTORES.items()]
+    if not snapshot:
+        return 0, 0
+    restored = 0
+    for key, rec in snapshot:
+        file_path = rec['file_path']
+        backup_path = rec.get('backup_path') or ''
+        keep_path = rec.get('keep_path') or ''
+        orig_times = rec.get('orig_times')
+        orig_size = rec.get('orig_size')
+        base_name = os.path.basename(file_path)
+
+        # 从可用备份里选择完整的一份（优先原始备份，其次保留副本）
+        source = None
+        seen = set()
+        for p in (backup_path, keep_path):
+            if not p or p in seen:
+                continue
+            seen.add(p)
+            if not os.path.exists(p):
+                continue
+            if orig_size is not None:
+                try:
+                    if os.path.getsize(p) != orig_size:
+                        log_warning(
+                            f"延迟恢复跳过不完整备份: {file_path} - {p}")
+                        continue
+                except OSError as e:
+                    log_warning(
+                        f"延迟恢复读取备份大小失败: {file_path} - {p} - {e}")
+                    continue
+            source = p
+            break
+        if not source:
+            has_any_backup = any(p and os.path.exists(p)
+                                 for p in (backup_path, keep_path))
+            log_warning(
+                f"延迟恢复失败（未找到完整备份，已放弃自动恢复）: "
+                f"{file_path} - 原始备份: {backup_path or keep_path}")
+            _drop_pending_restore(key)
+            if has_any_backup:
+                _emit_restore_message(
+                    log_callback,
+                    _("自动重试恢复原文件仍失败，已保留备份: ") + base_name)
+            continue
+
+        try:
+            _restore_from_backup(source, file_path, consume_backup=True)
+            if orig_size is not None and os.path.exists(file_path) and \
+                    os.path.getsize(file_path) != orig_size:
+                raise IOError(_("恢复文件大小与备份不一致"))
+            if orig_times is not None:
+                try:
+                    _restore_times(file_path, *orig_times)
+                except Exception as e:
+                    log_warning(
+                        f"延迟恢复成功但时间戳恢复失败: {file_path} - "
+                        f"{type(e).__name__}: {e}")
+            # 内容已恢复：清理原始备份/保留副本并解除保护
+            _drop_pending_restore(key)
+            for p in (backup_path, keep_path):
+                if p and os.path.exists(p) and \
+                        os.path.abspath(p) != os.path.abspath(file_path):
+                    _safe_remove(p)
+            restored += 1
+            log_warning(f"延迟恢复原文件成功: {file_path} <- {source}")
+            _emit_restore_message(
+                log_callback, _("已从备份恢复原文件: ") + base_name)
+        except Exception as e:
+            log_warning(
+                f"延迟恢复原文件失败（备份继续保留）: {file_path} - "
+                f"备份: {source} - {type(e).__name__}: {e}")
+            log_exc()
+            _emit_restore_message(
+                log_callback,
+                _("自动重试恢复原文件仍失败，已保留备份: ") + base_name)
+
+    with _PENDING_RESTORE_LOCK:
+        remaining = len(_PENDING_RESTORES)
+    return restored, remaining
 
 
 # 正在写入（_run_exiftool 执行中）的文件绝对路径集合：
@@ -1509,6 +2017,30 @@ def run_if_inactive(base_path, action):
 
 def _run_exiftool(args, file_path, strict=False, external_backup=None,
                   overwrite_in_place=False):
+    """执行 ExifTool 写入（网络盘大文件并发限流 + 活跃写入标记）。
+
+    仅当「文件位于网络盘（SMB/NFS/映射网络驱动器等）且大于
+    BIG_WRITE_THRESHOLD_BYTES」时，备份+重写整段受 _big_write_semaphore
+    限流（默认最多 3 个并发）：网络盘上同时几十路整文件读写会把带宽打满，
+    导致备份失败/写入超时等连锁失败。本地盘文件与小于阈值的小文件不受
+    限流影响，保持原有并发。
+    """
+    try:
+        is_big = os.path.getsize(file_path) >= BIG_WRITE_THRESHOLD_BYTES
+    except OSError:
+        is_big = False
+    if is_big and is_network_path(file_path):
+        with _big_write_semaphore:
+            return _run_exiftool_guarded(
+                args, file_path, strict=strict, external_backup=external_backup,
+                overwrite_in_place=overwrite_in_place)
+    return _run_exiftool_guarded(
+        args, file_path, strict=strict, external_backup=external_backup,
+        overwrite_in_place=overwrite_in_place)
+
+
+def _run_exiftool_guarded(args, file_path, strict=False, external_backup=None,
+                          overwrite_in_place=False):
     """标记文件为活跃写入后执行 ExifTool 写入（并发清理的互斥保护）。"""
     try:
         abs_path = os.path.abspath(os.fspath(file_path))
@@ -1540,11 +2072,19 @@ def _run_exiftool_impl(args, file_path, strict=False, external_backup=None,
     执行路径：优先使用常驻进程池（-stay_open，省去每文件 perl 进程启动），
     池执行层故障时自动回退到独立进程模式；两条路径的写入安全性一致。
 
-    写前备份：覆盖写入前先把原文件完整复制到程序本地备份缓存目录
-    （~/.imagegeotagger/backups，目录不可用时回退系统临时目录），写入成功后
+    写前备份：覆盖写入前先把原文件完整复制到备份缓存目录
+    （默认「程序所在目录/backups」，不可写时回退程序数据目录/backups，
+    再回退系统临时目录，最后兜底源文件同目录），写入成功后
     删除备份，任何异常路径（ExifTool 失败/被中断/严格校验不通过）都会自动
-    用备份恢复原文件。多方法串行写入（视频/音频多个容器逐个尝试）时传入
-    external_backup 只备份一次，避免每个方法都对大文件重复整文件复制。
+    用备份恢复原文件。全部候选目录都不可写时抛出 BackupError，异常消息
+    只保留面向使用者的简短原因（如「无法创建写入前备份：没有写入权限」），
+    完整目录、临时文件名与 Errno 仅写入日志（exc.detail 供排障日志使用）。
+    写入失败且自动恢复也失败时：原始备份登记保护并保留（即使 .igt_backup_*
+    保留副本复制失败也不删除原始备份），抛出 RestorePendingError 并登记
+    待恢复队列，批量结束时由 retry_pending_restores() 重试恢复。
+    多方法串行写入（视频/音频多个容器逐个尝试）时传入
+    external_backup 只备份一次，避免每个方法都对大文件重复整文件复制；
+    遇 RestorePendingError 立即停止后续方法并保留共享备份。
 
     Args:
         args: ExifTool 参数列表
@@ -1562,19 +2102,23 @@ def _run_exiftool_impl(args, file_path, strict=False, external_backup=None,
     if not available:
         raise Exception(_("ExifTool 不可用，无法处理此文件"))
 
-    # ---- 写前备份：保证失败时能恢复原始文件 ----
-    owns_backup = external_backup is None
-    backup_path = external_backup if not owns_backup else (
-        _make_backup(file_path) if os.path.isfile(file_path) else None)
-
     # 清理上次异常退出残留的 ExifTool 临时文件（<name>_exiftool_tmp）。
     # ExifTool 使用 -overwrite_original 写盘时若检测到同名 tmp 已存在会拒绝写入
     # 并报 "Temporary file already exists"；程序内同一文件写入是串行的，
     # 残留只能来自被强杀/崩溃的旧进程，删除后可继续正常写入。
+    # 必须放在 _make_backup 之前：清理不掉时直接中止并给出明确提示，
+    # 避免先花几十秒复制整份 RAW 备份、再由 ExifTool 报一句英文错误。
     if os.path.isfile(file_path):
         stale_tmp = f"{file_path}_exiftool_tmp"
-        if os.path.exists(stale_tmp):
-            _clear_stale_exiftool_tmp(stale_tmp)
+        if (os.path.exists(stale_tmp)
+                and not _clear_stale_exiftool_tmp(stale_tmp)):
+            msg = _stale_tmp_blocked_message(stale_tmp)
+            raise _attach_user_message(Exception(msg), msg)
+
+    # ---- 写前备份：保证失败时能恢复原始文件 ----
+    owns_backup = external_backup is None
+    backup_path = external_backup if not owns_backup else (
+        _make_backup(file_path) if os.path.isfile(file_path) else None)
 
     restore_ok = False
     # 记录原始访问/修改/创建时间：ExifTool -P 只保留修改时间，创建时间在
@@ -1623,12 +2167,16 @@ def _run_exiftool_impl(args, file_path, strict=False, external_backup=None,
         # 原文件（常见于容器不支持该标签 / 只读校验失败），跳过整文件恢复，
         # 避免 1GB 级视频在多个方法依次失败时被反复整文件复制。
         restore_ok = False
+        restore_err = None
+        backup_valid = False
         file_touched = (orig_sig is None
                         or _file_state_sig(file_path) != orig_sig)
-        if backup_path and os.path.exists(backup_path):
+        backup_exists = bool(backup_path and os.path.exists(backup_path))
+        if backup_exists:
             if not file_touched:
                 # 原文件未被改动，本已完好；标记为已恢复以便清理本次备份
                 restore_ok = True
+                backup_valid = True
             else:
                 try:
                     # 0 字节/截断的备份（如复制被中断）覆盖回去会毁掉当前文件；
@@ -1636,26 +2184,59 @@ def _run_exiftool_impl(args, file_path, strict=False, external_backup=None,
                     if orig_size is not None and \
                             os.path.getsize(backup_path) != orig_size:
                         raise IOError(_("备份文件不完整，跳过恢复以保护当前文件"))
+                    backup_valid = True
                     # 原子恢复（避免 copy2 直接覆盖原文件造成截断窗口）；
                     # 本次独享的备份可直接 rename 消费，共享备份保持原样
                     _restore_from_backup(backup_path, file_path,
                                          consume_backup=owns_backup)
                     _set_creation_time(file_path, orig_crtime)
                     restore_ok = True
-                except Exception:
+                    backup_valid = True
+                except Exception as restore_exc:
+                    restore_err = restore_exc
                     log_exc()
-        # 恢复失败时绝不删除备份：备份是此时唯一的原始副本，删了会永久丢失数据。
-        # 将其复制为 原文件名.igt_backup_<时间戳> 保留在原文件同目录，
-        # 并在异常信息中附上备份路径，便于用户手动找回。
-        if backup_path and os.path.exists(backup_path) and not restore_ok:
+        # 恢复失败时绝不删除备份：备份是此时唯一的原始副本。
+        # 1) 尝试复制为 原文件名.igt_backup_<时间戳> 保留在原文件同目录；
+        #    即使复制失败（目录不可写/被锁定等），也保留原始备份路径；
+        # 2) 原始备份登记保护（调用方 finally / 清理线程均不得删除/截断）；
+        # 3) 登记待延迟恢复队列，本批其它文件处理完后重试恢复。
+        if backup_exists and not restore_ok:
+            if not backup_valid:
+                # 备份残缺（大小与原始文件不一致/读取失败）：不能用它当作
+                # 原始副本恢复，跳过延迟重试，直接抛出原始写入错误
+                log_warning(
+                    f"原文件恢复失败且备份不完整，跳过覆盖以保护当前文件: "
+                    f"{file_path} - 备份: {backup_path} - "
+                    f"{type(restore_err).__name__ if restore_err else 'Unknown'}: "
+                    f"{restore_err}")
+                raise
             keep_name = f"{file_path}.igt_backup_{_now_str()}"
+            keep_ok = False
             try:
                 shutil.copy2(backup_path, keep_name)
-                raise Exception(
-                    _("写入失败且原文件恢复失败，已保留备份: ") + keep_name)
-            except Exception:
-                log_exc()
-                raise
+                keep_ok = True
+            except Exception as keep_exc:
+                log_warning(
+                    f"保留恢复副本失败（原始备份继续保留）: {file_path} - "
+                    f"{keep_name} - {type(keep_exc).__name__}: {keep_exc}")
+            _register_pending_restore(
+                file_path=file_path, backup_path=backup_path,
+                keep_path=keep_name if keep_ok else '',
+                orig_times=orig_times, orig_size=orig_size)
+            write_desc = f"{type(write_err).__name__}: {write_err}"
+            restore_desc = (f"{type(restore_err).__name__}: {restore_err}"
+                            if restore_err is not None else '未知错误')
+            log_warning(
+                f"写入失败且原文件恢复失败，已保留备份待本批结束后重试恢复: "
+                f"{file_path} - 写入错误: {write_desc}；恢复错误: {restore_desc}；"
+                f"原始备份: {backup_path}；保留副本: "
+                f"{keep_name if keep_ok else '复制失败（继续保留原始备份）'}")
+            raise RestorePendingError(
+                _("无法恢复原文件，已保留备份，将在其它文件处理完成后自动重试恢复"),
+                file_path=file_path, backup_path=backup_path,
+                keep_path=keep_name if keep_ok else '',
+                detail=f"写入错误: {write_desc}；恢复错误: {restore_desc}",
+                write_error=write_err, keep_copy_ok=keep_ok)
         raise
     finally:
         # 内容已成功写入（含 tmp 挽救）或已由备份还原：统一恢复文件时间戳，
@@ -1694,10 +2275,15 @@ def _backup_name_parts(file_path):
 
 
 def _make_backup(file_path):
-    """写前备份：优先放到程序本地缓存目录（~/.imagegeotagger/backups），
-    避免把 .igt_bak_* 隐藏文件写进用户的照片目录；缓存目录不可用时回退
-    系统临时目录。本地读+本地写比原来「从网络盘读再写回同一网络盘」更快，
-    且删除失败也不会在照片文件夹里留下残留（缓存由启动清理回收）。
+    """写前备份：依次尝试程序目录/数据目录备份缓存、系统临时目录、
+    源文件同目录，确保任一处可写时写入仍能继续。
+
+    默认优先放到程序所在目录/backups（用户可见，便于确认备份位置），
+    避免把 .igt_bak_* 隐藏文件写进照片目录；该目录不可写时回退程序数据
+    目录/backups（~/.imagegeotagger/backups），仍不可用再回退系统临时目录。
+    当以上位置全部不可写（如 macOS 权限/沙箱限制、只读卷、磁盘满）时，
+    最后尝试把备份放到源文件同目录（成功写完即删除；仅异常中断时可能
+    短暂残留，由目录清理回收），避免所有文件在备份阶段直接失败。
 
     备份文件名形如
       .igt_bak_<时间戳>_<原文件名>_<随机8位>.<扩展名>
@@ -1707,17 +2293,42 @@ def _make_backup(file_path):
 
     复制完成后校验备份大小与源文件一致——进程被杀/磁盘满/权限拦截
     可能留下 0 字节或截断的备份，用它恢复会毁掉原文件。
+
+    失败时每个候选目录的真实原因（目录路径/异常类型/errno/网络盘错误等）
+    逐条写 log_warning（imagegeotagger.log），异常本身只携带精简的
+    「无法创建写入前备份：<原因类别>」供结果窗口展示；完整细节放在
+    BackupError.detail 中便于排障。
     """
     file_path = os.fspath(file_path)
     root, ext = _backup_name_parts(file_path)
     stamp = time.strftime('%Y%m%d-%H%M%S')
     prefix = f'.igt_bak_{stamp}_{root}_'
-    src_size = os.path.getsize(file_path)
-    tried = []
-    for d in (_backup_cache_dir(), None):  # None = 系统临时目录
+    try:
+        src_size = os.path.getsize(file_path)
+    except OSError as e:
+        log_warning(f"写前备份失败：无法读取源文件大小: {file_path} - {e}")
+        raise BackupError(
+            _("无法创建写入前备份：") + _("源文件不存在或无法读取"),
+            detail=f"{type(e).__name__}: {e}")
+    source_dir = os.path.dirname(os.path.abspath(file_path))
+    # 候选顺序：配置的备份缓存（程序目录/数据目录或环境变量）→ 系统临时目录
+    # → 源文件同目录（最后兜底；None 表示系统临时目录，避免与源目录重复）
+    candidates = [_backup_cache_dir(), None, source_dir]
+    attempts = []  # [(label, exc)]
+    tried_dirs = set()
+    for d in candidates:
+        label = d if d else tempfile.gettempdir()
+        try:
+            key = os.path.realpath(label)
+        except Exception:
+            key = label
+        if key in tried_dirs:
+            continue
+        tried_dirs.add(key)
         backup_path = None
         try:
-            fd, backup_path = tempfile.mkstemp(prefix=prefix, suffix=ext, dir=d)
+            fd, backup_path = tempfile.mkstemp(prefix=prefix, suffix=ext,
+                                               dir=d)
             os.close(fd)
             shutil.copy2(file_path, backup_path)
             if os.path.getsize(backup_path) != src_size:
@@ -1730,13 +2341,103 @@ def _make_backup(file_path):
             # 仅在备份完整可用后登记台账，复制失败不留下无效条目
             cleanup_utils.record_backup(backup_path, file_path)
             return backup_path
-        except Exception:
+        except Exception as e:
             if backup_path:
                 _safe_remove(backup_path)
-            tried.append(str(d or _("系统临时目录")))
+            attempts.append((label, e))
+            log_warning(
+                f"写前备份尝试失败（目录: {label}）: {file_path} - "
+                f"{type(e).__name__}: {e}")
             continue
-    # 备份失败（如磁盘满/权限）时中止写入，避免无备份覆盖原文件
-    raise Exception(_("无法创建原文件备份，已中止写入: ") + str(file_path))
+    # 备份失败（如权限/磁盘满/网络盘读取失败）时中止写入，避免无备份覆盖原文件。
+    # 完整诊断信息（路径/errno/临时文件名）只写日志；异常给用户看精简原因。
+    detail = "；".join(
+        f"{label}: {type(e).__name__}: {e}" for label, e in attempts)
+    log_warning(f"写前备份失败（已尝试全部候选目录）: {file_path} - {detail}")
+    short = _join_reasons([_classify_storage_error(e) for _, e in attempts])
+    if not short:
+        short = _("备份目录或临时目录不可用")
+    raise BackupError(_("无法创建写入前备份：") + short, detail=detail)
+
+
+def preflight_backup_writability(file_paths):
+    """批量写入前一次性检查写前备份位置是否可用。
+
+    按实际写入的候选顺序探测：备份缓存（环境变量 或 程序目录/backups、
+    数据目录/backups）→ 系统临时目录 → 各源文件所在目录（最后兜底）。
+    任一位置可写即返回 (True, '')；全部不可写时返回
+    (False, 简明提示文案)，并逐目录把真实异常写入日志，供界面只提示一次，
+    避免批量处理逐个文件重试刷屏。
+
+    Args:
+        file_paths: 待处理文件路径列表（用于提取源文件目录候选）。
+
+    Returns:
+        tuple[bool, str]: (是否可用, 全部不可用时的用户提示)
+    """
+    cache_dirs = cleanup_utils.backup_cache_probe_dirs()
+    attempts = []  # [(label, exc)]
+    for d in cache_dirs:
+        ok, err = cleanup_utils.probe_writable_dir(d)
+        if ok:
+            return True, ''
+        attempts.append((d, err))
+    # 系统临时目录（与 _make_backup 的 None 候选一致）
+    tmp_dir = tempfile.gettempdir()
+    seen = set()
+    for d in cache_dirs:
+        try:
+            seen.add(os.path.realpath(d))
+        except Exception:
+            seen.add(d)
+    try:
+        tmp_key = os.path.realpath(tmp_dir)
+    except Exception:
+        tmp_key = tmp_dir
+    if tmp_key not in seen:
+        seen.add(tmp_key)
+        ok, err = cleanup_utils.probe_writable_dir(tmp_dir)
+        if ok:
+            return True, ''
+        attempts.append((tmp_dir, err))
+    # 源文件同目录（最后兜底）：按目录去重逐个探测，任一可写即可继续
+    source_dirs = []
+    for p in file_paths or ():
+        try:
+            d = os.path.dirname(os.path.abspath(os.fspath(p)))
+        except Exception:
+            continue
+        try:
+            key = os.path.realpath(d)
+        except Exception:
+            key = d
+        if key in seen:
+            continue
+        seen.add(key)
+        source_dirs.append(d)
+    for d in source_dirs:
+        ok, err = cleanup_utils.probe_writable_dir(d)
+        if ok:
+            return True, ''
+        attempts.append((d, err))
+    if not attempts:
+        # 没有任何可探测目录（空文件列表且标准目录均不存在等）：保守放行，
+        # 由具体写入按原有路径报错
+        return True, ''
+    # 全部不可写：逐目录详细原因（路径/异常类型/errno）只写日志，
+    # 界面只展示精简提示；每次批量处理最多一条，避免逐文件刷屏。
+    for label, err in attempts:
+        log_warning(f"写前备份预检失败（目录: {label}）: "
+                    f"{type(err).__name__}: {err}")
+    detail = "；".join(
+        f"{label}: {type(e).__name__}: {e}" for label, e in attempts)
+    log_warning(f"写前备份预检失败（全部候选目录均不可写）: {detail}")
+    short = _join_reasons([_classify_storage_error(e) for _, e in attempts])
+    if not short:
+        short = _("备份目录或临时目录不可用")
+    msg = (_("无法创建写入前备份：") + short
+           + _("，已中止处理。请检查系统权限设置或磁盘空间。"))
+    return False, msg
 
 
 def _write_timeout_for(file_path):
@@ -1777,7 +2478,9 @@ def _unsupported_write_message(file_path):
 def _execute_exiftool(tool_path, args, file_path, overwrite_in_place=False):
     """执行 ExifTool 写入命令，返回 (stdout_text, stderr_text)
 
-    优先常驻进程池；池执行层故障（进程超时/退出等）时回退到独立进程模式。
+    优先常驻进程池；池执行层故障（进程崩溃/退出等）时回退到独立进程模式。
+    写入超时不回退重跑（慢盘上再耗一个 timeout 且会撞上残留 tmp），直接
+    抛出带中文说明的异常，由调用方恢复原文件。
     overwrite_in_place=True 时使用 -overwrite_original_in_place（复制 tmp
     覆盖，保留文件属性与硬链接），对 RAW 等敏感格式更安全。
     """
@@ -1789,10 +2492,15 @@ def _execute_exiftool(tool_path, args, file_path, overwrite_in_place=False):
 
     def run_independent():
         with _exiftool_semaphore:
-            r = subprocess.run([tool_path, *cmd_args],
-                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                               text=True, timeout=timeout, startupinfo=get_startupinfo(),
-                               errors='replace')
+            try:
+                r = subprocess.run([tool_path, *cmd_args],
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   text=True, timeout=timeout, startupinfo=get_startupinfo(),
+                                   errors='replace')
+            except subprocess.TimeoutExpired as e:
+                # 独立进程超时同样给出明确中文提示并交由上层恢复原文件；
+                # 保留专用类型，禁止上层换方法或再次重试。
+                raise _make_write_timeout_error(timeout, file_path) from e
             # 非 0 返回码视为执行层故障（崩溃/被强杀），由调用方回退/抛错，
             # 避免文本校验把"进程异常退出"误判为写入成功。
             # 注意同时带上 stdout：ExifTool 的 Warn 类错误（如
@@ -1805,9 +2513,15 @@ def _execute_exiftool(tool_path, args, file_path, overwrite_in_place=False):
                 if _is_unsupported_write_error(combined):
                     raise _PoolExecutionError(
                         _unsupported_write_message(file_path))
-                raise _PoolExecutionError(
+                try:
+                    log_warning(
+                        f"ExifTool 执行失败: {file_path} - 退出码 "
+                        f"{r.returncode} - {combined[:400]}")
+                except Exception:
+                    pass
+                raise _attach_user_message(_PoolExecutionError(
                     _("ExifTool 执行失败（退出码 ") + str(r.returncode) + "): "
-                    + combined[:400])
+                    + combined[:400]), _("写入失败（详情见日志）"))
             return r.stdout, r.stderr
 
     pool = None
@@ -1821,8 +2535,20 @@ def _execute_exiftool(tool_path, args, file_path, overwrite_in_place=False):
             # 每次成功使用后重置空闲计时器，任务结束自动回收进程
             _arm_pool_idle_close()
             return result
+        except _PoolTimeoutError as e:
+            # 超时不回退独立进程重跑：慢盘上只会再耗一个 timeout，
+            # 并留下新的 _exiftool_tmp；直接交给上层恢复原文件并报错
+            raise _make_write_timeout_error(timeout, file_path) from e
         except _PoolExecutionError:
-            pass  # 池故障，回退独立模式
+            # 池执行层故障（进程崩溃/退出）后回退独立进程模式；若崩溃前
+            # 已生成 <file>_exiftool_tmp 残留，先清理让位，否则独立进程
+            # 会必然报 "Temporary file already exists"
+            if os.path.isfile(file_path):
+                stale_tmp = f"{file_path}_exiftool_tmp"
+                if (os.path.exists(stale_tmp)
+                        and not _clear_stale_exiftool_tmp(stale_tmp)):
+                    msg = _stale_tmp_blocked_message(stale_tmp)
+                    raise _attach_user_message(Exception(msg), msg)
     return run_independent()
 
 
@@ -1842,6 +2568,13 @@ def _validate_exiftool_result(stdout_text, stderr_text, strict, file_path, tool_
     msg = stderr.strip() or (stdout_text or "").strip()
 
     if ("Error" in stderr or _is_unsupported_write_error(stderr)):
+        if "Temporary file already exists" in stderr:
+            # 兜底：写前清理之后仍出现同名 tmp（外部程序/另一实例并发写入），
+            # 不再透传英文原文，给出明确说明与需手动删除的路径
+            # （该路径是用户需要手动处理的目标，属有意展示的文案）
+            msg = _stale_tmp_blocked_message(
+                f"{os.fspath(file_path)}_exiftool_tmp")
+            raise _attach_user_message(Exception(msg), msg)
         # 仅老版本 ExifTool（10.x）把文件名编码问题作为 Error 抛出时才重试；
         # ExifTool 13.x 经 Unicode API 传参，对编码只打 Warning（可正常写入），
         # 且部分 charset 名（cp936/GB2312）会被拒绝，此时不应进入重试。
@@ -1859,22 +2592,24 @@ def _validate_exiftool_result(stdout_text, stderr_text, strict, file_path, tool_
                     out2, err2 = _execute_exiftool(
                         tool_path, ['-charset', 'filename=' + charset_name] + list(args),
                         file_path)
+            except WriteTimeoutError:
+                raise
             except Exception:
                 log_exc()
-                raise Exception((stderr or "").strip()[:500])
+                raise _classified_exiftool_error(stderr, file_path)
             if "Error" in (err2 or "") or _is_unsupported_write_error(err2):
                 # 重试后仍有真实错误（如格式不支持）：透传实际错误信息，
                 # 不支持写入的格式统一映射为本地化提示
                 if _is_unsupported_write_error(err2):
                     raise Exception(_unsupported_write_message(file_path))
-                raise Exception((err2 or "").strip()[:500])
+                raise _classified_exiftool_error(err2, file_path)
             if "Error: FileName encoding" in (err2 or ""):
                 # 字符集名不被当前版本接受（或仍无法编码）：透传原始错误
-                raise Exception((stderr or "").strip()[:500])
+                raise _classified_exiftool_error(stderr, file_path)
             return
         if _is_unsupported_write_error(stderr):
             raise Exception(_unsupported_write_message(file_path))
-        raise Exception(msg[:500])
+        raise _classified_exiftool_error(msg, file_path)
     if strict and stderr and ('Warning' in stderr or 'Error' in stderr):
         if "FileName encoding must be specified" not in stderr:
             # ExifTool 对不支持的标签仅打 warning 且 exit 0，实际并未写入。
@@ -1882,7 +2617,14 @@ def _validate_exiftool_result(stdout_text, stderr_text, strict, file_path, tool_
             # 只代表该标签不被容器支持，其它标签（lat/lon）已成功写入，
             # 此时不应把整个方法判定失败回滚。
             if "not defined" not in stderr:
-                raise Exception(_("ExifTool 未成功写入: ") + stderr.strip()[:200])
+                raw = stderr.strip()[:200]
+                try:
+                    log_warning(f"ExifTool 写入警告: {file_path} - {raw}")
+                except Exception:
+                    pass
+                raise _attach_user_message(
+                    Exception(_("ExifTool 未成功写入: ") + raw),
+                    _("写入失败（详情见日志）"))
 
 
 def _write_gps_with_exiftool(file_path, location_info, orig_atime, orig_mtime, orig_crtime):
@@ -1967,28 +2709,40 @@ def _run_exiftool_sidecar(args, src_file_path, sidecar_path):
     cmd_args = ['-o', sidecar_path, *args]
 
     def _sidecar_error(r):
-        return Exception(
+        raw = ((r.stderr or "") + (r.stdout or "")).strip()[:400]
+        try:
+            log_warning(
+                f"ExifTool 写 sidecar 失败: {sidecar_path} - 退出码 "
+                f"{r.returncode} - {raw}")
+        except Exception:
+            pass
+        return _attach_user_message(Exception(
             _("ExifTool 写 sidecar 失败（退出码 ")
-            + str(r.returncode) + "): "
-            + ((r.stderr or "") + (r.stdout or "")).strip()[:400])
+            + str(r.returncode) + "): " + raw), _("写入失败（详情见日志）"))
 
     def run_independent():
         with _exiftool_semaphore:
-            r = subprocess.run([tool_path, *cmd_args],
-                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                               text=True, timeout=60, startupinfo=get_startupinfo(),
-                               errors='replace')
+            try:
+                r = subprocess.run([tool_path, *cmd_args],
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   text=True, timeout=60, startupinfo=get_startupinfo(),
+                                   errors='replace')
+            except subprocess.TimeoutExpired as e:
+                raise _make_write_timeout_error(60, sidecar_path) from e
         if r.returncode != 0:
             raise _sidecar_error(r)
         return r.stdout, r.stderr
 
     def retry_with_charset(charset_name):
         with _exiftool_semaphore:
-            r = subprocess.run(
-                [tool_path, '-charset', 'filename=' + charset_name, *cmd_args],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                text=True, timeout=60, startupinfo=get_startupinfo(),
-                errors='replace')
+            try:
+                r = subprocess.run(
+                    [tool_path, '-charset', 'filename=' + charset_name, *cmd_args],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=True, timeout=60, startupinfo=get_startupinfo(),
+                    errors='replace')
+            except subprocess.TimeoutExpired as e:
+                raise _make_write_timeout_error(60, sidecar_path) from e
         if r.returncode != 0:
             raise _sidecar_error(r)
         return r.stdout, r.stderr
@@ -2017,6 +2771,8 @@ def _run_exiftool_sidecar(args, src_file_path, sidecar_path):
                                       retry_command=retry_with_charset)
             check_written()
             return
+        except _PoolTimeoutError as e:
+            raise _make_write_timeout_error(60, sidecar_path) from e
         except _PoolExecutionError:
             pass
     stdout_text, stderr_text = run_independent()
@@ -2037,6 +2793,12 @@ def _write_raw_gps_sidecar(file_path, lat, lon, alt):
     GPSAltitude（正值）+ GPSAltitudeRef（0=海平面以上，1=以下）。
     """
     file_path = os.fspath(file_path)
+    # 源 RAW 必须真实存在：sidecar 写入用 -o 生成纯 XMP，不读源文件，
+    # ExifTool 对不存在的源路径不会报错；若不预检，对已被移动/删除的 RAW
+    # 会静默“成功”并在旁边留下无主 .xmp（界面还会把它计为已更新）。
+    if not os.path.isfile(file_path):
+        log_warning(f"RAW GPS sidecar 写入中止（源文件不存在）: {file_path}")
+        raise FileNotFoundError(_missing_file_reason(file_path))
     sidecar = f"{file_path}.xmp"
     # XMP GPS 采用带符号坐标，南纬/西经直接写负值
     args = [
@@ -2106,6 +2868,14 @@ def update_video_gps(file_path, location_info):
                 success = True
                 chosen = method
                 break
+            except WriteTimeoutError:
+                # 超时说明文件/存储过慢，换容器方法只会再次超时并放大等待。
+                raise
+            except RestorePendingError:
+                # 原文件恢复失败且已保留备份：立即停止尝试其它写入方法，
+                # 避免在未恢复的文件上继续写入造成二次损坏；共享备份受保护，
+                # 外层 finally 的清理不会删除它，批量结束后统一重试恢复
+                raise
             except Exception as e:
                 # 单个方法失败很常见（容器不支持该标签组）：不逐条打堆栈，
                 # 全部方法失败后在下面记一行 warning 摘要
@@ -2134,14 +2904,22 @@ def update_video_gps(file_path, location_info):
                                   '-GPSAltitude=', '-GPSAltitudeRef=']
                 if sync_args:
                     _run_exiftool(sync_args, file_path, strict=True)
-            except Exception:
-                log_exc()
+            except RestorePendingError:
+                raise
+            except Exception as sync_err:
+                log_warning(
+                    f"视频 XMP GPS 同步写入失败（保留已写入的位置）: "
+                    f"{file_path} - {sync_err}")
 
         if success:
             _restore_times(file_path, orig_atime, orig_mtime, orig_crtime)
         else:
             log_warning(f"所有GPS写入方法均失败: {file_path} - {last_err}")
-            raise Exception(_("所有GPS写入方法均失败，不支持的视频文件格式"))
+            user_msg = (_("所有GPS写入方法均失败，不支持的视频文件格式")
+                        + f"（{format_write_error(last_err, file_path)}）")
+            raise _attach_user_message(Exception(
+                _("所有GPS写入方法均失败，不支持的视频文件格式")
+                + f"（{last_err}）"), user_msg)
     finally:
         if backup_path and os.path.exists(backup_path):
             _safe_remove(backup_path)
@@ -2188,6 +2966,14 @@ def update_audio_gps(file_path, location_info):
                 success = True
                 chosen = method
                 break
+            except WriteTimeoutError:
+                # 超时说明文件/存储过慢，换容器方法只会再次超时并放大等待。
+                raise
+            except RestorePendingError:
+                # 原文件恢复失败且已保留备份：立即停止尝试其它写入方法，
+                # 避免在未恢复的文件上继续写入造成二次损坏；共享备份受保护，
+                # 外层 finally 的清理不会删除它，批量结束后统一重试恢复
+                raise
             except Exception as e:
                 # 单个方法失败很常见（容器不支持该标签组）：不逐条打堆栈，
                 # 全部方法失败后在下面记一行 warning 摘要
@@ -2212,14 +2998,22 @@ def update_audio_gps(file_path, location_info):
                     sync_args += ['-XMP:GPSAltitude=', '-XMP:GPSAltitudeRef=']
                 if sync_args:
                     _run_exiftool(sync_args, file_path, strict=True)
-            except Exception:
-                log_exc()
+            except RestorePendingError:
+                raise
+            except Exception as sync_err:
+                log_warning(
+                    f"音频 XMP GPS 同步写入失败（保留已写入的位置）: "
+                    f"{file_path} - {sync_err}")
 
         if success:
             _restore_times(file_path, orig_atime, orig_mtime, orig_crtime)
         else:
             log_warning(f"所有GPS写入方法均失败: {file_path} - {last_err}")
-            raise Exception(_("所有GPS写入方法均失败，不支持的音频文件格式"))
+            user_msg = (_("所有GPS写入方法均失败，不支持的音频文件格式")
+                        + f"（{format_write_error(last_err, file_path)}）")
+            raise _attach_user_message(Exception(
+                _("所有GPS写入方法均失败，不支持的音频文件格式")
+                + f"（{last_err}）"), user_msg)
     finally:
         if backup_path and os.path.exists(backup_path):
             _safe_remove(backup_path)
@@ -2339,6 +3133,8 @@ def remove_gps_info(file_path):
                 elif any(k.startswith('XMP') and _has_gps_tag_key(k)
                          for k in md_list[0]):
                     _run_exiftool(['-XMP:GPS*='], file_path)
+            except RestorePendingError:
+                raise
             except Exception:
                 log_exc()
 
@@ -2398,11 +3194,17 @@ def update_image_date(file_path, new_datetime):
 
 
 def _write_date_with_exiftool(file_path, new_datetime, orig_atime, orig_mtime, orig_crtime):
-    """使用 ExifTool 写入日期的内部函数（piexif 失败时的后备方案）"""
+    """使用 ExifTool 写入日期的内部函数（非 JPEG 图像与 piexif 失败回退共用）
+
+    与 JPEG piexif 路径一致：写入前探测文件已有的 XMP 日期标签（如
+    XMP:CreateDate/ModifyDate/DateCreated/DateTime），并合并进同一次写入，
+    避免主写入完成后旧 XMP 日期残留；无 XMP 的文件不会新增 XMP 段。
+    """
     date_str = new_datetime.strftime('%Y:%m:%d %H:%M:%S')
     args = [f'-DateTimeOriginal={date_str}',
             f'-DateTime={date_str}',
             f'-DateTimeDigitized={date_str}']
+    args += _collect_xmp_date_sync_args(file_path, date_str)
     _run_exiftool(args, file_path, strict=True)
     _restore_times(file_path, orig_atime, orig_mtime, orig_crtime)
 
@@ -2418,6 +3220,8 @@ def update_raw_date(file_path, new_datetime):
     orig_atime, orig_mtime, orig_crtime = _get_stat(file_path)
     d = new_datetime.strftime("%Y:%m:%d %H:%M:%S")
     args = [f'-DateTimeOriginal={d}', f'-DateTime={d}', f'-CreateDate={d}']
+    # 同步 RAW 中原有的 XMP 日期标签（无 XMP 不新增），与图像写入端一致
+    args += _collect_xmp_date_sync_args(file_path, d)
     # 与 update_raw_gps / remove_gps_info 一致：RAW 本体用 in_place 覆盖，
     # 避免 -overwrite_original 整文件重写（新 inode）丢文件属性/导致相机读不回
     _run_exiftool(args, file_path, strict=True, overwrite_in_place=True)
@@ -2437,28 +3241,41 @@ def update_video_date(file_path, new_datetime):
     d = new_datetime.strftime("%Y:%m:%d %H:%M:%S")
     qt_api = ['-api', 'QuickTimeUTC=1']
 
+    xmp_method = [f'-XMP:CreateDate={d}', f'-XMP:ModifyDate={d}']
     methods = [
         # QuickTime/Keys 日期：CreateDate/MediaCreateDate 之外同步 CreationDate
         # （MOV 等容器的 Keys:CreationDate，读取端视频优先于 CreateDate，
         # 不更新会持续返回旧拍摄日期）
         [f'-QuickTime:CreateDate={d}', f'-QuickTime:MediaCreateDate={d}',
          f'-QuickTime:CreationDate={d}'],
-        [f'-XMP:CreateDate={d}', f'-XMP:ModifyDate={d}'],
+        xmp_method,
         [f'-UserData:CreateDate={d}', f'-UserData:ModifyDate={d}'],
         [f'-CreateDate={d}', f'-MediaCreateDate={d}'],
     ]
 
     # 多方法共用一份备份（见 update_video_gps 说明）
     backup_path = _make_backup(file_path)
+    # 文件既有的 XMP 日期标签（无 XMP 不新增）：容器方法写完后同步更新
+    xmp_sync_args = _collect_xmp_date_sync_args(file_path, d)
     try:
         success = False
         last_err = None
+        chosen = None
         for method in methods:
             try:
                 _run_exiftool([*qt_api, *method], file_path, strict=True,
                               external_backup=backup_path)
                 success = True
+                chosen = method
                 break
+            except WriteTimeoutError:
+                # 超时说明文件/存储过慢，换容器方法只会再次超时并放大等待。
+                raise
+            except RestorePendingError:
+                # 原文件恢复失败且已保留备份：立即停止尝试其它写入方法，
+                # 避免在未恢复的文件上继续写入造成二次损坏；共享备份受保护，
+                # 外层 finally 的清理不会删除它，批量结束后统一重试恢复
+                raise
             except Exception as e:
                 # 单个方法失败很常见（容器不支持该标签组）：不逐条打堆栈，
                 # 全部方法失败后在下面记一行 warning 摘要
@@ -2466,10 +3283,31 @@ def update_video_date(file_path, new_datetime):
                 continue
 
         if success:
+            # 同步既有 XMP 日期（如 QuickTime 方法成功时旧 XMP:CreateDate/
+            # ModifyDate 仍残留）。不传 external_backup：失败恢复最多回滚到
+            # 已写入容器日期的中间态，保留主写入结果。
+            prefixes = ()
+            if chosen is xmp_method:
+                prefixes = ('-XMP:CreateDate=', '-XMP:ModifyDate=')
+            remaining = [a for a in xmp_sync_args
+                         if not (prefixes and a.startswith(prefixes))]
+            if remaining:
+                try:
+                    _run_exiftool(remaining, file_path, strict=True)
+                except RestorePendingError:
+                    raise
+                except Exception as sync_err:
+                    log_warning(
+                        f"视频 XMP 日期同步写入失败（保留容器日期）: "
+                        f"{file_path} - {sync_err}")
             _restore_times(file_path, orig_atime, orig_mtime, orig_crtime)
         else:
             log_warning(f"所有日期写入方法均失败: {file_path} - {last_err}")
-            raise Exception(_("所有日期写入方法均失败，不支持的视频文件格式"))
+            user_msg = (_("所有日期写入方法均失败，不支持的视频文件格式")
+                        + f"（{format_write_error(last_err, file_path)}）")
+            raise _attach_user_message(Exception(
+                _("所有日期写入方法均失败，不支持的视频文件格式")
+                + f"（{last_err}）"), user_msg)
     finally:
         if backup_path and os.path.exists(backup_path):
             _safe_remove(backup_path)
@@ -2499,6 +3337,8 @@ def update_audio_date(file_path, new_datetime):
 
     # 多方法共用一份备份（见 update_video_gps 说明）
     backup_path = _make_backup(file_path)
+    # 文件既有的 XMP 日期标签（无 XMP 不新增）：主写入后同步更新
+    xmp_sync_args = _collect_xmp_date_sync_args(file_path, d)
     try:
         success = False
         last_err = None
@@ -2510,6 +3350,14 @@ def update_audio_date(file_path, new_datetime):
                 success = True
                 chosen = method
                 break
+            except WriteTimeoutError:
+                # 超时说明文件/存储过慢，换容器方法只会再次超时并放大等待。
+                raise
+            except RestorePendingError:
+                # 原文件恢复失败且已保留备份：立即停止尝试其它写入方法，
+                # 避免在未恢复的文件上继续写入造成二次损坏；共享备份受保护，
+                # 外层 finally 的清理不会删除它，批量结束后统一重试恢复
+                raise
             except Exception as e:
                 # 单个方法失败很常见（容器不支持该标签组）：不逐条打堆栈，
                 # 全部方法失败后在下面记一行 warning 摘要
@@ -2523,16 +3371,38 @@ def update_audio_date(file_path, new_datetime):
             if chosen is xmp_method and ext in ('.m4a', '.m4b', '.m4r'):
                 try:
                     _run_exiftool([*qt_api, *qt_method], file_path, strict=True)
+                except RestorePendingError:
+                    raise
                 except Exception as sync_err:
                     # 保持 XMP 结果不回滚，但必须留痕：读取端 QuickTime 优先于
                     # XMP，同步失败时重扫仍会读到旧日期，静默吞掉会让问题无法排查
                     log_warning(
                         f"音频 QuickTime 日期同步写入失败（保留 XMP 日期）: "
                         f"{file_path} - {sync_err}")
+            # 同步其余既有 XMP 日期标签（如 XMP:CreateDate/DateTimeOriginal），
+            # 排除主方法已写入的 DateCreated/ModifyDate；同样不回滚主结果
+            prefixes = ()
+            if chosen is xmp_method:
+                prefixes = ('-XMP:DateCreated=', '-XMP:ModifyDate=')
+            remaining = [a for a in xmp_sync_args
+                         if not (prefixes and a.startswith(prefixes))]
+            if remaining:
+                try:
+                    _run_exiftool(remaining, file_path, strict=True)
+                except RestorePendingError:
+                    raise
+                except Exception as sync_err:
+                    log_warning(
+                        f"音频 XMP 日期同步写入失败（保留容器日期）: "
+                        f"{file_path} - {sync_err}")
             _restore_times(file_path, orig_atime, orig_mtime, orig_crtime)
         else:
             log_warning(f"所有日期写入方法均失败: {file_path} - {last_err}")
-            raise Exception(_("所有日期写入方法均失败，不支持的音频文件格式"))
+            user_msg = (_("所有日期写入方法均失败，不支持的音频文件格式")
+                        + f"（{format_write_error(last_err, file_path)}）")
+            raise _attach_user_message(Exception(
+                _("所有日期写入方法均失败，不支持的音频文件格式")
+                + f"（{last_err}）"), user_msg)
     finally:
         if backup_path and os.path.exists(backup_path):
             _safe_remove(backup_path)

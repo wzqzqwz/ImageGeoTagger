@@ -13,3 +13,21 @@ _TEST_DATA_DIR = tempfile.mkdtemp(prefix='igt-test-data-')
 os.environ['IMAGE_TAGGER_DATA_DIR'] = _TEST_DATA_DIR
 os.environ['IMAGE_TAGGER_BACKUP_DIR'] = os.path.join(_TEST_DATA_DIR, 'backups')
 atexit.register(lambda: shutil.rmtree(_TEST_DATA_DIR, ignore_errors=True))
+
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _reset_pending_restores():
+    """隔离每个用例的延迟恢复队列与备份保护登记，避免跨用例污染。"""
+    try:
+        from utils import exif_utils
+        exif_utils.clear_pending_restores()
+    except Exception:
+        pass
+    yield
+    try:
+        from utils import exif_utils
+        exif_utils.clear_pending_restores()
+    except Exception:
+        pass

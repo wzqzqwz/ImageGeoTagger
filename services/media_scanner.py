@@ -234,13 +234,16 @@ def _extract_file_info(file_path, only_process_with_date=False):
             info.dt = dt
         elif not only_process_with_date:
             # 仅当未启用"只处理有日期的文件"时才回退到文件系统创建时间，
-            # 否则该选项对视频无效（创建时间几乎总是存在）
+            # 否则该选项对视频无效（创建时间几乎总是存在）。
+            # 与音频/图像分支一致：平台不提供创建时间（Linux 无 st_birthtime）
+            # 时再回退文件修改时间，避免同一批无容器日期的媒体行为不一致
             dt = get_file_creation_datetime(Path(file_path))
-            if dt:
-                info.dt = dt
-        if only_process_with_date and (
-                info.dt is None or info.dt == datetime.min):
-            return info
+            if not dt:
+                try:
+                    dt = datetime.fromtimestamp(os.path.getmtime(file_path))
+                except Exception:
+                    dt = None
+            info.dt = dt
         return info
 
     # 图像文件 - 一次解析 EXIF 同时提取日期与 GPS（避免对同一文件重复解析）

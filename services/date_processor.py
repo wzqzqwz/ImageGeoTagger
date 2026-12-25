@@ -22,8 +22,9 @@ from utils.exif_utils import (
     update_image_date, update_raw_date,
     update_video_date, update_audio_date, blank_exif_dates,
     clear_video_date, clear_audio_date, extract_media_datetime_exiftool,
-    jpeg_has_xmp
+    jpeg_has_xmp, format_write_error
 )
+from utils.logging_utils import log_warning
 
 
 class MediaDateRenamer:
@@ -52,18 +53,21 @@ class MediaDateRenamer:
         return parse_datetime_from_filename(filename)
 
     def process_file(self, file_path, skip_existing=False):
-        """处理单个文件：根据文件名日期设置拍摄日期
+        """处理单个文件，保持原有 ``(成功, 消息, 跳过)`` 三元组接口。"""
+        ok, msg, skipped, _err = self.process_file_detailed(
+            file_path, skip_existing=skip_existing)
+        return ok, msg, skipped
 
-        Args:
-            file_path: 文件路径
-            skip_existing: 如果为 True，跳过已有 EXIF 日期的文件
+    def process_file_detailed(self, file_path, skip_existing=False):
+        """处理单个文件并保留原始异常，供批内重试识别超时等不可重试类型。
 
         Returns:
-            tuple: (是否成功, 消息字符串, 是否因已有日期被跳过)
+            tuple: (是否成功, 消息字符串, 是否因已有日期被跳过, 异常或 None)
         """
         file_path = Path(file_path)
         if not file_path.exists():
-            return False, _("文件不存在: ") + str(file_path), False
+            # 只显示文件名（完整路径由调用方/日志记录），与结果区文案约定一致
+            return False, _("文件不存在: ") + file_path.name, False, None
         # exif_utils 的公开接口按 str 路径处理（内部有路径字符串拼接）：
         # 统一转 str 后再调用，避免 Path + str 的 TypeError 被误报为格式不支持
         path_str = str(file_path)
@@ -79,16 +83,16 @@ class MediaDateRenamer:
                                or jpeg_has_xmp(path_str)):
                 dt = extract_media_datetime_exiftool(path_str)
             if dt is not None and dt != datetime.min:
-                return True, _("跳过已有日期数据的文件"), True
+                return True, _("跳过已有日期数据的文件"), True, None
 
         # 从文件名解析日期
         parsed_date = self.parse_datetime_from_filename(file_path.name)
         if not parsed_date:
-            return False, _("无法从文件名解析日期时间"), False
+            return False, _("无法从文件名解析日期时间"), False, None
 
         # 试运行模式下不实际修改文件
         if self.dry_run:
-            return True, _("试运行: 将设置日期为 ") + parsed_date.strftime('%Y-%m-%d %H:%M:%S'), False
+            return True, _("试运行: 将设置日期为 ") + parsed_date.strftime('%Y-%m-%d %H:%M:%S'), False, None
 
         # 根据文件类型选择合适的日期写入方法
         try:
@@ -99,17 +103,19 @@ class MediaDateRenamer:
                 update_video_date(path_str, parsed_date)
             elif ext in AUDIO_EXTENSIONS:
                 update_audio_date(path_str, parsed_date)
-            elif ext in PIE_SUPPORTED_EXTENSIONS:
-                update_image_date(path_str, parsed_date)
             else:
-                # 非 JPEG 图像（PNG/TIFF/WebP/HEIC/GIF/JPEG XL 等，piexif
-                # 无法写回）：统一走 update_image_date（非 JPEG 内部即
-                # ExifTool 写入 DateTimeOriginal/DateTime/DateTimeDigitized），
-                # 与 update_file_shooting_date / 对话框编辑日期保持同一标签集
                 update_image_date(path_str, parsed_date)
-            return True, _("成功更新日期: ") + parsed_date.strftime('%Y:%m:%d %H:%M:%S'), False
+            return True, _("成功更新日期: ") + parsed_date.strftime('%Y:%m:%d %H:%M:%S'), False, None
         except Exception as e:
-            return False, _("处理文件时出错: ") + str(e), False
+            # 状态列只显示可读原因；完整异常（含路径/Errno）写入日志
+            try:
+                log_warning(
+                    f"按文件名修改拍摄日期失败: {path_str} - "
+                    f"{type(e).__name__}: {e}")
+            except Exception:
+                pass
+            return False, _("处理文件时出错: ") + format_write_error(
+                e, path_str), False, e
 
 
 def update_file_shooting_date(file_path, new_datetime, file_ext):

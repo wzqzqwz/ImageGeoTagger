@@ -176,7 +176,7 @@ class TestDateScanThread:
         assert len(failed) == 1
         assert failed[0]['filename'] == '2020-01-02_03-04-05.mp3'
         assert failed[0]['path'] == str(tmp_path / '2020-01-02_03-04-05.mp3')
-        assert 'boom' in failed[0]['status_detail']
+        assert failed[0]['status_detail'] and str(tmp_path) not in failed[0]['status_detail']
         assert '失败' in status_text(failed[0]['status'], failed[0]['status_detail'])
         # 状态栏与日志均提示读取失败数量
         assert '1' in (self_obj.status_var.value or '')
@@ -487,7 +487,7 @@ class TestScanErrorPlaceholderLifecycle:
             tab.operation_mode = _ModeVar(mode)
             dt.DateTab._refilter_files_for_mode(tab)
             assert failed['status'] == FileStatus.FAILED
-            assert failed['status_detail'] == 'boom'
+            assert failed['status_detail'] and str(tmp_path) not in failed['status_detail']
             assert failed.get('scan_error') is True
 
     def test_excluded_from_eligible_and_kept_failed_on_process(self, tmp_path, monkeypatch):
@@ -501,7 +501,7 @@ class TestScanErrorPlaceholderLifecycle:
         upd = dt.DateTab._process_single_file_change_date(tab, failed, False, False)
         assert upd['status'] == FileStatus.FAILED
         # 占位记录上原有的失败原因不被覆盖
-        assert failed['status_detail'] == 'boom'
+        assert failed['status_detail'] and str(tmp_path) not in failed['status_detail']
         for mode in ('change_date', 'rename_file'):
             outcome, updates = dt.DateTab._process_single_file(
                 tab, failed, mode, False, False, '', '')
@@ -509,7 +509,7 @@ class TestScanErrorPlaceholderLifecycle:
             assert updates['status'] == FileStatus.FAILED
             failed.update(updates)
             assert failed['status'] == FileStatus.FAILED
-            assert failed['status_detail'] == 'boom'
+            assert failed['status_detail'] and str(tmp_path) not in failed['status_detail']
 
     def test_no_eligible_files_counts_placeholder_as_failed(self, tmp_path, monkeypatch):
         import ui.date_tab as dt

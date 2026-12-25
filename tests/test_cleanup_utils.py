@@ -317,7 +317,7 @@ class TestBackupNamingAndLedger:
             raise OSError('disk full')
 
         monkeypatch.setattr(eu.shutil, 'copy2', fail_copy)
-        with pytest.raises(Exception, match='无法创建原文件备份'):
+        with pytest.raises(Exception, match='无法创建写入前备份'):
             eu._make_backup(str(src))
         assert not ledger.exists() or ledger.read_text(encoding='utf-8').strip() == ''
 

@@ -14,7 +14,7 @@ icon_dir = os.path.join(app_dir, 'icons')
 exiftool_dir = os.path.join(app_dir, 'exiftool')
 
 # 从 __init__.py 动态读取版本号，避免发版时遗漏同步 spec 里的版本号
-_app_version = '3.1.21'
+_app_version = '3.1.28'
 try:
     _init_path = os.path.join(app_dir, '__init__.py')
     with open(_init_path, 'r', encoding='utf-8') as _f:
@@ -48,8 +48,13 @@ _upx = shutil.which('upx') is not None
 exiftool_datas = []
 if os.path.isdir(exiftool_dir):
     for root, dirs, files in os.walk(exiftool_dir):
+        # 跳过隐藏目录/隐藏文件（如 ExifTool 自解压残留 .new.XXXXXX）：
+        # 它们不属于运行时依赖，不应被打进应用包
+        dirs[:] = [d for d in dirs if not d.startswith('.')]
         rel_root = os.path.relpath(root, app_dir)
         for f in files:
+            if f.startswith('.'):
+                continue
             src = os.path.join(root, f)
             exiftool_datas.append((src, rel_root))
 

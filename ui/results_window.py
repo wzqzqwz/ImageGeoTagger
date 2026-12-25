@@ -3,6 +3,7 @@
 import tkinter as tk
 from tkinter import ttk
 from ui import custom_msgbox as messagebox
+import os
 import platform
 import threading
 from datetime import datetime
@@ -18,7 +19,8 @@ from services.export_service import (
 )
 from ui.tk_safe import pulse_progress, safe_after
 from utils.i18n import _
-from utils.logging_utils import log_exc
+from utils.logging_utils import log_exc, log_warning
+from utils.exif_utils import format_write_error
 from utils.media_utils import format_gps_coord, format_gps_for_clipboard
 from utils.datetime_utils import to_local_naive
 
@@ -574,7 +576,12 @@ class ResultsWindow:
             # 却没有提示，容易被误认为「删除没生效」
             if failed:
                 try:
-                    lines = [str(p) + " - " + str(err) for p, err in failed[:10]]
+                    for p, err in failed:
+                        log_warning(f"移至回收站失败: {p} - {err}")
+                    lines = []
+                    for p, err in failed[:10]:
+                        reason = format_write_error(Exception(str(err)), str(p))
+                        lines.append(os.path.basename(str(p)) + " - " + reason)
                     if len(failed) > 10:
                         lines.append("...")
                     messagebox.showwarning(

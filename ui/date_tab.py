@@ -19,7 +19,10 @@ from utils.media_utils import (
     parse_datetime_from_filename, get_existing_datetime,
     get_file_creation_datetime
 )
-from utils.exif_utils import extract_media_datetime_exiftool, jpeg_has_xmp
+from utils.exif_utils import (
+    extract_media_datetime_exiftool, jpeg_has_xmp,
+    retry_pending_restores, has_pending_restore, format_write_error,
+)
 from config import ALL_MEDIA_EXTENSIONS, PIE_SUPPORTED_EXTENSIONS
 from ui.dialogs import (
     EditShootingDateDialog, CompletionDialog
@@ -745,7 +748,10 @@ class DateTab:
             self._append_log(_("已将 ") + str(success) + _(" 个文件移至回收站\n"))
             if failed:
                 for name, err in failed:
-                    self._append_log(_("失败: ") + name + " - " + err + "\n")
+                    log_warning(f"移至回收站失败: {name} - {err}")
+                    self._append_log(
+                        _("失败: ") + os.path.basename(str(name)) + " - "
+                        + format_write_error(Exception(str(err)), str(name)) + "\n")
             self._pulse_progress()
         except Exception:
             log_exc()
@@ -812,7 +818,10 @@ class DateTab:
             messagebox.showerror(_("错误"), _("目标文件已存在: ") + new_name)
             return
         except OSError as e:
-            messagebox.showerror(_("错误"), _("重命名失败: ") + str(e))
+            # 只显示可读原因；完整 OS 错误（含路径/Errno）写入日志
+            log_warning(f"重命名失败: {file_path} -> {new_path} - {e}")
+            messagebox.showerror(
+                _("错误"), _("重命名失败: ") + format_write_error(e, file_path))
             return
         file_info['path'] = new_path
         file_info['filename'] = new_name
@@ -930,7 +939,10 @@ class DateTab:
                         self.app.post_to_ui(lambda n=os.path.basename(fp), nf=new_fn: self._append_log(
                             _("重命名失败（目标文件已存在）") + ": " + n + " → " + nf + "\n"))
                     except Exception as e:
-                        self.app.post_to_ui(lambda n=os.path.basename(fp), e=str(e): self._append_log(
+                        # 完整错误写日志；界面只显示可读原因（不含绝对路径）
+                        log_warning(f"批量重命名失败: {fp} -> {target} - {e}")
+                        reason = format_write_error(e, fp)
+                        self.app.post_to_ui(lambda n=os.path.basename(fp), e=reason: self._append_log(
                             _("重命名失败") + ": " + n + " → " + e + "\n"))
                     done = i + 1
                     self.app.post_to_ui(lambda d=done, t=total_rename: (
@@ -1057,7 +1069,7 @@ class DateTab:
                                 'original_date': None,
                                 'new_date': None,
                                 'status': FileStatus.FAILED,
-                                'status_detail': str(e),
+                                'status_detail': format_write_error(e, str(fp)),
                                 # 标记为扫描阶段失败的占位记录：不含日期信息，
                                 # 后续模式切换/处理阶段不得将其降级或重新纳入处理
                                 'scan_error': True,
@@ -1529,7 +1541,13 @@ class DateTab:
             # 扫描阶段读取失败：没有日期可用，保持 FAILED 与失败原因
             return {'status': FileStatus.FAILED}
         if not dry_run:
-            ok, msg, skipped = self.date_renamer.process_file(
+            if has_pending_restore(fi.get('path')):
+                # 文件写入失败且原文件待延迟恢复：本批不再重复写入，
+                # 待其它文件处理完后统一重试恢复（恢复的是原始内容，修改仍未生效）
+                return {'status': FileStatus.FAILED,
+                        'status_detail': _(
+                            "无法恢复原文件，已保留备份，将在其它文件处理完成后自动重试恢复")}
+            ok, msg, skipped, error = self.date_renamer.process_file_detailed(
                 fi['path'], skip_existing=skip_existing)
             if ok:
                 if skipped:
@@ -1537,7 +1555,10 @@ class DateTab:
                     return {'status': FileStatus.NO_DATE_NEEDED}
                 return {'status': FileStatus.DATE_CHANGED,
                         'original_date': fi.get('new_date', None)}
-            return {'status': FileStatus.FAILED, 'status_detail': msg}
+            updates = {'status': FileStatus.FAILED, 'status_detail': msg}
+            if bool(getattr(error, 'is_timeout', False)):
+                updates['_timed_out'] = True
+            return updates
         # 试运行与实际执行保持一致：勾选"跳过已有拍摄日期"且文件已有日期时，
         # 实际执行会被跳过（NO_DATE_NEEDED），试运行也不应显示为"将修改"
         if skip_existing and fi.get('original_date'):
@@ -1588,8 +1609,9 @@ class DateTab:
                         # 真实系统错误（权限/磁盘/跨分区等）：报出实际原因，
                         # 不再误报为"目标文件已存在"；必须置 FAILED 才能计入
                         # 失败并进入重试轮次（否则被归为跳过且状态仍待重命名）
+                        log_warning(f"重命名失败: {fp} -> {target} - {e}")
                         return {'status': FileStatus.FAILED,
-                                'status_detail': _("重命名失败: ") + str(e),
+                                'status_detail': _("重命名失败: ") + format_write_error(e, fp),
                                 '_new_filename_display': new_name}
                 if renamed_to is None:
                     return {'status': FileStatus.FAILED,
@@ -1616,7 +1638,9 @@ class DateTab:
         except Exception as e:
             # 编程错误/意外异常也写入日志，避免静默变成"失败: xxx"且无法排障
             log_exc()
-            return 'failed', {'status': FileStatus.FAILED, 'status_detail': str(e)}
+            return 'failed', {'status': FileStatus.FAILED,
+                              'status_detail': format_write_error(
+                                  e, fi.get('path', ''))}
 
         st = updates.get('status', fi.get('status'))
         if st in (FileStatus.DATE_CHANGED, FileStatus.RENAMED, FileStatus.DRY_RUN, FileStatus.DRY_RUN_DATE_CHANGED):
@@ -1653,7 +1677,8 @@ class DateTab:
                     except Exception as e:
                         # 防御：_process_single_file 已兜底，避免单文件异常中断整批
                         log_exc()
-                        updates = {'status': FileStatus.FAILED, 'status_detail': str(e)}
+                        updates = {'status': FileStatus.FAILED,
+                                   'status_detail': format_write_error(e)}
                     if updates:
                         # 单次 dict.update 在 GIL 下整体生效：Tk 主线程读取 fi 时
                         # 只会看到更新前/更新后的完整状态，不会读到半更新的中间态
@@ -1671,7 +1696,11 @@ class DateTab:
                             self.status_var.set(_("进度: ") + str(d) + "/" + str(t))))
 
             if retry_round < 4:
-                to_process = [fi for fi in to_process if fi.get('status') == FileStatus.FAILED]
+                to_process = [
+                    fi for fi in to_process
+                    if fi.get('status') == FileStatus.FAILED
+                    and not fi.get('_timed_out')
+                    and not has_pending_restore(fi.get('path'))]
                 new_ids = {id(fi) for fi in to_process}
                 # 连续两轮失败文件集合完全相同说明失败是永久性的（权限/目录只读/格式不支持等），
                 # 继续重试只会空耗时间，提前结束
@@ -1679,6 +1708,20 @@ class DateTab:
                     break
                 prev_failed_ids = new_ids
         return to_process
+
+    def _retry_pending_restores_logged(self):
+        """本批其它文件全部处理完后，重试恢复写入失败且保留备份的文件。
+
+        空批次（没有需要处理的文件）同样要执行：上一批若遗留待恢复记录，
+        不能因为本次无文件可处理就一直保持未恢复状态。恢复只操作待恢复队列，
+        不会改写其它文件，天然幂等。
+        """
+        try:
+            retry_pending_restores(
+                log_callback=lambda m: self.app.post_to_ui(
+                    lambda msg=m: self._append_log(msg + "\n")))
+        except Exception:
+            log_exc()
 
     def _process_thread(self, dry_run, operation_mode, skip_existing,
                         rename_prefix_val='', rename_suffix_val=''):
@@ -1690,12 +1733,17 @@ class DateTab:
             total = len(files_copy)
 
             if not to_process:
+                # 没有需要处理的文件时仍重试上一批遗留的待恢复文件
+                self._retry_pending_restores_logged()
                 self._handle_no_files_to_process(total)
                 return
 
             self.app.post_to_ui(lambda: self.progress_var.set(0))
             self._execute_retry_loop(to_process, operation_mode, dry_run,
                                      skip_existing, rename_prefix_val, rename_suffix_val)
+
+            # 本批其它文件全部处理完后，重试恢复写入失败且保留备份的文件
+            self._retry_pending_restores_logged()
 
             self.app.post_to_ui(lambda: self.progress_var.set(100))
             self.app.post_to_ui(lambda: self.status_var.set(_("处理完成")))
@@ -1841,10 +1889,12 @@ class DateTab:
         self._set_ui_processing_state(True)
 
         def process_one(fi):
+            fp = fi.get('path', '')
             try:
+                if has_pending_restore(fi.get('path')):
+                    return False, _("无法恢复原文件，已保留备份，将在其它文件处理完成后自动重试恢复"), fi, None
                 new_date_str = fi['new_date']
                 new_dt = datetime.strptime(new_date_str, '%Y-%m-%d %H:%M:%S')
-                fp = fi.get('path', '')
                 ext = os.path.splitext(str(fp))[1].lower()
                 update_file_shooting_date(str(fp), new_dt, ext)
                 # 工作线程只写磁盘；fi 内存状态（original_date/status 等）
@@ -1852,7 +1902,9 @@ class DateTab:
                 # 避免处理中主线程 UI 回调读到中间态
                 return True, None, fi, new_dt
             except Exception as e:
-                return False, str(e), fi, None
+                # 完整错误写日志；界面/日志区只显示可读原因（不含绝对路径）
+                log_warning(f"批量修改拍摄日期失败: {fp} - {type(e).__name__}: {e}")
+                return False, format_write_error(e, fp), fi, None
 
         def process():
             try:
@@ -1884,7 +1936,15 @@ class DateTab:
                 with ThreadPoolExecutor(max_workers=min(32, (os.cpu_count() or 4) * 2)) as pool:
                     futs = {pool.submit(process_one, fi): fi for fi in files_to_process}
                     for fut in as_completed(futs):
-                        ok, err, fi, new_dt = fut.result()
+                        fi = futs[fut]
+                        try:
+                            ok, err, fi, new_dt = fut.result()
+                        except Exception as e:
+                            log_warning(
+                                f"批量修改拍摄日期任务异常: {fi.get('path', '')} - "
+                                f"{type(e).__name__}: {e}")
+                            ok, err, new_dt = (
+                                False, format_write_error(e, fi.get('path', '')), None)
                         if ok:
                             success += 1
                             # 循环在 process 后台线程内单线程执行，收集无需加锁
@@ -1899,6 +1959,8 @@ class DateTab:
                                 self.progress_var.set(d / t * 100),
                                 self.status_var.set(_("进度: ") + str(d) + "/" + str(t))
                             ))
+                # 本批其它文件全部处理完后，重试恢复写入失败且保留备份的文件
+                self._retry_pending_restores_logged()
 
                 self.app.post_to_ui(lambda m=moves: self._apply_batch_date_moves(m))
                 self.app.post_to_ui(self._update_preview)
@@ -1906,7 +1968,9 @@ class DateTab:
                     self.log_text.config(state='normal'),
                     self.log_text.insert(tk.END,
                         _("批量编辑完成！\n成功: ") + str(success) + _(" 个, 失败: ") + str(failed) + _(" 个\n")
-                        + (_("错误: ") + errors[0] if errors else "") + "\n"),
+                        + (_("错误: ") + errors[0]
+                           + (_("（其余失败详见日志）") if len(errors) > 1 else "")
+                           if errors else "") + "\n"),
                     self.log_text.see(tk.END),
                     self.log_text.config(state='disabled'),
                     self.progress_var.set(100),
@@ -1916,10 +1980,12 @@ class DateTab:
                     self.status_var.set(_("进度: ") + str(s + f) + "/" + str(s + f) + _(" 成功: ") + str(s) + _(" 失败: ") + str(f) + _(" 跳过: ") + str(sk))
                 ))
             except Exception as e:
-                # 显式绑定 e，避免延迟执行的 lambda 中引用已删除的异常变量
-                self.app.post_to_ui(lambda e=e: (
+                log_exc()
+                reason = format_write_error(e)
+                self._retry_pending_restores_logged()
+                self.app.post_to_ui(lambda reason=reason: (
                     self.log_text.config(state='normal'),
-                    self.log_text.insert(tk.END, _("处理失败") + ": " + str(e) + "\n"),
+                    self.log_text.insert(tk.END, _("处理失败") + ": " + reason + "\n"),
                     self.log_text.see(tk.END),
                     self.log_text.config(state='disabled')))
             finally:
@@ -2013,8 +2079,9 @@ class DateTab:
                     _("成功"), _("文件已保存到:\n") + filename))
             except Exception as e:
                 log_exc()
-                self.app.post_to_ui(lambda e=str(e): messagebox.showerror(
-                    _("错误"), _("导出失败:\n") + e))
+                reason = format_write_error(e)
+                self.app.post_to_ui(lambda reason=reason: messagebox.showerror(
+                    _("错误"), _("导出失败:\n") + reason))
             finally:
                 self.app.post_to_ui(lambda: setattr(self, '_exporting', False))
                 self.app.post_to_ui(lambda: self._btn_export.config(

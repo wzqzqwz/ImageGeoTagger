@@ -7,6 +7,7 @@
   - GPX 时间的解析和格式化
 """
 
+import math
 import os
 import re
 import xml.etree.ElementTree as ET
@@ -415,8 +416,8 @@ def parse_gpx_file(gpx_file_path):
                     continue
                 if coord_system != 'wgs84':
                     lat_v, lon_v = to_wgs84(lat_v, lon_v, coord_system)
-                if ele_v is not None and not (ele_v == ele_v):
-                    # NaN 高度视为无高度
+                if ele_v is not None and not math.isfinite(ele_v):
+                    # NaN / ±Inf 高度视为无高度
                     ele_v = None
 
                 key = (round(lat_v, 8), round(lon_v, 8), dt)
@@ -529,8 +530,16 @@ def create_gpx_element(points, name="Image Geo Data"):
     # 只过滤无坐标的点。时间超出 mktime 支持范围（如被"清除拍摄日期"
     # 置为 0001-01-01）时仍导出坐标、仅省略 <time> 标签
     # （_local_to_utc_str 对超范围日期返回 None），避免整点静默丢失
+    def _clean_altitude(value):
+        try:
+            alt = float(value) if value is not None else None
+        except (ValueError, TypeError):
+            return None
+        return alt if (alt is not None and math.isfinite(alt)) else None
+
     sorted_items = sorted(
-        [dict(p, datetime=to_local_naive(p.get('datetime'))) for p in points
+        [dict(p, datetime=to_local_naive(p.get('datetime')),
+              altitude=_clean_altitude(p.get('altitude'))) for p in points
          if p.get('latitude') is not None
          and p.get('longitude') is not None],
         key=lambda x: x['datetime'] or datetime.min

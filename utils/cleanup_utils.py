@@ -3,7 +3,8 @@
 写盘过程会产生两类辅助文件，正常应在写入结束或恢复后删除：
   * ``<文件名>_exiftool_tmp`` —— ExifTool 重写文件时的临时副本（原文件同目录）
   * ``.igt_bak_<时间戳>_<原文件名>_<随机8位>.<扩展名>`` —— 写前安全备份
-    （本地备份缓存 ~/.imagegeotagger/backups，缓存不可用时回退系统临时目录）
+    （默认放「程序所在目录/backups」，不可写时回退程序数据目录/backups，
+    仍不可用再回退系统临时目录）
 
 在 SMB/网络卷、安全软件拦截等 unlink 失败的环境里，删除失败会让它们
 残留在照片目录或缓存中（单个 30MB 左右，成百上千个就是十几 GB）。本模块负责：
@@ -19,7 +20,8 @@
          目录）；非空备份超过宽限期（默认 7 天）后清理。
        - ``.igt_backup_*``：恢复失败时特意保留的唯一原始副本，绝不自动
          删除，只在结果里列出并告警，提示用户人工确认。
-  3. ``purge_backup_cache()``：清理本地备份缓存目录中超过宽限期的陈旧备份
+  3. ``purge_backup_cache()``：清理备份缓存目录（程序所在目录/backups 及
+     旧版默认位置 程序数据目录/backups）中超过宽限期的陈旧备份
      （0 字节超 30 分钟，非空超 7 天）。
   4. ``schedule_folder_cleanup()``：后台线程执行，不阻塞界面；同一目录
      同时只跑一个清理任务。
@@ -31,10 +33,11 @@
 import json
 import os
 import stat
+import tempfile
 import threading
 import time
 
-from utils.app_paths import app_data_dir as _base_data_dir
+from utils.app_paths import app_data_dir as _base_data_dir, program_dir
 from utils.logging_utils import log_exc, log_warning
 
 # ExifTool 在目标文件名后追加的临时后缀
@@ -57,6 +60,47 @@ FRESH_FILE_GRACE_SECONDS = 1800
 _running_lock = threading.Lock()
 _running_dirs = set()
 _ledger_lock = threading.Lock()
+# 等待延迟重试恢复的备份路径：恢复失败时原始备份可能是唯一原始副本，
+# 调用方 finally / 自动清理线程在其完成恢复前都不允许删除或截断它
+_protected_backup_lock = threading.Lock()
+_protected_backup_paths = set()
+
+
+def _backup_path_key(path):
+    try:
+        return os.path.realpath(os.path.abspath(os.fspath(path)))
+    except Exception:
+        try:
+            return os.path.abspath(os.fspath(path))
+        except Exception:
+            return str(path)
+
+
+def protect_backup_path(path):
+    """登记需要保护的备份路径（延迟重试恢复期间禁止删除/截断）。"""
+    if not path:
+        return
+    key = _backup_path_key(path)
+    with _protected_backup_lock:
+        _protected_backup_paths.add(key)
+
+
+def unprotect_backup_path(path):
+    """解除备份路径保护（恢复成功或确认无需保留后调用）。"""
+    if not path:
+        return
+    key = _backup_path_key(path)
+    with _protected_backup_lock:
+        _protected_backup_paths.discard(key)
+
+
+def is_protected_backup_path(path):
+    """该路径是否处于延迟恢复保护中。"""
+    if not path:
+        return False
+    key = _backup_path_key(path)
+    with _protected_backup_lock:
+        return key in _protected_backup_paths
 
 def app_data_dir():
     """返回程序数据目录（~/.imagegeotagger 或 IMAGE_TAGGER_DATA_DIR），不存在时创建。"""
@@ -68,19 +112,80 @@ def app_data_dir():
     return d
 
 
-def backup_cache_dir():
-    """写前备份的本地缓存目录（app_data_dir/backups）。
+def probe_writable_dir(d):
+    """探测目录是否可写，返回 (ok, error)。
 
-    备份挪到本地缓存后，照片目录里不再出现 .igt_bak_* 隐藏文件；
-    即使删除失败也只在本地缓存占空间，可由 purge_backup_cache 回收。
+    成功返回 (True, None)；失败不抛出，返回 (False, 异常对象) 供调用方
+    写日志/分类提示。先 makedirs 再实际写一个探针文件：已存在的目录
+    （如 /Applications 下 root 所有、只读挂载/隔离运行）makedirs 会直接
+    成功，仅靠权限位判断会误判为可写。
     """
-    env_dir = os.environ.get('IMAGE_TAGGER_BACKUP_DIR')
-    d = env_dir if env_dir else os.path.join(app_data_dir(), 'backups')
     try:
         os.makedirs(d, exist_ok=True)
-    except OSError:
-        return None
-    return d
+        if not os.path.isdir(d):
+            return False, NotADirectoryError(f'not a directory: {d}')
+        fd, probe = tempfile.mkstemp(prefix='.igt_probe_', dir=d)
+        os.close(fd)
+        os.remove(probe)
+        return True, None
+    except OSError as e:
+        return False, e
+
+
+def _ensure_writable_dir(d):
+    """确保目录存在且当前用户可写；成功返回 True，失败返回 False（不抛出）。"""
+    return probe_writable_dir(d)[0]
+
+
+def _backup_cache_candidates():
+    """写前备份缓存的候选目录（按优先级去重）：
+    1. 程序所在目录/backups —— 用户可见；打包运行 .app 时即 .app 所在目录
+    2. 程序数据目录/backups —— 程序目录只读/无权限时的回退（旧版默认位置）
+    """
+    cands = []
+    seen = set()
+    for d in (os.path.join(program_dir(), 'backups'),
+              os.path.join(app_data_dir(), 'backups')):
+        try:
+            key = os.path.realpath(d)
+        except OSError:
+            key = d
+        if key in seen:
+            continue
+        seen.add(key)
+        cands.append(d)
+    return cands
+
+
+def backup_cache_probe_dirs():
+    """按 backup_cache_dir 的实际优先级返回需要探测的缓存目录。
+
+    IMAGE_TAGGER_BACKUP_DIR 环境变量存在时只探测该目录（与
+    backup_cache_dir 的行为保持一致，失败后直接回退系统临时目录/源文件目录，
+    不再尝试程序目录或数据目录）；否则返回程序目录/backups 与数据目录/backups。
+    供批量处理前的可写性预检复用，以拿到每个目录失败的具体异常写日志。
+    """
+    env_dir = os.environ.get('IMAGE_TAGGER_BACKUP_DIR')
+    if env_dir:
+        return [env_dir]
+    return _backup_cache_candidates()
+
+
+def backup_cache_dir():
+    """写前备份的缓存目录。
+
+    优先级：IMAGE_TAGGER_BACKUP_DIR 环境变量（测试隔离/手动指定）→
+    程序所在目录/backups（打包运行 .app 时即 .app 所在的父目录）→
+    程序数据目录/backups（程序目录不可写时回退，如只读卷/隔离运行）→ None
+    （返回 None 时调用方回退系统临时目录，仍不可写再回退源文件同目录）。
+
+    备份写完即删，仅在写入异常中断时短暂保留；删除失败也只占缓存目录
+    空间，可由 purge_backup_cache 回收。
+    """
+    for d in backup_cache_probe_dirs():
+        if _ensure_writable_dir(d):
+            return d
+    return None
 
 
 def ledger_path():
@@ -255,6 +360,8 @@ def _is_active_write(path):
 
 def _reclaim(path, stats, category):
     """回收单个残留文件：删除失败时截断为 0 并告警。"""
+    if is_protected_backup_path(path):
+        return False
     st = _safe_stat(path)
     size = st.st_size if st else 0
     try:
@@ -410,6 +517,10 @@ def cleanup_folder(folder, *, backup_grace_seconds=DEFAULT_BACKUP_GRACE_SECONDS,
                     continue
 
                 if name.startswith(BAK_PREFIX):
+                    if is_protected_backup_path(path):
+                        # 等待延迟重试恢复的原始备份，绝不自动删除
+                        stats['protected'].append(path)
+                        continue
                     # 0 字节也要过新鲜宽限期：可能是另一实例刚 mkstemp 还没写完；
                     # 非空备份超过宽限期才清
                     removable = ((size == 0 and age >= FRESH_FILE_GRACE_SECONDS)
@@ -475,11 +586,8 @@ def schedule_folder_cleanup(folder, **kwargs):
     return t
 
 
-def purge_backup_cache(max_age_seconds=DEFAULT_BACKUP_GRACE_SECONDS):
-    """清理本地备份缓存目录中的陈旧备份，返回 (删除数, 释放字节数)。"""
-    cache = backup_cache_dir()
-    if not cache or not os.path.isdir(cache):
-        return 0, 0
+def _purge_backup_dir(cache, max_age_seconds):
+    """清理单个备份缓存目录中陈旧/空备份，返回 (删除数, 释放字节数)。"""
     stats = {'removed': [], 'failed': [], 'protected': [], 'kept_recent': [],
              'kept_orphan_tmp': [], 'skipped_active': [], 'freed_bytes': 0}
     now = time.time()
@@ -491,6 +599,8 @@ def purge_backup_cache(max_age_seconds=DEFAULT_BACKUP_GRACE_SECONDS):
         if not name.startswith(BAK_PREFIX):
             continue
         path = os.path.join(cache, name)
+        if is_protected_backup_path(path):
+            continue
         st = _safe_stat(path)
         if st is None:
             continue
@@ -501,6 +611,35 @@ def purge_backup_cache(max_age_seconds=DEFAULT_BACKUP_GRACE_SECONDS):
         if st.st_size == 0 or age >= max_age_seconds:
             _reclaim(path, stats, 'cache_bak')
     return len(stats['removed']), stats['freed_bytes']
+
+
+def purge_backup_cache(max_age_seconds=DEFAULT_BACKUP_GRACE_SECONDS):
+    """清理备份缓存目录中的陈旧备份，返回 (删除数, 释放字节数)。
+
+    同时清理当前缓存目录（程序所在目录/backups 或环境变量指定目录）与
+    旧版默认位置（程序数据目录/backups）：升级后旧位置可能残留崩溃或
+    删除失败留下的备份，不能成为无人回收的孤儿文件。
+    """
+    dirs = []
+    seen = set()
+    for d in (backup_cache_dir(), os.path.join(app_data_dir(), 'backups')):
+        if not d or not os.path.isdir(d):
+            continue
+        try:
+            key = os.path.realpath(d)
+        except OSError:
+            key = d
+        if key in seen:
+            continue
+        seen.add(key)
+        dirs.append(d)
+    removed = 0
+    freed = 0
+    for cache in dirs:
+        r, f = _purge_backup_dir(cache, max_age_seconds)
+        removed += r
+        freed += f
+    return removed, freed
 
 
 def purge_backup_cache_async(max_age_seconds=DEFAULT_BACKUP_GRACE_SECONDS):

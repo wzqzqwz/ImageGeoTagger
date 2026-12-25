@@ -21,7 +21,7 @@ from utils.i18n import _
 from utils.logging_utils import log_exc
 from utils.cleanup_utils import schedule_folder_cleanup
 from utils.platform_utils import _thread_is_alive, parse_dropped_paths
-from utils.exif_utils import set_raw_write_sidecar
+from utils.exif_utils import set_raw_write_sidecar, format_write_error
 from utils.app_paths import app_data_dir
 try:
     from tkinterdnd2 import DND_FILES
@@ -463,8 +463,10 @@ class GeoTab:
         try:
             self.extract_image_info(folder, only_wpd=getattr(self, '_only_wpd_cache', False))
         except Exception as e:
-            self.root_after(lambda e=e: messagebox.showerror(
-                _("错误"), _("提取图像信息时出错: ") + str(e)))
+            log_exc()
+            reason = format_write_error(e, folder)
+            self.root_after(lambda reason=reason: messagebox.showerror(
+                _("错误"), _("提取图像信息时出错: ") + reason))
         finally:
             schedule_folder_cleanup(folder)
             self.root_after(lambda t=threading.current_thread(): self.update_ui_state(False, t))
@@ -473,8 +475,10 @@ class GeoTab:
         try:
             self.process_location_info()
         except Exception as e:
-            self.root_after(lambda e=e: messagebox.showerror(
-                _("错误"), _("处理位置信息时出错: ") + str(e)))
+            log_exc()
+            reason = format_write_error(e)
+            self.root_after(lambda reason=reason: messagebox.showerror(
+                _("错误"), _("处理位置信息时出错: ") + reason))
         finally:
             schedule_folder_cleanup(getattr(self, '_last_scan_folder', '') or '')
             self.root_after(lambda t=threading.current_thread(): self.update_ui_state(False, t))
@@ -499,7 +503,8 @@ class GeoTab:
     def extract_image_info(self, folder, only_wpd=False):
         if not os.path.isdir(folder):
             self.root_after(lambda f=folder: self.show_messagebox(
-                "warning", _("警告"), _("文件不存在: ") + str(f)))
+                "warning", _("警告"),
+                _("文件不存在: ") + os.path.basename(str(f).rstrip(os.sep))))
             return
         # 记录当前扫描目录：处理线程收尾时据此自动清理写入残留
         self._last_scan_folder = folder
@@ -813,9 +818,10 @@ class GeoTab:
                     _("结果已成功导出到:\n") + export_file))
             except Exception as e:
                 log_exc()
-                self.app.post_to_ui(lambda e=str(e): self.show_messagebox(
+                reason = format_write_error(e, export_file)
+                self.app.post_to_ui(lambda reason=reason: self.show_messagebox(
                     "error", _("导出失败"),
-                    _("导出时发生错误:\n") + e))
+                    _("导出时发生错误:\n") + reason))
             finally:
                 # 导出结束恢复按钮；期间若有后台任务启动，
                 # 按钮状态由 update_ui_state 统一管理，不覆盖
