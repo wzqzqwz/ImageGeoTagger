@@ -1791,8 +1791,8 @@ def _restore_from_backup(backup_path, file_path, consume_backup=False):
 # 写入失败且用备份恢复原文件也失败时，原始备份是唯一完整原始副本：
 #   1. 立即登记保护（cleanup_utils.protect_backup_path），调用方 finally、
 #      清理线程在恢复完成前都不能删除/截断它；
-#   2. 尝试再复制一份 <原文件>.igt_backup_<时间戳> 到原文件同目录；即使
-#      复制失败（目录不可写/被锁等），原始备份也保留在登记路径；
+#   2. 尝试再复制一份 <原文件名>.igt_backup_<时间戳> 到程序备份缓存目录
+#      （不放在原文件同目录）；即使复制失败，原始备份也保留在登记路径；
 #   3. 记入待恢复队列，本批其它文件全部处理完后调用
 #      retry_pending_restores() 统一重试恢复；成功即清理备份，失败则继续
 #      保留备份与记录，供后续批次再次尝试。
@@ -2080,7 +2080,7 @@ def _run_exiftool_impl(args, file_path, strict=False, external_backup=None,
 
     写前备份：覆盖写入前先把原文件完整复制到备份缓存目录
     （默认「程序所在目录/backups」，不可写时回退程序数据目录/backups，
-    再回退系统临时目录，最后兜底源文件同目录），写入成功后
+    再回退系统临时目录，绝不写入原照片所在目录），写入成功后
     删除备份，任何异常路径（ExifTool 失败/被中断/严格校验不通过）都会自动
     用备份恢复原文件。全部候选目录都不可写时抛出 BackupError，异常消息
     只保留面向使用者的简短原因（如「无法创建写入前备份：没有写入权限」），
@@ -2202,8 +2202,8 @@ def _run_exiftool_impl(args, file_path, strict=False, external_backup=None,
                     restore_err = restore_exc
                     log_exc()
         # 恢复失败时绝不删除备份：备份是此时唯一的原始副本。
-        # 1) 尝试复制为 原文件名.igt_backup_<时间戳> 保留在原文件同目录；
-        #    即使复制失败（目录不可写/被锁定等），也保留原始备份路径；
+        # 1) 尝试复制一份 <原文件名>.igt_backup_<时间戳> 到程序备份缓存目录
+        #    （绝不放原文件同目录）；即使复制失败，也保留原始备份路径；
         # 2) 原始备份登记保护（调用方 finally / 清理线程均不得删除/截断）；
         # 3) 登记待延迟恢复队列，本批其它文件处理完后重试恢复。
         if backup_exists and not restore_ok:
@@ -2216,15 +2216,27 @@ def _run_exiftool_impl(args, file_path, strict=False, external_backup=None,
                     f"{type(restore_err).__name__ if restore_err else 'Unknown'}: "
                     f"{restore_err}")
                 raise
-            keep_name = f"{file_path}.igt_backup_{_now_str()}"
+            keep_name = ''
             keep_ok = False
-            try:
-                shutil.copy2(backup_path, keep_name)
+            stamp = _now_str()
+            base_name = os.path.basename(file_path)
+            keep_dirs = []
+            for kd in (_backup_cache_dir(),
+                       os.path.dirname(os.path.abspath(backup_path))):
+                if kd and kd not in keep_dirs:
+                    keep_dirs.append(kd)
+            for kd in keep_dirs:
+                cand = os.path.join(kd, f"{base_name}.igt_backup_{stamp}")
+                try:
+                    shutil.copy2(backup_path, cand)
+                except Exception as keep_exc:
+                    log_warning(
+                        f"保留恢复副本失败（原始备份继续保留）: {file_path} - "
+                        f"{cand} - {type(keep_exc).__name__}: {keep_exc}")
+                    continue
+                keep_name = cand
                 keep_ok = True
-            except Exception as keep_exc:
-                log_warning(
-                    f"保留恢复副本失败（原始备份继续保留）: {file_path} - "
-                    f"{keep_name} - {type(keep_exc).__name__}: {keep_exc}")
+                break
             _register_pending_restore(
                 file_path=file_path, backup_path=backup_path,
                 keep_path=keep_name if keep_ok else '',
@@ -2281,15 +2293,14 @@ def _backup_name_parts(file_path):
 
 
 def _make_backup(file_path):
-    """写前备份：依次尝试程序目录/数据目录备份缓存、系统临时目录、
-    源文件同目录，确保任一处可写时写入仍能继续。
+    """写前备份：只写入程序目录/数据目录备份缓存（或环境变量指定目录），
+    不可写时回退系统临时目录，绝不写入原照片所在目录。
 
     默认优先放到程序所在目录/backups（用户可见，便于确认备份位置），
     避免把 .igt_bak_* 隐藏文件写进照片目录；该目录不可写时回退程序数据
     目录/backups（~/.imagegeotagger/backups），仍不可用再回退系统临时目录。
-    当以上位置全部不可写（如 macOS 权限/沙箱限制、只读卷、磁盘满）时，
-    最后尝试把备份放到源文件同目录（成功写完即删除；仅异常中断时可能
-    短暂残留，由目录清理回收），避免所有文件在备份阶段直接失败。
+    以上位置全部不可写（如权限/沙箱限制、只读卷、磁盘满）时直接抛出
+    BackupError 中止写入，绝不把备份落到源文件同目录。
 
     备份文件名形如
       .igt_bak_<时间戳>_<原文件名>_<随机8位>.<扩展名>
@@ -2316,10 +2327,9 @@ def _make_backup(file_path):
         raise BackupError(
             _("无法创建写入前备份：") + _("源文件不存在或无法读取"),
             detail=f"{type(e).__name__}: {e}")
-    source_dir = os.path.dirname(os.path.abspath(file_path))
     # 候选顺序：配置的备份缓存（程序目录/数据目录或环境变量）→ 系统临时目录
-    # → 源文件同目录（最后兜底；None 表示系统临时目录，避免与源目录重复）
-    candidates = [_backup_cache_dir(), None, source_dir]
+    # （None 表示系统临时目录；绝不回退源文件同目录）
+    candidates = [_backup_cache_dir(), None]
     attempts = []  # [(label, exc)]
     tried_dirs = set()
     for d in candidates:
@@ -2370,13 +2380,14 @@ def preflight_backup_writability(file_paths):
     """批量写入前一次性检查写前备份位置是否可用。
 
     按实际写入的候选顺序探测：备份缓存（环境变量 或 程序目录/backups、
-    数据目录/backups）→ 系统临时目录 → 各源文件所在目录（最后兜底）。
+    数据目录/backups）→ 系统临时目录。不再把源文件所在目录作为兜底
+    探测，因为写前备份绝不写入原照片所在目录。
     任一位置可写即返回 (True, '')；全部不可写时返回
     (False, 简明提示文案)，并逐目录把真实异常写入日志，供界面只提示一次，
     避免批量处理逐个文件重试刷屏。
 
     Args:
-        file_paths: 待处理文件路径列表（用于提取源文件目录候选）。
+        file_paths: 待处理文件路径列表（保留参数以兼容调用方签名，不参与探测）。
 
     Returns:
         tuple[bool, str]: (是否可用, 全部不可用时的用户提示)
@@ -2401,31 +2412,10 @@ def preflight_backup_writability(file_paths):
     except Exception:
         tmp_key = tmp_dir
     if tmp_key not in seen:
-        seen.add(tmp_key)
         ok, err = cleanup_utils.probe_writable_dir(tmp_dir)
         if ok:
             return True, ''
         attempts.append((tmp_dir, err))
-    # 源文件同目录（最后兜底）：按目录去重逐个探测，任一可写即可继续
-    source_dirs = []
-    for p in file_paths or ():
-        try:
-            d = os.path.dirname(os.path.abspath(os.fspath(p)))
-        except Exception:
-            continue
-        try:
-            key = os.path.realpath(d)
-        except Exception:
-            key = d
-        if key in seen:
-            continue
-        seen.add(key)
-        source_dirs.append(d)
-    for d in source_dirs:
-        ok, err = cleanup_utils.probe_writable_dir(d)
-        if ok:
-            return True, ''
-        attempts.append((d, err))
     if not attempts:
         # 没有任何可探测目录（空文件列表且标准目录均不存在等）：保守放行，
         # 由具体写入按原有路径报错

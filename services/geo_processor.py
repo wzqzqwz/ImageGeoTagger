@@ -110,10 +110,10 @@ def process_location_info(a_list, b_list, gps_data,
             and getattr(img, 'dt', None) and img.dt != datetime.min
         ]
 
-    # 批量写入前只做一次写前备份可写性预检：当程序目录/数据目录/临时目录
-    # 以及所有源文件目录都不可写时一次性提示并中止，避免每个文件在备份
-    # 阶段失败后反复重试(1/3)(2/3)(3/3)刷屏。只要有任一可用位置（包括
-    # 源文件同目录兜底）就继续正常处理。
+    # 批量写入前只做一次写前备份可写性预检：当程序目录/数据目录备份缓存
+    # 与系统临时目录都不可写时一次性提示并中止（绝不回退到源文件所在目录），
+    # 避免每个文件在备份阶段失败后反复重试(1/3)(2/3)(3/3)刷屏。
+    # 只要备份缓存或系统临时目录有任一可用位置就继续正常处理。
     if preflight_paths:
         try:
             backup_ok, backup_msg = preflight_backup_writability(

@@ -46,7 +46,7 @@ TMP_SUFFIX = '_exiftool_tmp'
 STALE_TMP_PREFIX = '.igt_stale_tmp_'
 # 写前备份前缀（tempfile.mkstemp(prefix='.igt_bak_')）
 BAK_PREFIX = '.igt_bak_'
-# 恢复失败时特意保留的备份标记（<原路径>.igt_backup_<时间戳>）
+# 恢复失败时特意保留的备份标记（<原文件名>.igt_backup_<时间戳>，存于备份缓存目录）
 KEEP_BACKUP_MARK = '.igt_backup_'
 
 # 非空历史备份的自动清理宽限期：崩溃时它可能是唯一的原始副本，留足人工找回时间
@@ -161,8 +161,8 @@ def backup_cache_probe_dirs():
     """按 backup_cache_dir 的实际优先级返回需要探测的缓存目录。
 
     IMAGE_TAGGER_BACKUP_DIR 环境变量存在时只探测该目录（与
-    backup_cache_dir 的行为保持一致，失败后直接回退系统临时目录/源文件目录，
-    不再尝试程序目录或数据目录）；否则返回程序目录/backups 与数据目录/backups。
+    backup_cache_dir 的行为保持一致，失败后直接回退系统临时目录，
+    绝不回退原照片所在目录）；否则返回程序目录/backups 与数据目录/backups。
     供批量处理前的可写性预检复用，以拿到每个目录失败的具体异常写日志。
     """
     env_dir = os.environ.get('IMAGE_TAGGER_BACKUP_DIR')
@@ -177,7 +177,7 @@ def backup_cache_dir():
     优先级：IMAGE_TAGGER_BACKUP_DIR 环境变量（测试隔离/手动指定）→
     程序所在目录/backups（打包运行 .app 时即 .app 所在的父目录）→
     程序数据目录/backups（程序目录不可写时回退，如只读卷/隔离运行）→ None
-    （返回 None 时调用方回退系统临时目录，仍不可写再回退源文件同目录）。
+    （返回 None 时调用方回退系统临时目录；绝不回退原照片所在目录）。
 
     备份写完即删，仅在写入异常中断时短暂保留；删除失败也只占缓存目录
     空间，可由 purge_backup_cache 回收。

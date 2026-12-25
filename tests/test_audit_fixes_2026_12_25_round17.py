@@ -3,7 +3,8 @@
 覆盖：
   - 结果窗口/异常只展示使用者能看懂的简短原因（不暴露完整目录、
     临时备份文件名、Errno）；完整诊断细节只写日志
-  - 写前备份最后兜底放到源文件同目录，成功写完删除；失败时能从该备份恢复
+  - 写前备份只写入备份缓存目录或回退系统临时目录（绝不写入源文件同目录），
+    成功写完删除、失败从备份恢复
   - 批量处理前一次性检查备份位置可写性，全部不可写时只提示一次并中止
 """
 
@@ -41,7 +42,7 @@ class TestUserFacingBackupError:
         assert 'Errno' not in msg and 'Operation not permitted' not in msg
         # 详细诊断信息在日志（每个候选目录一条 + 最终汇总）
         attempt_logs = [w for w in warnings if '写前备份尝试失败' in w]
-        assert len(attempt_logs) == 3  # cache / 临时目录 / 源文件同目录
+        assert len(attempt_logs) == 2  # cache / 临时目录（不含源文件同目录）
         assert all('Operation not permitted' in w for w in attempt_logs)
         assert str(cache) in attempt_logs[0]
         assert any('写前备份失败（已尝试全部候选目录）' in w for w in warnings)
@@ -77,52 +78,56 @@ class TestUserFacingBackupError:
         assert any('无法读取源文件大小' in w for w in warnings)
 
 
-class TestBackupSourceDirFallback:
-    def test_falls_back_to_source_dir_when_cache_and_temp_unwritable(
+class TestBackupTempDirFallbackNotSourceDir:
+    """缓存目录不可写时回退系统临时目录，绝不回退源文件所在目录（R24 更新）。"""
+
+    @staticmethod
+    def _patch_temp_fallback(eu, monkeypatch, tmp_path, cache, sys_tmp):
+        monkeypatch.setattr(eu, '_backup_cache_dir', lambda: str(cache))
+        monkeypatch.setattr(eu.tempfile, 'gettempdir', lambda: str(sys_tmp))
+        monkeypatch.setattr(eu, 'log_warning', lambda *a, **k: None)
+        real_mkstemp = eu.tempfile.mkstemp
+
+        def fake_mkstemp(*a, **k):
+            d = k.get('dir')
+            if d == str(cache):
+                raise PermissionError(1, 'Operation not permitted')
+            if d is None:
+                k['dir'] = str(sys_tmp)
+            return real_mkstemp(*a, **k)
+
+        monkeypatch.setattr(eu.tempfile, 'mkstemp', fake_mkstemp)
+
+    def test_falls_back_to_temp_dir_not_source_dir_when_cache_unwritable(
             self, tmp_path, monkeypatch):
         import utils.exif_utils as eu
         src = tmp_path / 'photo.NEF'
         src.write_bytes(b'RAW-CONTENT')
         cache = tmp_path / 'cache'
         cache.mkdir()
-        monkeypatch.setattr(eu, '_backup_cache_dir', lambda: str(cache))
-        monkeypatch.setattr(eu, 'log_warning', lambda *a, **k: None)
-        real_mkstemp = eu.tempfile.mkstemp
-
-        def fake_mkstemp(*a, **k):
-            d = k.get('dir')
-            if d is None or d == str(cache):
-                raise PermissionError(1, 'Operation not permitted')
-            return real_mkstemp(*a, **k)
-
-        monkeypatch.setattr(eu.tempfile, 'mkstemp', fake_mkstemp)
+        sys_tmp = tmp_path / 'sys_tmp'
+        sys_tmp.mkdir()
+        self._patch_temp_fallback(eu, monkeypatch, tmp_path, cache, sys_tmp)
         bak = eu._make_backup(str(src))
         try:
-            assert os.path.dirname(bak) == str(src.parent)
+            assert os.path.dirname(bak) == str(sys_tmp)
             assert os.path.basename(bak).startswith('.igt_bak_')
             with open(bak, 'rb') as fh:
                 assert fh.read() == b'RAW-CONTENT'
+            assert list(tmp_path.glob('.igt_bak_*')) == []
         finally:
             eu._safe_remove(bak)
 
-    def test_source_dir_backup_deleted_after_successful_write(
+    def test_temp_fallback_backup_deleted_after_successful_write(
             self, tmp_path, monkeypatch):
         import utils.exif_utils as eu
         src = tmp_path / 'photo.NEF'
         src.write_bytes(b'ORIGINAL')
         cache = tmp_path / 'cache'
         cache.mkdir()
-        monkeypatch.setattr(eu, '_backup_cache_dir', lambda: str(cache))
-        monkeypatch.setattr(eu, 'log_warning', lambda *a, **k: None)
-        real_mkstemp = eu.tempfile.mkstemp
-
-        def fake_mkstemp(*a, **k):
-            d = k.get('dir')
-            if d is None or d == str(cache):
-                raise PermissionError(1, 'Operation not permitted')
-            return real_mkstemp(*a, **k)
-
-        monkeypatch.setattr(eu.tempfile, 'mkstemp', fake_mkstemp)
+        sys_tmp = tmp_path / 'sys_tmp'
+        sys_tmp.mkdir()
+        self._patch_temp_fallback(eu, monkeypatch, tmp_path, cache, sys_tmp)
         monkeypatch.setattr(eu, 'get_exiftool_cached',
                             lambda: (True, '/fake/exiftool'))
 
@@ -134,27 +139,20 @@ class TestBackupSourceDirFallback:
         monkeypatch.setattr(eu, '_execute_exiftool', fake_execute)
         eu._run_exiftool_impl(['-XMP:GPSLatitude=1'], str(src))
         assert src.read_bytes() == b'UPDATED'
-        # 成功后源文件同目录备份应被删除
+        # 成功后备份删除，源文件同目录从未出现备份
         assert list(tmp_path.glob('.igt_bak_*')) == []
+        assert list(sys_tmp.glob('.igt_bak_*')) == []
 
-    def test_failed_write_restores_from_source_dir_backup(
+    def test_failed_write_restores_from_temp_fallback_backup(
             self, tmp_path, monkeypatch):
         import utils.exif_utils as eu
         src = tmp_path / 'photo.NEF'
         src.write_bytes(b'ORIGINAL')
         cache = tmp_path / 'cache'
         cache.mkdir()
-        monkeypatch.setattr(eu, '_backup_cache_dir', lambda: str(cache))
-        monkeypatch.setattr(eu, 'log_warning', lambda *a, **k: None)
-        real_mkstemp = eu.tempfile.mkstemp
-
-        def fake_mkstemp(*a, **k):
-            d = k.get('dir')
-            if d is None or d == str(cache):
-                raise PermissionError(1, 'Operation not permitted')
-            return real_mkstemp(*a, **k)
-
-        monkeypatch.setattr(eu.tempfile, 'mkstemp', fake_mkstemp)
+        sys_tmp = tmp_path / 'sys_tmp'
+        sys_tmp.mkdir()
+        self._patch_temp_fallback(eu, monkeypatch, tmp_path, cache, sys_tmp)
         monkeypatch.setattr(eu, 'get_exiftool_cached',
                             lambda: (True, '/fake/exiftool'))
 
@@ -168,6 +166,7 @@ class TestBackupSourceDirFallback:
             eu._run_exiftool_impl(['-XMP:GPSLatitude=1'], str(src))
         assert src.read_bytes() == b'ORIGINAL'
         assert list(tmp_path.glob('.igt_bak_*')) == []
+        assert list(sys_tmp.glob('.igt_bak_*')) == []
 
 
 class TestBackupPreflight:
@@ -202,9 +201,9 @@ class TestBackupPreflight:
                        '请检查系统权限设置或磁盘空间。')
         assert str(cache) not in msg and str(tmpdir) not in msg
         assert str(src.parent) not in msg
-        assert calls == [str(cache), str(tmpdir), str(src.parent)]
+        assert calls == [str(cache), str(tmpdir)]
         details = [w for w in warnings if '写前备份预检失败' in w]
-        assert len(details) == 4  # 3 个目录 + 最终汇总
+        assert len(details) == 3  # 2 个目录 + 最终汇总
         assert all('Operation not permitted' in w for w in details)
 
     def test_disk_full_preflight_message(self, tmp_path, monkeypatch):
@@ -256,8 +255,9 @@ class TestBackupPreflight:
         assert ok is True and msg == ''
         assert calls == [str(cache), str(tmpdir)]
 
-    def test_source_dir_writable_after_standard_failures(self, tmp_path,
-                                                         monkeypatch):
+    def test_source_dir_writable_does_not_rescue_failed_standard_dirs(
+            self, tmp_path, monkeypatch):
+        """缓存与系统临时目录均不可写时，即使源文件目录可写也判预检失败且不探测它"""
         import utils.exif_utils as eu
         cache = tmp_path / 'cache'
         tmpdir = tmp_path / 'tmp'
@@ -273,8 +273,8 @@ class TestBackupPreflight:
 
         calls = self._patch_probe(eu, monkeypatch, probe)
         ok, msg = eu.preflight_backup_writability([str(src)])
-        assert ok is True and msg == ''
-        assert calls == [str(cache), str(tmpdir), str(src.parent)]
+        assert ok is False and '无法创建写入前备份' in msg
+        assert calls == [str(cache), str(tmpdir)]
 
 
 class TestGeoProcessorPreflightAndMessage:

@@ -44,9 +44,9 @@ class TestBackupFailureReason:
         assert 'No space left on device' not in msg
         assert str(cache) not in msg
         assert '.igt_bak_' not in msg
-        # 完整诊断细节写日志：每个候选目录（缓存/临时/源文件同目录）逐条记录
+        # 完整诊断细节写日志：每个候选目录（缓存/系统临时目录，不含源文件目录）逐条记录
         attempt_warnings = [w for w in warnings if '写前备份尝试失败' in w]
-        assert len(attempt_warnings) == 3
+        assert len(attempt_warnings) == 2
         assert all('No space left on device' in w for w in attempt_warnings)
         assert str(cache) in attempt_warnings[0]
         assert any('写前备份失败（已尝试全部候选目录）' in w
@@ -54,7 +54,7 @@ class TestBackupFailureReason:
         assert 'No space left on device' in getattr(ei.value, 'detail', '')
 
     def test_duplicate_fallback_dir_not_tried_twice(self, tmp_path, monkeypatch):
-        """缓存目录不可用时，系统临时目录只尝试一次，最后再尝试源文件同目录"""
+        """缓存目录不可用时只回退系统临时目录一次，绝不回退源文件同目录"""
         import utils.exif_utils as eu
         src = tmp_path / 'a.NEF'
         src.write_bytes(b'data')
@@ -69,7 +69,7 @@ class TestBackupFailureReason:
         monkeypatch.setattr(eu, 'log_warning', lambda *a, **k: None)
         with pytest.raises(Exception, match='无法创建写入前备份'):
             eu._make_backup(str(src))
-        assert dirs == [None, str(src.parent)]
+        assert dirs == [None]
 
 
 class TestStaleTmpBlocked:
