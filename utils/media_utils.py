@@ -87,6 +87,9 @@ def parse_datetime_from_filename(filename):
         return None
     # 去掉文件扩展名，只解析文件名的 stem 部分
     name_without_ext = Path(filename).stem
+    # 日期页会纳入 .igt_bak_* 备份文件：先剥掉程序写前备份前缀
+    # （.igt_bak_YYYYMMDD-HHMMSS_），避免把备份生成时间误解析为拍摄时间
+    name_without_ext = re.sub(r'^\.igt_bak_\d{8}-\d{6}_', '', name_without_ext)
     for pattern in DATETIME_PATTERNS:
         match = re.search(pattern, name_without_ext)
         if match:

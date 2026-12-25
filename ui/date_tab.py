@@ -34,7 +34,7 @@ from utils.recycle_bin import send_to_recycle_bin
 from ui.tk_safe import safe_after
 from utils.i18n import _, get_language
 from utils.logging_utils import log_exc, log_warning
-from utils.cleanup_utils import schedule_folder_cleanup
+from utils.cleanup_utils import schedule_folder_cleanup, is_protected_backup_path
 from services.export_service import csv_safe
 from models.media_file import FileStatus, status_text, status_sort_key
 try:
@@ -1034,14 +1034,21 @@ class DateTab:
                 # 其中普通命名的照片不应被纳入扫描与后续写入
                 dirs[:] = [d for d in dirs if not d.startswith('.')]
                 for f in fs:
-                    # 跳过隐藏文件（.igt_bak_*/.igt_tmp_* 备份临时文件、
-                    # macOS AppleDouble ._* 等），避免被当作新照片处理
-                    if f.startswith('.'):
+                    # 日期处理入口按需求纳入残留的 .igt_bak_* 写前备份（便于通过
+                    # 改日期/重命名找回并恢复为正常可见文件）；其它隐藏文件
+                    # （._ AppleDouble、.DS_Store、.igt_tmp_* 等）仍跳过。
+                    # 隐藏子目录仍不进入；地理页「提取图像信息」保持排除全部备份。
+                    if f.startswith('.') and not f.startswith('.igt_bak_'):
                         continue
                     ext = os.path.splitext(f)[1].lower()
                     if ext not in ALL_MEDIA_EXTENSIONS:
                         continue
-                    all_files.append(os.path.join(r, f))
+                    fp = os.path.join(r, f)
+                    # 仍处于延迟恢复保护中的备份是还原原照片的唯一原始副本，
+                    # 不纳入日期扫描列表，避免被改写或改名导致无法恢复
+                    if is_protected_backup_path(fp):
+                        continue
+                    all_files.append(fp)
             total = len(all_files)
 
             results = []
@@ -1503,6 +1510,9 @@ class DateTab:
             # 不纳入待处理列表（保持 FAILED，计入失败统计）
             if fi.get('scan_error'):
                 continue
+            # 扫描后新进入延迟恢复保护的备份文件不在处理阶段改写/改名
+            if is_protected_backup_path(fi.get('path', '')):
+                continue
             # 手动重命名/手动编辑过的文件不再自动处理（与 _refilter_files_for_mode 一致）：
             # 否则重命名模式会按手动编辑后的日期再次改名、
             # 更改日期模式会重写手动重命名后文件的 EXIF 日期
@@ -1540,6 +1550,8 @@ class DateTab:
         if fi.get('scan_error'):
             # 扫描阶段读取失败：没有日期可用，保持 FAILED 与失败原因
             return {'status': FileStatus.FAILED}
+        if is_protected_backup_path(fi.get('path', '')):
+            return {'status': FileStatus.SKIPPED}
         if not dry_run:
             if has_pending_restore(fi.get('path')):
                 # 文件写入失败且原文件待延迟恢复：本批不再重复写入，
@@ -1570,6 +1582,8 @@ class DateTab:
         if fi.get('scan_error'):
             # 扫描阶段读取失败：无日期可用，不能降级为"无拍摄日期"，保持 FAILED
             return {'status': FileStatus.FAILED}
+        if is_protected_backup_path(fi.get('path', '')):
+            return {'status': FileStatus.SKIPPED}
         fp = fi['path']
         # 复用扫描时缓存的 original_date（扫描已按 fallback_to_fs 解析过），
         # 避免重命名模式对每个文件重复读盘解析 EXIF
@@ -1625,6 +1639,8 @@ class DateTab:
     def _process_single_file(self, fi, operation_mode, dry_run, skip_existing,
                              rename_prefix_val, rename_suffix_val):
         """处理单个文件，返回 (结果分类, 需回填 fi 的字段字典)"""
+        if is_protected_backup_path(fi.get('path', '')):
+            return 'skipped', {'status': FileStatus.SKIPPED}
         if fi.get('scan_error'):
             # 扫描阶段读取失败的占位记录：保持 FAILED，纳入失败统计与重试列表
             return 'failed', {'status': FileStatus.FAILED}
@@ -1838,6 +1854,9 @@ class DateTab:
                 candidates.append((fi, file_path))
 
         for fi, file_path in candidates:
+            if is_protected_backup_path(file_path):
+                skipped_not_ready.append(fi)
+                continue
             st = fi.get('status')
             new_date_str = fi.get('new_date', '')
 
