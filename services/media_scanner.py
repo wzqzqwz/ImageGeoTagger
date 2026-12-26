@@ -9,12 +9,13 @@
 import os
 import threading
 from datetime import datetime
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import as_completed
 
 from config import (
     GEO_SCAN_EXTENSIONS, RAW_EXTENSIONS, PIE_SUPPORTED_EXTENSIONS,
     EXIFTOOL_XMP_GPS_EXTENSIONS,
 )
+from utils.io_pool import io_pool
 from utils.exif_utils import (
     extract_exif_metadata, extract_pil_gps,
     extract_raw_gps_with_exiftool, extract_media_datetime_exiftool,
@@ -121,7 +122,7 @@ def scan_folder(folder_path, progress_callback=None, only_process_with_date=Fals
     total = len(files)
     skipped_count = 0
 
-    # 线程数设为 CPU 核心数的 2 倍，最大 32
+    # 使用全局共享读写线程池：同一时刻最多 MAX_THREAD_WORKERS(6) 条线程读写文件
     _last_log_pct = -1
     _log_lock = threading.Lock()
     done = 0
@@ -159,7 +160,7 @@ def scan_folder(folder_path, progress_callback=None, only_process_with_date=Fals
                         _last_log_pct = pct
                         log_callback(done, total)
 
-    with ThreadPoolExecutor(max_workers=min(32, (os.cpu_count() or 4) * 2)) as pool:
+    with io_pool() as pool:
         # 分块提交，避免超大目录一次性持有全部 Future 对象导致内存峰值
         # （与 date_tab._scan_thread 的分块策略一致）
         pending = {}

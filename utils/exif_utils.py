@@ -53,6 +53,7 @@ except Exception:
 from config import (
     RAW_EXTENSIONS, VIDEO_EXTENSIONS, AUDIO_EXTENSIONS, RAW_XMP_SIDECAR,
     PIE_SUPPORTED_EXTENSIONS, EXIFREAD_EXTENSIONS, PIL_UNSUPPORTED_EXTENSIONS,
+    MAX_THREAD_WORKERS,
 )
 from utils.platform_utils import get_startupinfo, get_app_dir
 from utils.app_paths import is_network_path
@@ -83,9 +84,8 @@ _exiftool_cache = {'available': None, 'path': None}
 
 # 并发 ExifTool 子进程信号量：限制同时运行的 exiftool 数量，
 # 防止线程池全开时同时启动数十个 exiftool 进程导致低内存 OOM。
-# 4 并发的写入吞吐过低（每个文件需独立启动 perl 进程），
-# 按 CPU 核数提升并发以加快批量写入。
-EXIFTOOL_MAX_CONCURRENT = max(4, min(12, (os.cpu_count() or 4) * 2))
+# 上限不超过全局最大线程数（MAX_THREAD_WORKERS），与线程池 worker 数保持一致。
+EXIFTOOL_MAX_CONCURRENT = MAX_THREAD_WORKERS
 
 
 class _PoolExecutionError(Exception):

@@ -193,9 +193,9 @@ class TestCleanupFolder:
         tmp = tmp_path / 'e.NEF_exiftool_tmp'
         tmp.write_bytes(b'p')
         _age(tmp, OLD)
-        t = cu.schedule_folder_cleanup(str(tmp_path))
-        assert t is not None
-        t.join(timeout=5)
+        fut = cu.schedule_folder_cleanup(str(tmp_path))
+        assert fut is not None
+        fut.result(timeout=5)
         assert not tmp.exists()
 
     def test_remove_if_inactive_error_not_reported_as_active(self, monkeypatch):
@@ -257,9 +257,9 @@ class TestBackupCache:
         monkeypatch.setattr(cu, 'backup_cache_dir', lambda: str(cache))
         warnings = []
         monkeypatch.setattr(cu, 'log_warning', warnings.append)
-        t = cu.purge_backup_cache_async()
-        assert t is not None
-        t.join(timeout=5)
+        fut = cu.purge_backup_cache_async()
+        assert fut is not None
+        fut.result(timeout=5)
         assert not old.exists()
         assert any('已清理陈旧写前备份' in w for w in warnings)
 

@@ -117,6 +117,11 @@ DEFAULT_DRY_RUN = True  # 默认启用试运行模式，只预览不实际修改
 DEFAULT_RECURSIVE = True  # 默认递归扫描子目录
 DEFAULT_SKIP_EXISTING = True  # 默认跳过已有 EXIF 日期的文件
 
+# 全局最大并发线程数（所有线程池 worker 上限）
+# 扫描、日期处理、地理处理、批量编辑等所有 ThreadPoolExecutor 统一使用该值，
+# 不再按 CPU 核数动态放大，避免多核机器上同时开启过多线程把磁盘/NAS 带宽打满。
+MAX_THREAD_WORKERS = 6
+
 # ExifTool 搜索路径（Windows 系统）
 # ExifTool 是一个功能强大的元数据读写工具，用于处理 RAW/视频等文件
 # 如果用户在自定义位置安装了 ExifTool，可在此处添加搜索路径

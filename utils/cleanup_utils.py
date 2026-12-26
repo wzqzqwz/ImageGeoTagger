@@ -39,6 +39,7 @@ import time
 
 from utils.app_paths import app_data_dir as _base_data_dir, program_dir
 from utils.logging_utils import log_exc, log_warning
+from utils.io_pool import io_pool
 
 # ExifTool 在目标文件名后追加的临时后缀
 TMP_SUFFIX = '_exiftool_tmp'
@@ -549,10 +550,14 @@ def cleanup_folder(folder, *, backup_grace_seconds=DEFAULT_BACKUP_GRACE_SECONDS,
 
 
 def schedule_folder_cleanup(folder, **kwargs):
-    """在后台守护线程中清理目录残留，不阻塞调用方；同一目录去重。
+    """在全局共享读写线程池中清理目录残留，不阻塞调用方；同一目录去重。
+
+    清理会删除/截断文件，必须占用全程序统一的读写线程池配额（最多
+    MAX_THREAD_WORKERS 条），不再额外创建脱离上限的独立线程。
 
     Returns:
-        threading.Thread | None: 启动的线程；目录无效或已在清理时返回 None。
+        concurrent.futures.Future | None: 提交到全局池的 Future；
+            目录无效或同一目录已在清理时返回 None
     """
     try:
         if not folder or not os.path.isdir(folder):
@@ -588,9 +593,13 @@ def schedule_folder_cleanup(folder, **kwargs):
             with _running_lock:
                 _running_dirs.discard(key)
 
-    t = threading.Thread(target=_worker, daemon=True)
-    t.start()
-    return t
+    try:
+        return io_pool().submit(_worker)
+    except Exception:
+        with _running_lock:
+            _running_dirs.discard(key)
+        log_exc()
+        return None
 
 
 def _purge_backup_dir(cache, max_age_seconds):
@@ -650,7 +659,11 @@ def purge_backup_cache(max_age_seconds=DEFAULT_BACKUP_GRACE_SECONDS):
 
 
 def purge_backup_cache_async(max_age_seconds=DEFAULT_BACKUP_GRACE_SECONDS):
-    """启动时后台清理陈旧备份缓存。"""
+    """启动时在全局共享读写线程池中后台清理陈旧备份缓存。
+
+    Returns:
+        concurrent.futures.Future: 提交到全局池的 Future（便于测试等待完成）
+    """
     def _worker():
         try:
             removed, freed = purge_backup_cache(max_age_seconds)
@@ -660,6 +673,4 @@ def purge_backup_cache_async(max_age_seconds=DEFAULT_BACKUP_GRACE_SECONDS):
                     f"已清理陈旧写前备份 {removed} 个，释放 {freed / (1024 ** 3):.2f} GB")
         except Exception:
             log_exc()
-    t = threading.Thread(target=_worker, daemon=True)
-    t.start()
-    return t
+    return io_pool().submit(_worker)

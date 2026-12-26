@@ -18,6 +18,7 @@ from utils.exif_utils import (
     remove_gps_info, retry_pending_restores, format_write_error
 )
 from config import RAW_EXTENSIONS
+from utils.io_pool import io_pool
 from models.media_file import FileStatus, get_val, status_text
 from services.date_processor import (
     update_file_shooting_date, clear_file_shooting_date
@@ -1342,7 +1343,7 @@ class EditCoordinatesDialog:
             self._processing_acquired = False
 
     def _start_same_location_batch(self, lat_val, lon_val, alt_val, same_loc_files):
-        from concurrent.futures import ThreadPoolExecutor, as_completed
+        from concurrent.futures import as_completed
         total = len(same_loc_files)
         rw = self.results_window
         if rw and rw.window.winfo_exists():
@@ -1378,7 +1379,7 @@ class EditCoordinatesDialog:
             moves = []
             _lock = threading.Lock()
             try:
-                with ThreadPoolExecutor(max_workers=min(32, (os.cpu_count() or 4) * 2)) as pool:
+                with io_pool() as pool:
                     futs = {pool.submit(process_one, f): f for f in same_loc_files}
                     for fut in as_completed(futs):
                         ok, move = fut.result()
@@ -1985,7 +1986,7 @@ class BatchDateEditDialog:
                     self._release_if_acquired()
                 return
 
-            from concurrent.futures import ThreadPoolExecutor, as_completed
+            from concurrent.futures import as_completed
             from services.date_processor import update_file_shooting_date
 
             def process_one(fi):
@@ -2017,7 +2018,7 @@ class BatchDateEditDialog:
 
             def process():
                 try:
-                    with ThreadPoolExecutor(max_workers=min(8, (os.cpu_count() or 4) * 2)) as pool:
+                    with io_pool() as pool:
                         futs = {pool.submit(process_one, fi): fi for fi in self.selected_files}
                         for fut in as_completed(futs):
                             ok, err, fi = fut.result()
@@ -2414,7 +2415,7 @@ class BatchLocationEditDialog:
         self.window.destroy()
 
         import threading
-        from concurrent.futures import ThreadPoolExecutor, as_completed
+        from concurrent.futures import as_completed
 
         def process_one(fi):
             try:
@@ -2450,9 +2451,10 @@ class BatchLocationEditDialog:
             moves = []
             failure_errors = []
             _lock = threading.Lock()
+            completed = False
             try:
                 self.app.post_to_ui(lambda: self._update_results_progress(0, _("处理中...")))
-                with ThreadPoolExecutor(max_workers=min(8, (os.cpu_count() or 4) * 2)) as pool:
+                with io_pool() as pool:
                     futs = {pool.submit(process_one, fi): fi for fi in self.selected_files}
                     done = 0
                     for fut in as_completed(futs):
@@ -2475,15 +2477,13 @@ class BatchLocationEditDialog:
                                 self._update_results_progress(d / t * 100,
                                                               _("进度: ") + str(d) + "/" + str(total))
                             ))
-                self.app.post_to_ui(lambda s=success, f=failed, mv=moves,
-                                    errs=failure_errors:
-                                    self._on_loc_batch_done(s, f, mv, errs))
+                completed = True
             except Exception:
                 log_exc()
-                # 异常时不再走 _on_loc_batch_done（moves 可能不完整），只释放锁
-                self.app.post_to_ui(self._release_if_acquired)
             finally:
-                # 本批其它文件全部处理完后，重试恢复写入失败且保留备份的文件
+                # 先等本批其它文件全部处理完并重试恢复失败且保留备份的文件，
+                # 再发布完成结果/释放全局互斥锁（与 BatchDateEditDialog 一致），
+                # 避免新任务与尚未结束的延迟恢复并发操作同一文件
                 try:
                     retry_pending_restores()
                 except Exception:
@@ -2492,6 +2492,14 @@ class BatchLocationEditDialog:
                 # （_app_closing 为纯 Python 标志，工作线程安全）
                 if self._app_closing():
                     self._release_if_acquired()
+                if completed:
+                    self.app.post_to_ui(
+                        lambda s=success, f=failed, mv=moves,
+                        errs=failure_errors:
+                        self._on_loc_batch_done(s, f, mv, errs))
+                else:
+                    # 异常时不再走 _on_loc_batch_done（moves 可能不完整），只释放锁
+                    self.app.post_to_ui(self._release_if_acquired)
 
         t = threading.Thread(target=process, daemon=True)
         self.app.register_thread(t)

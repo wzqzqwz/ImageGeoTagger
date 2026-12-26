@@ -540,7 +540,17 @@ class ResultsWindow:
             # 顶层兜底：回收站调用异常时线程不能静默死亡，
             # 否则 release_processing 永不执行、全局互斥锁被永久占用
             try:
-                success, failed = send_to_recycle_bin(paths)
+                # RAW 的 GPS 可能存于 <file>.xmp sidecar：一并移入回收站，
+                # 避免本体移走后遗留孤儿 sidecar；计数仍只按媒体文件统计
+                sidecars = [p + '.xmp' for p in paths
+                            if os.path.isfile(p + '.xmp')]
+                _raw_ok, raw_failed = send_to_recycle_bin(paths + sidecars)
+                run_set = set(paths)
+                failed = [(p, e) for p, e in raw_failed if p in run_set]
+                for p, e in raw_failed:
+                    if p not in run_set:
+                        log_warning(f"sidecar 移至回收站失败: {p} - {e}")
+                success = len(paths) - len(failed)
             except Exception as e:
                 log_exc()
                 # 兜底必须保存全路径：_apply_delete_results 用全路径

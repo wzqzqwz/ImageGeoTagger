@@ -10,7 +10,7 @@ import time
 import functools
 from datetime import datetime
 from pathlib import Path
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import as_completed
 
 from services.date_processor import (
     MediaDateRenamer, update_file_shooting_date
@@ -24,6 +24,7 @@ from utils.exif_utils import (
     retry_pending_restores, has_pending_restore, format_write_error,
 )
 from config import ALL_MEDIA_EXTENSIONS, PIE_SUPPORTED_EXTENSIONS
+from utils.io_pool import io_pool
 from ui.dialogs import (
     EditShootingDateDialog, CompletionDialog
 )
@@ -774,8 +775,6 @@ class DateTab:
                 paths_cb = paths
             self.app.post_to_ui(
                 lambda s=success, f=failed, p=paths_cb: self._apply_delete_results(s, f, p))
-            self.app.post_to_ui(
-                lambda s=success, f=failed, p=paths: self._apply_delete_results(s, f, p))
 
         thread = threading.Thread(target=worker, daemon=True)
         self.app.register_thread(thread)
@@ -1143,7 +1142,7 @@ class DateTab:
 
             results = []
             error_count = 0
-            with ThreadPoolExecutor(max_workers=min(32, (os.cpu_count() or 4) * 2)) as pool:
+            with io_pool() as pool:
                 # 分块提交任务，避免一次性持有全部路径/任务对象导致内存峰值
                 pending = {}
                 count = 0
@@ -1798,7 +1797,6 @@ class DateTab:
     def _execute_retry_loop(self, to_process, operation_mode, dry_run, skip_existing,
                             rename_prefix_val, rename_suffix_val, stop_event=None):
         lock = threading.Lock()
-        max_workers = min(32, (os.cpu_count() or 4) * 2)
         ev = stop_event if stop_event is not None else getattr(self, '_stop_event', None)
 
         def _is_stopped():
@@ -1823,7 +1821,7 @@ class DateTab:
                     self.app.post_to_ui(lambda r=retry_round, c=len(to_process): (
                         self.status_var.set(_("重试第 ") + str(r) + _(" 轮, 剩余 ") + str(c) + _(" 个文件..."))))
 
-            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            with io_pool() as pool:
                 futs = {}
                 for fi in to_process:
                     futs[pool.submit(self._process_single_file, fi, operation_mode,
@@ -2112,7 +2110,7 @@ class DateTab:
                 done = 0
                 moves = []
 
-                with ThreadPoolExecutor(max_workers=min(32, (os.cpu_count() or 4) * 2)) as pool:
+                with io_pool() as pool:
                     futs = {pool.submit(process_one, fi): fi for fi in files_to_process}
                     for fut in as_completed(futs):
                         fi = futs[fut]

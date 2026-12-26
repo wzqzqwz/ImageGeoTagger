@@ -15,11 +15,12 @@ import os
 import threading
 import traceback
 from datetime import datetime, timedelta
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import as_completed
 
 from config import (
     RAW_EXTENSIONS, DEFAULT_TIME_THRESHOLD_MINUTES, MAX_ITERATIONS,
 )
+from utils.io_pool import io_pool
 from utils.exif_utils import (
     update_image_gps, update_raw_gps,
     preflight_backup_writability, retry_pending_restores,
@@ -149,10 +150,9 @@ def process_location_info(a_list, b_list, gps_data,
     iteration = 0
     updated_in_iteration = True
 
-    # 创建线程池，在整个处理过程中复用
-    max_workers = min(32, (os.cpu_count() or 4) * 2)
-    match_pool = ThreadPoolExecutor(max_workers=max_workers)
-    write_pool = ThreadPoolExecutor(max_workers=max_workers)
+    # 使用全局共享读写线程池（整个程序最多 6 条读写线程，多页面共用不叠加）
+    match_pool = io_pool()
+    write_pool = io_pool()
 
     try:
         # 迭代处理，直到没有文件可以匹配或达到最大迭代次数
@@ -318,8 +318,8 @@ def process_location_info(a_list, b_list, gps_data,
         # wait=True 确保所有已提交的写文件任务完成后再返回，
         # 避免窗口关闭时写入被截断导致文件损坏
         try:
-            match_pool.shutdown(wait=True)
-            write_pool.shutdown(wait=True)
+            match_pool.wait()
+            write_pool.wait()
         except Exception:
             log_exc()
 

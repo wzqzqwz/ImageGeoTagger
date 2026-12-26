@@ -86,8 +86,6 @@ def test_geo_processor_routes_images_only(monkeypatch):
 
 def test_geo_tab_instructions_are_image_only():
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    src = open(os.path.join(root, 'ui', 'geo_tab.py'),
-               encoding='utf-8').read()
     literals = set()
 
     def collect(path):
