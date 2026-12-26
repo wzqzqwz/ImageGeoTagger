@@ -43,15 +43,15 @@ def _patch_restore_failure(eu, monkeypatch):
 
 
 def _patch_keep_copy_failure(eu, monkeypatch):
-    """只让 .igt_backup_* 保留副本复制失败，其它 copy2（备份创建）保持正常。"""
-    real_copy2 = shutil.copy2
+    """只让 .igt_backup_* 保留副本复制失败，其它复制（备份创建）保持正常。"""
+    real_copyfile = shutil.copyfile
 
-    def guarded_copy2(src, dst, *a, **k):
+    def guarded_copyfile(src, dst, *a, **k):
         if '.igt_backup_' in os.fspath(dst):
             raise PermissionError(13, 'Permission denied')
-        return real_copy2(src, dst, *a, **k)
+        return real_copyfile(src, dst, *a, **k)
 
-    monkeypatch.setattr(eu.shutil, 'copy2', guarded_copy2)
+    monkeypatch.setattr(eu.shutil, 'copyfile', guarded_copyfile)
 
 
 def _setup_failing_write(tmp_path, monkeypatch, *, fail_keep_copy):

@@ -31,10 +31,10 @@ class TestBackupFailureReason:
         warnings = []
         monkeypatch.setattr(eu, 'log_warning', warnings.append)
 
-        def fail_copy(a, b):
+        def fail_copy(a, b, *args, **kw):
             raise OSError(28, 'No space left on device')
 
-        monkeypatch.setattr(eu.shutil, 'copy2', fail_copy)
+        monkeypatch.setattr(eu.shutil, 'copyfile', fail_copy)
 
         with pytest.raises(Exception) as ei:
             eu._make_backup(str(src))

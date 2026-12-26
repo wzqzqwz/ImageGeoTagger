@@ -184,6 +184,30 @@ def _join_reasons(reasons):
     return _("、").join(uniq)
 
 
+def _copy_file(src, dst):
+    """按内容复制文件，并尽力复制权限位与时间戳；不复制 BSD 文件标志（st_flags）。
+
+    不能直接用 shutil.copy2 / shutil.copystat：macOS 上 copystat 会调用
+    os.chflags(dst, st.st_flags) 复制源文件的 BSD 标志。SMB/AFP 等网络卷上的
+    照片常带 SF_ARCHIVED（arch，0x10000）标志，而 macOS 禁止对本地文件设置
+    arch 标志，chflags 直接返回 EPERM（Operation not permitted），copy2 因此
+    中止——明明目标目录完全可写，却被误报为“没有写入权限”。
+    写前备份、临时副本与回滚只需要完整字节内容与权限位，故改为 copyfile +
+    尽力 copymode/utime；xattr、st_flags 等受保护元数据一律不复制，避免
+    chflags/隔离属性等再成为写入阻断点。
+    """
+    shutil.copyfile(src, dst)
+    try:
+        shutil.copymode(src, dst)
+    except OSError:
+        pass
+    try:
+        st = os.stat(src)
+        os.utime(dst, ns=(st.st_atime_ns, st.st_mtime_ns))
+    except OSError:
+        pass
+
+
 def _attach_user_message(exc, message):
     """给异常附加面向用户的简短原因（不改动 str(exc)，供内部逻辑/日志使用）。
 
@@ -1613,7 +1637,7 @@ def update_image_gps(file_path, location_info):
     piexif_ok = False
     try:
         temp_path = _piexif_temp_path(file_path, ext)
-        shutil.copy2(file_path, temp_path)
+        _copy_file(file_path, temp_path)
         exif_dict = piexif.load(temp_path)
 
         gps_ifd = {
@@ -1776,7 +1800,7 @@ def _restore_from_backup(backup_path, file_path, consume_backup=False):
                                     dir=base_dir)
     os.close(fd)
     try:
-        shutil.copy2(backup_path, tmp_path)
+        _copy_file(backup_path, tmp_path)
         if os.path.getsize(tmp_path) != os.path.getsize(backup_path):
             raise IOError(_("恢复文件大小与备份不一致"))
         os.replace(tmp_path, file_path)
@@ -2155,7 +2179,7 @@ def _run_exiftool_impl(args, file_path, strict=False, external_backup=None,
             try:
                 if os.path.getsize(tmp_path) == 0:
                     raise IOError(_("ExifTool 临时文件为空"))
-                shutil.copy2(tmp_path, file_path)
+                _copy_file(tmp_path, file_path)
             except Exception:
                 log_exc()
             else:
@@ -2228,7 +2252,7 @@ def _run_exiftool_impl(args, file_path, strict=False, external_backup=None,
             for kd in keep_dirs:
                 cand = os.path.join(kd, f"{base_name}.igt_backup_{stamp}")
                 try:
-                    shutil.copy2(backup_path, cand)
+                    _copy_file(backup_path, cand)
                 except Exception as keep_exc:
                     log_warning(
                         f"保留恢复副本失败（原始备份继续保留）: {file_path} - "
@@ -2346,10 +2370,10 @@ def _make_backup(file_path):
             fd, backup_path = tempfile.mkstemp(prefix=prefix, suffix=ext,
                                                dir=d)
             os.close(fd)
-            shutil.copy2(file_path, backup_path)
+            _copy_file(file_path, backup_path)
             if os.path.getsize(backup_path) != src_size:
                 raise IOError(_("备份文件大小与源文件不一致"))
-            # copy2 会继承源照片的 mtime：老照片的备份刚创建就“超过 7 天
+            # _copy_file 会把源照片的 mtime 复制给备份：老照片的备份刚创建就“超过 7 天
             # 宽限期”，会被 purge_backup_cache / cleanup_folder 当作陈旧备份
             # 删除（写入失败时失去唯一恢复副本）。统一把备份自身 mtime
             # 设为当前时间，使“新鲜文件宽限期”按备份创建时间生效。
@@ -3101,7 +3125,7 @@ def remove_gps_info(file_path):
             _restore_times(file_path, orig_atime, orig_mtime, orig_crtime)
             return
         try:
-            shutil.copy2(file_path, temp_path)
+            _copy_file(file_path, temp_path)
             exif_dict = piexif.load(temp_path)
             exif_dict["GPS"] = {}
             piexif.insert(piexif.dump(exif_dict), temp_path)
@@ -3162,7 +3186,7 @@ def update_image_date(file_path, new_datetime):
     piexif_ok = False
     try:
         temp_path = _piexif_temp_path(file_path, ext)
-        shutil.copy2(file_path, temp_path)
+        _copy_file(file_path, temp_path)
         exif_dict = piexif.load(temp_path)
 
         if 'Exif' not in exif_dict:

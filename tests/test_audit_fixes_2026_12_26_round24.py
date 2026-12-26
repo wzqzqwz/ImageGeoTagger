@@ -204,14 +204,14 @@ class TestKeepCopyInBackupDir:
             eu, '_restore_from_backup',
             lambda *a, **k: (_ for _ in ()).throw(OSError(5, 'restore blocked')))
 
-        real_copy2 = eu.shutil.copy2
+        real_copyfile = eu.shutil.copyfile
 
-        def guarded_copy2(src, dst, *a, **k):
+        def guarded_copyfile(src, dst, *a, **k):
             if '.igt_backup_' in os.fspath(dst) and os.path.dirname(os.fspath(dst)) == str(cache):
                 raise PermissionError(13, 'cache dir keep copy denied')
-            return real_copy2(src, dst, *a, **k)
+            return real_copyfile(src, dst, *a, **k)
 
-        monkeypatch.setattr(eu.shutil, 'copy2', guarded_copy2)
+        monkeypatch.setattr(eu.shutil, 'copyfile', guarded_copyfile)
         with pytest.raises(eu.RestorePendingError) as ei:
             eu._run_exiftool(['-GPSLatitude=1'], str(f), strict=True)
         e = ei.value

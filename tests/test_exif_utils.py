@@ -212,7 +212,7 @@ class TestExiftoolTmpSalvage:
         assert not (tmp_path / 'a.NEF_exiftool_tmp').exists()
         # 写前备份也应被成功路径清理
         assert not list(tmp_path.glob('.igt_bak_*'))
-        # 挽救分支用 copy2 覆盖原文件（mtime 会变成 tmp 的写入时间），
+        # 挽救分支用 _copy_file 覆盖原文件（mtime 会变成 tmp 的写入时间），
         # 必须在函数内恢复原访问/修改/创建时间，不能依赖调用方
         s = os.stat(f)
         assert s.st_mtime == pytest.approx(mtime, abs=1e-3)
@@ -593,16 +593,16 @@ class TestPathInputsAndAtomicRestore:
         assert seen == [str(f)]
 
     def test_owned_backup_restore_is_atomic_replace(self, tmp_path, monkeypatch):
-        """失败恢复不能 copy2 直接覆盖原文件：改为原子替换"""
+        """失败恢复不能直接覆盖原文件：改为临时文件原子替换"""
         import utils.exif_utils as eu
         f = tmp_path / 'b.NEF'
         f.write_bytes(b'original-content-1234567890')
-        real_copy2 = shutil.copy2
+        real_copyfile = shutil.copyfile
 
-        def guarded_copy2(src, dst, *a, **k):
+        def guarded_copyfile(src, dst, *a, **k):
             if os.path.abspath(str(dst)) == os.path.abspath(str(f)):
-                raise AssertionError('restore must not copy2 onto original directly')
-            return real_copy2(src, dst, *a, **k)
+                raise AssertionError('restore must not write onto original directly')
+            return real_copyfile(src, dst, *a, **k)
 
         def fake_exec(tool_path, args, file_path, overwrite_in_place=False):
             # 模拟 ExifTool 写入中途失败，原文件已被截断
@@ -612,7 +612,7 @@ class TestPathInputsAndAtomicRestore:
 
         monkeypatch.setattr(eu, 'get_exiftool_cached', lambda: (True, '/fake/exiftool'))
         monkeypatch.setattr(eu, '_execute_exiftool', fake_exec)
-        monkeypatch.setattr(eu.shutil, 'copy2', guarded_copy2)
+        monkeypatch.setattr(eu.shutil, 'copyfile', guarded_copyfile)
         with pytest.raises(Exception, match='exiftool failed midway'):
             eu._run_exiftool(['-GPSLatitude=1'], str(f), strict=True)
         assert f.read_bytes() == b'original-content-1234567890'
@@ -646,12 +646,12 @@ class TestPathInputsAndAtomicRestore:
         import utils.exif_utils as eu
         f = tmp_path / 'd.mp4'
         f.write_bytes(b'original-video')
-        real_copy2 = shutil.copy2
+        real_copyfile = shutil.copyfile
 
-        def guarded_copy2(src, dst, *a, **k):
+        def guarded_copyfile(src, dst, *a, **k):
             if os.path.abspath(str(dst)) == os.path.abspath(str(f)):
-                raise AssertionError('restore must not copy2 onto original directly')
-            return real_copy2(src, dst, *a, **k)
+                raise AssertionError('restore must not write onto original directly')
+            return real_copyfile(src, dst, *a, **k)
 
         def fake_exec(tool_path, args, file_path, overwrite_in_place=False):
             with open(file_path, 'wb') as fh:
@@ -660,9 +660,9 @@ class TestPathInputsAndAtomicRestore:
 
         monkeypatch.setattr(eu, 'get_exiftool_cached', lambda: (True, '/fake/exiftool'))
         monkeypatch.setattr(eu, '_execute_exiftool', fake_exec)
-        monkeypatch.setattr(eu.shutil, 'copy2', guarded_copy2)
+        monkeypatch.setattr(eu.shutil, 'copyfile', guarded_copyfile)
         backup = str(tmp_path / '.igt_bak_shared.mp4')
-        real_copy2(f, backup)
+        shutil.copyfile(f, backup)
         with pytest.raises(Exception, match='write failed'):
             eu._run_exiftool(['-Keys:CreateDate=x'], str(f), strict=True,
                              external_backup=backup)
@@ -947,22 +947,22 @@ class TestBackupCleanupHardening:
         import utils.exif_utils as eu
         f = tmp_path / 'm.NEF'
         f.write_bytes(b'data')
-        real_copy2 = eu.shutil.copy2
+        real_copyfile = eu.shutil.copyfile
         real_remove = eu.os.remove
         calls = {'n': 0}
 
-        def flaky_copy2(src, dst):
+        def flaky_copyfile(src, dst, *a, **k):
             calls['n'] += 1
             if calls['n'] == 1:
                 raise IOError('copy interrupted')
-            return real_copy2(src, dst)
+            return real_copyfile(src, dst, *a, **k)
 
         def blocked_remove(path):
             if '.igt_bak_' in str(path):
                 raise RuntimeError('blocked unlink')
             return real_remove(path)
 
-        monkeypatch.setattr(eu.shutil, 'copy2', flaky_copy2)
+        monkeypatch.setattr(eu.shutil, 'copyfile', flaky_copyfile)
         monkeypatch.setattr(eu.os, 'remove', blocked_remove)
         monkeypatch.setattr(eu, 'log_warning', lambda *a, **k: None)
 
