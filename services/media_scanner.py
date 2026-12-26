@@ -1,28 +1,26 @@
-"""媒体文件扫描器 - 扫描文件夹并提取元数据
+"""图像文件扫描器 - 扫描文件夹并提取图像元数据（地理位置处理页）
 
-负责递归扫描文件夹，查找媒体文件和 GPX 轨迹文件，
-使用多线程并行提取文件的 EXIF/GPS 元数据，
+负责递归扫描文件夹，查找图像文件和 GPX 轨迹文件，
+使用多线程并行提取图像文件的 EXIF/GPS 元数据，
 并根据是否有 GPS 信息将文件分类到两个列表中。
+地理位置处理页仅处理图像文件，不扫描/处理音频、视频文件。
 """
 
 import os
 import threading
 from datetime import datetime
-from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from config import (
-    VIDEO_EXTENSIONS, AUDIO_EXTENSIONS, ALL_MEDIA_EXTENSIONS, RAW_EXTENSIONS,
-    PIE_SUPPORTED_EXTENSIONS, EXIFTOOL_XMP_GPS_EXTENSIONS,
+    GEO_SCAN_EXTENSIONS, RAW_EXTENSIONS, PIE_SUPPORTED_EXTENSIONS,
+    EXIFTOOL_XMP_GPS_EXTENSIONS,
 )
 from utils.exif_utils import (
-    extract_exif_metadata, extract_pil_gps, extract_video_gps_with_exiftool,
+    extract_exif_metadata, extract_pil_gps,
     extract_raw_gps_with_exiftool, extract_media_datetime_exiftool,
-    extract_image_gps_with_exiftool, extract_audio_metadata_with_exiftool,
-    jpeg_has_xmp,
+    extract_image_gps_with_exiftool, jpeg_has_xmp,
 )
 from utils.gpx_utils import parse_gpx_file
-from utils.media_utils import get_file_creation_datetime
 from models.media_file import MediaFileInfo
 from models.gps_data import GpsPoint
 from utils.logging_utils import log_exc, log_warning
@@ -46,11 +44,11 @@ def _sort_key(x):
 
 def scan_folder(folder_path, progress_callback=None, only_process_with_date=False,
                 log_callback=None):
-    """扫描文件夹中的媒体文件和 GPX 文件
+    """扫描文件夹中的图像文件和 GPX 文件（不扫描音频、视频文件）
 
     执行三个步骤：
       1. 查找并解析所有 .gpx 轨迹文件
-      2. 查找所有支持的媒体文件
+      2. 查找所有支持的图像文件（GEO_SCAN_EXTENSIONS，仅图像）
       3. 多线程提取每个文件的元数据并分类
 
     Args:
@@ -106,7 +104,7 @@ def scan_folder(folder_path, progress_callback=None, only_process_with_date=Fals
                             source=p.get('source', 'GPX'),
                             source_file=p.get('source_file'),
                         ))
-                elif ext in ALL_MEDIA_EXTENSIONS:
+                elif ext in GEO_SCAN_EXTENSIONS:
                     files.append(os.path.join(r, f))
         if walk_errors[0]:
             log_warning(
@@ -138,8 +136,7 @@ def scan_folder(folder_path, progress_callback=None, only_process_with_date=Fals
                 info = fut.result()
                 # 如果设置了只处理有日期的文件，跳过无日期的。
                 # 清空日期后的图像经 blank_exif_dates 写入 0001:01:01 哨兵，
-                # 回读为 datetime.min（非 None）；与清空后的视频/音频（回读
-                # None）保持一致，哨兵日期同样视为无有效日期跳过。
+                # 回读为 datetime.min（非 None），同样视为无有效日期跳过。
                 if only_process_with_date and (
                         info.dt is None or info.dt == datetime.min):
                     skipped_count += 1
@@ -182,12 +179,12 @@ def scan_folder(folder_path, progress_callback=None, only_process_with_date=Fals
 
 
 def _extract_file_info(file_path, only_process_with_date=False):
-    """提取单个文件的元数据
+    """提取单个图像文件的元数据
 
-    根据文件类型选择不同的提取策略：
-      - 视频文件：使用 ExifTool 提取 GPS 和时间
+    地理位置处理页仅处理图像文件（GEO_SCAN_EXTENSIONS）：
       - 图像文件：先用 exifread 库，失败则用 Pillow 库
       - 如果都没有日期信息，回退到文件修改时间
+      - 非图像文件（音频、视频等）：不提取任何元数据，直接返回空信息
 
     Args:
         file_path: 文件路径
@@ -199,51 +196,8 @@ def _extract_file_info(file_path, only_process_with_date=False):
     ext = os.path.splitext(file_path)[1].lower()
     info = MediaFileInfo(file_path)
 
-    if ext not in ALL_MEDIA_EXTENSIONS:
-        return info
-
-    # 音频文件：始终用 ExifTool 一次读取容器日期与 XMP/QuickTime GPS，
-    # 与视频/图像分支保持一致（音频 GPS 经 XMP 写入，容器日期在 QuickTime/
-    # ID3/Vorbis；若跳过读取，编辑位置或写入日期后重扫会「丢失」元数据）。
-    # 仅在未启用「只处理有原始日期的文件」且容器内无日期时回退文件系统时间。
-    if ext in AUDIO_EXTENSIONS:
-        lat, lon, alt, dt = extract_audio_metadata_with_exiftool(file_path)
-        info.latitude = lat
-        info.longitude = lon
-        info.altitude = alt
-        if dt:
-            info.dt = dt
-        elif not only_process_with_date:
-            dt = get_file_creation_datetime(Path(file_path))
-            if not dt:
-                try:
-                    dt = datetime.fromtimestamp(os.path.getmtime(file_path))
-                except Exception:
-                    dt = None
-            info.dt = dt
-        return info
-
-    # 视频文件 - 使用 ExifTool 提取（音频没有标准 EXIF/PIL 可读，
-    # 走图像路径会导致 exifread 与 PIL 对每个音频文件抛异常刷屏）
-    if ext in VIDEO_EXTENSIONS:
-        lat, lon, alt, dt = extract_video_gps_with_exiftool(file_path)
-        info.latitude = lat
-        info.longitude = lon
-        info.altitude = alt
-        if dt:
-            info.dt = dt
-        elif not only_process_with_date:
-            # 仅当未启用"只处理有日期的文件"时才回退到文件系统创建时间，
-            # 否则该选项对视频无效（创建时间几乎总是存在）。
-            # 与音频/图像分支一致：平台不提供创建时间（Linux 无 st_birthtime）
-            # 时再回退文件修改时间，避免同一批无容器日期的媒体行为不一致
-            dt = get_file_creation_datetime(Path(file_path))
-            if not dt:
-                try:
-                    dt = datetime.fromtimestamp(os.path.getmtime(file_path))
-                except Exception:
-                    dt = None
-            info.dt = dt
+    # 地理位置处理页仅处理图像文件：音频、视频及其它非图像文件直接跳过元数据提取。
+    if ext not in GEO_SCAN_EXTENSIONS:
         return info
 
     # 图像文件 - 一次解析 EXIF 同时提取日期与 GPS（避免对同一文件重复解析）

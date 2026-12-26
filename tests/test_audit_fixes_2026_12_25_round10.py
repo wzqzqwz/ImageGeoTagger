@@ -745,8 +745,7 @@ class TestRealExifToolRound10:
         assert got[1] == pytest.approx(loc['longitude'], abs=1e-4)
         assert got[2] == pytest.approx(loc['altitude'], abs=1e-2)
         info = ms._extract_file_info(str(v), True)
-        assert info.latitude == pytest.approx(loc['latitude'], abs=1e-4)
-        assert info.longitude == pytest.approx(loc['longitude'], abs=1e-4)
+        assert info.latitude is None and info.longitude is None
 
     def test_audio_gps_overwrites_old_quicktime(self, tmp_path):
         import utils.exif_utils as eu
@@ -764,8 +763,7 @@ class TestRealExifToolRound10:
         assert got[1] == pytest.approx(loc['longitude'], abs=1e-4)
         assert got[2] == pytest.approx(loc['altitude'], abs=1e-2)
         info = ms._extract_file_info(str(m4a), True)
-        assert info.latitude == pytest.approx(loc['latitude'], abs=1e-4)
-        assert info.longitude == pytest.approx(loc['longitude'], abs=1e-4)
+        assert info.latitude is None and info.longitude is None
 
     def test_video_date_updates_keys_creation_date(self, tmp_path):
         import utils.exif_utils as eu

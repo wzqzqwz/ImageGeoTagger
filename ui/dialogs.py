@@ -14,10 +14,10 @@ from utils.i18n import _
 from utils.logging_utils import log_exc, log_warning
 from utils.media_utils import format_gps_coord, format_gps_for_clipboard
 from utils.exif_utils import (
-    update_image_gps, update_raw_gps, update_video_gps, update_audio_gps,
+    update_image_gps, update_raw_gps,
     remove_gps_info, retry_pending_restores, format_write_error
 )
-from config import RAW_EXTENSIONS, VIDEO_EXTENSIONS, AUDIO_EXTENSIONS
+from config import RAW_EXTENSIONS
 from models.media_file import FileStatus, get_val, status_text
 from services.date_processor import (
     update_file_shooting_date, clear_file_shooting_date
@@ -1236,10 +1236,6 @@ class EditCoordinatesDialog:
                     ext = os.path.splitext(self.file_info.path)[1].lower()
                     if ext in RAW_EXTENSIONS:
                         update_raw_gps(self.file_info.path, loc_info)
-                    elif ext in VIDEO_EXTENSIONS:
-                        update_video_gps(self.file_info.path, loc_info)
-                    elif ext in AUDIO_EXTENSIONS:
-                        update_audio_gps(self.file_info.path, loc_info)
                     else:
                         update_image_gps(self.file_info.path, loc_info)
 
@@ -1365,10 +1361,6 @@ class EditCoordinatesDialog:
                 ext = os.path.splitext(f.path)[1].lower()
                 if ext in RAW_EXTENSIONS:
                     update_raw_gps(f.path, loc)
-                elif ext in VIDEO_EXTENSIONS:
-                    update_video_gps(f.path, loc)
-                elif ext in AUDIO_EXTENSIONS:
-                    update_audio_gps(f.path, loc)
                 else:
                     update_image_gps(f.path, loc)
                 # 工作线程只写磁盘，不修改 MediaFileInfo 属性，
@@ -2438,10 +2430,6 @@ class BatchLocationEditDialog:
                     loc = {'latitude': lat, 'longitude': lon, 'altitude': alt}
                     if ext in RAW_EXTENSIONS:
                         update_raw_gps(fi.path, loc)
-                    elif ext in VIDEO_EXTENSIONS:
-                        update_video_gps(fi.path, loc)
-                    elif ext in AUDIO_EXTENSIONS:
-                        update_audio_gps(fi.path, loc)
                     else:
                         update_image_gps(fi.path, loc)
                     return True, ('set', fi, lat, lon, alt)

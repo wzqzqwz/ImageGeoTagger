@@ -39,8 +39,11 @@ AUDIO_EXTENSIONS = {
     '.m4r', '.aiff', '.au', '.ra',
 }
 
-# 所有媒体文件扩展名的合集（用于文件扫描过滤）
+# 所有媒体文件扩展名的合集（用于日期页/媒体工具扫描过滤）
 ALL_MEDIA_EXTENSIONS = IMAGE_EXTENSIONS | VIDEO_EXTENSIONS | AUDIO_EXTENSIONS
+
+# 地理位置处理页扫描/处理的扩展名：仅图像文件（不包含音频、视频）
+GEO_SCAN_EXTENSIONS = IMAGE_EXTENSIONS
 
 # 可直接用 piexif 库写入 EXIF 的图像扩展名。
 # piexif 的 insert() 只支持 JPEG/WebP，对 TIFF/PNG 会抛 InvalidImageDataError；

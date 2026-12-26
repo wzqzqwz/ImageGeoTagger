@@ -127,16 +127,15 @@ class TestVideoNoFileSystemDateFallback:
             .astimezone().replace(tzinfo=None)
         assert dt == expected
 
-    def test_scanner_only_skips_no_date_video(self, tmp_path, monkeypatch):
+    def test_scanner_ignores_no_date_video(self, tmp_path):
+        # 地理位置处理页不再处理视频：无论是否勾选只处理有日期均不提取
         import services.media_scanner as ms
         p = tmp_path / 'nodate.mp4'
         p.write_bytes(b'x')
-        monkeypatch.setattr(ms, 'extract_video_gps_with_exiftool',
-                            lambda fp: (None, None, None, None))
         info = ms._extract_file_info(str(p), only_process_with_date=True)
         assert info.dt is None
         info2 = ms._extract_file_info(str(p), only_process_with_date=False)
-        assert info2.dt is not None  # 关闭选项后才回退文件系统时间
+        assert info2.dt is None
 
 
 # ---------------------------------------------------------------------------
@@ -188,7 +187,9 @@ class TestLocaleCompleteness:
         for name in ('main.py', 'config.py', '__init__.py', '__main__.py'):
             collect(os.path.join(root, name))
         for top in ('models', 'services', 'utils', 'ui'):
-            for dirpath, dirs, files in os.walk(os.path.join(top, root)):
+            # 必须把 root 放前：os.path.join(top, root) 会因 root 为绝对路径丢弃 top，
+            # 意外遍历整个仓库（含 dist/build 旧副本）导致打包残留参与语言键检查
+            for dirpath, dirs, files in os.walk(os.path.join(root, top)):
                 dirs[:] = [d for d in dirs if d != '__pycache__']
                 for fn in files:
                     if fn.endswith('.py'):
@@ -390,16 +391,16 @@ class TestRealExifToolRoundTrip:
         assert eu.read_quicktime_datetime(str(m4a)) == target
         assert eu.extract_media_datetime_exiftool(str(m4a)) == target
         assert eu.extract_video_gps_with_exiftool(str(m4a))[3] == target
-        assert ms._extract_file_info(str(m4a), True).dt == target
+        # 地理位置处理页扫描只处理图像：音频/视频不进入扫描分支
+        info = ms._extract_file_info(str(m4a), True)
+        assert info.dt is None and info.latitude is None and info.longitude is None
 
         loc = {'latitude': -33.86882, 'longitude': -151.20929,
                'altitude': -12.34}
         eu.update_audio_gps(str(m4a), loc)
         info = ms._extract_file_info(str(m4a), True)
-        assert info.dt == target
-        assert info.latitude == pytest.approx(loc['latitude'], abs=1e-4)
-        assert info.longitude == pytest.approx(loc['longitude'], abs=1e-4)
-        assert info.altitude == pytest.approx(loc['altitude'], abs=1e-2)
+        assert info.dt is None
+        assert info.latitude is None and info.longitude is None
 
     def test_video_date_roundtrip(self, tmp_path):
         import utils.exif_utils as eu
@@ -416,4 +417,4 @@ class TestRealExifToolRoundTrip:
         assert eu.read_quicktime_datetime(str(v)) == target
         assert eu.extract_media_datetime_exiftool(str(v)) == target
         assert eu.extract_video_gps_with_exiftool(str(v))[3] == target
-        assert ms._extract_file_info(str(v), True).dt == target
+        assert ms._extract_file_info(str(v), True).dt is None

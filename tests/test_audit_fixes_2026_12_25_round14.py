@@ -112,18 +112,15 @@ class TestOnlyProcessWithDateSkipsBlankSentinel:
         assert skipped == 0
         assert len(a_list) + len(b_list) == 3
 
-    def test_video_does_not_fallback_when_filtering(self, tmp_path, monkeypatch):
+    def test_video_does_not_fallback_when_filtering(self, tmp_path):
+        # 地理位置处理页只处理图像文件：视频无论是否勾选过滤均不提取/不回退时间
         import services.media_scanner as ms
         f = tmp_path / 'clip.mp4'
         f.write_bytes(b'x')
-        monkeypatch.setattr(ms, 'extract_video_gps_with_exiftool',
-                            lambda p: (None, None, None, None))
-        monkeypatch.setattr(ms, 'get_file_creation_datetime',
-                            lambda p: datetime(2020, 1, 2, 3, 4, 5))
         info = ms._extract_file_info(str(f), only_process_with_date=True)
         assert info.dt is None
         info2 = ms._extract_file_info(str(f), only_process_with_date=False)
-        assert info2.dt == datetime(2020, 1, 2, 3, 4, 5)
+        assert info2.dt is None
 
 
 # ---------------------------------------------------------------------------

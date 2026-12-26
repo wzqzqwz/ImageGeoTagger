@@ -240,7 +240,7 @@ class TestGpsValidation:
 
         info = ms._extract_file_info(str(mp4), only_process_with_date=True)
         assert info.latitude is None and info.longitude is None
-        assert info.dt is not None
+        assert info.dt is None  # 地理位置处理页只处理图像，视频不再提取日期
 
         lat, lon, alt, dt2 = eu.extract_audio_metadata_with_exiftool(str(mp4))
         assert (lat, lon, alt) == (None, None, None)
@@ -335,12 +335,13 @@ class TestExtensionWhitelistConsistency:
         assert QUICKTIME_EXTENSIONS <= (
             config.AUDIO_EXTENSIONS | config.VIDEO_EXTENSIONS)
 
-    def test_scan_folder_includes_newly_consistent_extensions(self, tmp_path,
-                                                              monkeypatch):
+    def test_scan_folder_includes_image_extensions_and_ignores_audio(self,
+            tmp_path, monkeypatch):
         import services.media_scanner as ms
         from models.media_file import MediaFileInfo
-        names = ['a.3fr', 'b.jxl', 'c.m4b', 'd.m4r']
-        for name in names:
+        names = ['a.3fr', 'b.jxl']
+        ignored = ['c.m4b', 'd.m4r', 'e.mp4']
+        for name in names + ignored:
             (tmp_path / name).write_bytes(b'x')
         seen = []
 
@@ -350,7 +351,8 @@ class TestExtensionWhitelistConsistency:
 
         monkeypatch.setattr(ms, '_extract_file_info', fake_extract)
         a_list, b_list, gps_data, total, skipped = ms.scan_folder(str(tmp_path))
-        assert total == 4
+        # 地理位置处理页仅扫描图像（.3fr/.jxl 等），音频/视频不纳入扫描
+        assert total == 2
         assert sorted(seen) == sorted(names)
         assert sorted(x.filename for x in (a_list + b_list)) == sorted(names)
         assert gps_data == [] and skipped == 0

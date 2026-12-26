@@ -217,27 +217,22 @@ class TestBatchPasteClearsAltitude:
 
 
 # ---------------------------------------------------------------------------
-# P2-1：音频扫描始终读取容器日期与 GPS
+# P2-1：地理位置处理页只处理图像，音频文件不再读取元数据
 # ---------------------------------------------------------------------------
 
 class TestAudioScannerAlwaysReadsMetadata:
-    def test_flag_off_prefers_container_date_and_reads_gps(self, tmp_path, monkeypatch):
+    def test_audio_ignored_even_with_file_time(self, tmp_path):
         import services.media_scanner as ms
         p = tmp_path / 'a.m4a'
         p.write_bytes(b'x')
-        # 文件系统时间设为陈旧值，容器日期应优先
-        os.utime(p, (1577836800, 1577836800))  # 2020-01-01 UTC
-        target = datetime(2023, 7, 8, 9, 10, 11)
-        calls = []
-        monkeypatch.setattr(
-            ms, 'extract_audio_metadata_with_exiftool',
-            lambda fp: calls.append(fp) or (-33.86882, -151.20929, -12.34, target))
-        info = ms._extract_file_info(str(p), only_process_with_date=False)
-        assert calls == [str(p)]
-        assert info.dt == target
-        assert info.latitude == pytest.approx(-33.86882)
-        assert info.longitude == pytest.approx(-151.20929)
-        assert info.altitude == pytest.approx(-12.34)
+        os.utime(p, (1577836800, 1577836800))
+        for flag in (False, True):
+            info = ms._extract_file_info(str(p), only_process_with_date=flag)
+            assert info.dt is None
+            assert info.latitude is None and info.longitude is None
+            assert info.altitude is None
+        a_list, b_list, _gps, total, _sk = ms.scan_folder(str(tmp_path))
+        assert total == 0 and a_list == [] and b_list == []
 
 
 # ---------------------------------------------------------------------------

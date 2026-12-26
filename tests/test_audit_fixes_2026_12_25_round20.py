@@ -689,21 +689,19 @@ class TestGpsSyncFailureWarnings:
 # ---------------------------------------------------------------------------
 
 class TestVideoScannerMtimeFallback:
-    def test_video_falls_back_to_mtime_without_birthtime(self, tmp_path,
-                                                         monkeypatch):
+    def test_video_not_scanned_even_with_mtime(self, tmp_path):
+        # 地理位置处理页仅处理图像：视频不再回退文件修改时间，也不进入扫描
         import services.media_scanner as ms
         p = tmp_path / 'v.mp4'
         p.write_bytes(b'x')
         ts = 1700000000
         os.utime(p, (ts, ts))
-        monkeypatch.setattr(ms, 'extract_video_gps_with_exiftool',
-                            lambda fp: (None, None, None, None))
-        monkeypatch.setattr(ms, 'get_file_creation_datetime',
-                            lambda *a, **k: None)
         info = ms._extract_file_info(str(p), only_process_with_date=False)
-        assert info.dt == datetime.fromtimestamp(ts)
+        assert info.dt is None
         info2 = ms._extract_file_info(str(p), only_process_with_date=True)
         assert info2.dt is None
+        a_list, b_list, _gps, total, _sk = ms.scan_folder(str(tmp_path))
+        assert total == 0 and a_list == [] and b_list == []
 
 
 # ---------------------------------------------------------------------------

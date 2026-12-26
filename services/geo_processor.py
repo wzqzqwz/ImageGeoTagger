@@ -18,11 +18,10 @@ from datetime import datetime, timedelta
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from config import (
-    RAW_EXTENSIONS, VIDEO_EXTENSIONS, AUDIO_EXTENSIONS,
-    DEFAULT_TIME_THRESHOLD_MINUTES, MAX_ITERATIONS,
+    RAW_EXTENSIONS, DEFAULT_TIME_THRESHOLD_MINUTES, MAX_ITERATIONS,
 )
 from utils.exif_utils import (
-    update_image_gps, update_raw_gps, update_video_gps, update_audio_gps,
+    update_image_gps, update_raw_gps,
     preflight_backup_writability, retry_pending_restores,
     has_pending_restore, RestorePendingError, WriteTimeoutError, format_write_error,
 )
@@ -41,7 +40,7 @@ def _to_local_naive(dt):
 
     照片 EXIF 日期、GPX 时间等在数据引入时均已按"本地时间"存储，
     因此这里统一把带时区的值先转成本地时间再剥离 tzinfo，
-    保证带偏移值（如视频 +08:00）与本地 naive 值在同一条时间线上比较。
+    保证带偏移值的 datetime 与本地 naive 值在同一条时间线上比较。
 
     在"相机时区 == 本机时区"的假设下自洽；跨时区拍摄、回国后处理的
     场景会系统性偏移，需要 UI 层提供时区修正选项（当前未实现）。
@@ -468,9 +467,9 @@ def _find_closest_by_time(target_time, sorted_ref, threshold_minutes):
 
 
 def _update_file_location(file_path, location_info):
-    """根据文件类型将位置信息写入文件
+    """根据图像文件类型将位置信息写入文件
 
-    根据文件扩展名自动选择对应的 GPS 写入方法。
+    地理位置处理页仅处理图像文件：RAW 走 RAW GPS 写入，其余图像走图像 GPS 写入。
 
     Args:
         file_path: 文件路径
@@ -480,10 +479,6 @@ def _update_file_location(file_path, location_info):
 
     if ext in RAW_EXTENSIONS:
         update_raw_gps(file_path, location_info)
-    elif ext in VIDEO_EXTENSIONS:
-        update_video_gps(file_path, location_info)
-    elif ext in AUDIO_EXTENSIONS:
-        update_audio_gps(file_path, location_info)
     else:
         update_image_gps(file_path, location_info)
 

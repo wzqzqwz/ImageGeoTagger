@@ -453,19 +453,17 @@ class TestPoolTimeoutOSError:
 # ---------------------------------------------------------------------------
 
 class TestVideoScannerBranch:
-    def test_only_process_with_date_flag_respected_for_video(
-            self, tmp_path, monkeypatch):
+    def test_video_ignored_by_geo_scanner(self, tmp_path):
+        # 地理位置处理页不再处理视频：不读取容器元数据也不回退文件系统时间
         import services.media_scanner as ms
         p = tmp_path / 'v.mp4'
         p.write_bytes(b'x')
-        monkeypatch.setattr(ms, 'extract_video_gps_with_exiftool',
-                            lambda fp: (None, None, None, None))
-        monkeypatch.setattr(ms, 'get_file_creation_datetime',
-                            lambda pth: datetime(2020, 1, 2, 3, 4, 5))
         info = ms._extract_file_info(str(p), only_process_with_date=True)
         assert info.dt is None
         info2 = ms._extract_file_info(str(p), only_process_with_date=False)
-        assert info2.dt == datetime(2020, 1, 2, 3, 4, 5)
+        assert info2.dt is None
+        a_list, b_list, _gps, total, _sk = ms.scan_folder(str(tmp_path))
+        assert total == 0 and a_list == [] and b_list == []
 
 
 # ---------------------------------------------------------------------------
