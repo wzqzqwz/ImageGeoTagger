@@ -34,6 +34,9 @@ exiftool.exe
 # User config
 window_config.json
 
+# 程序运行数据目录（日志/备份台账/窗口与语言偏好等）
+.imagegeotagger/
+
 # WorkBuddy 本地工作数据
 .workbuddy/
 .workbuddy-ai/

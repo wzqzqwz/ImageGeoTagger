@@ -281,6 +281,15 @@ class MainWindow:
         try:
             self._save_window_geometry()
 
+            # v3.1.33 起目录/备份缓存清理任务改在全局 io_pool 中执行（删除/截断文件），
+            # 不登记 background_threads：关窗前短暂等待其完成，避免界面已退出而
+            # 清理仍在后台进行（超时不再等待，执行器线程会在进程退出时 join 完成）
+            try:
+                from utils.cleanup_utils import wait_pending_cleanup_tasks
+                wait_pending_cleanup_tasks(timeout=2.0)
+            except Exception:
+                log_exc()
+
             # 等待后台任务完成，避免 daemon 线程被强杀导致 ExifTool 写入截断损坏文件
             with self.lock:
                 alive = [t for t in self.background_threads if _thread_is_alive(t)]

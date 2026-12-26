@@ -14,8 +14,28 @@ def test_env_override(monkeypatch, tmp_path):
     assert custom.is_dir()
 
 
-def test_default_is_home_dot_dir(monkeypatch):
+def test_default_is_program_dir_dot_dir(monkeypatch):
     monkeypatch.delenv('IMAGE_TAGGER_DATA_DIR', raising=False)
+    expected = os.path.join(app_paths.program_dir(), '.imagegeotagger')
+    assert app_paths.app_data_dir() == expected
+
+
+def test_default_falls_back_to_home_when_program_dir_unusable(
+        monkeypatch, tmp_path):
+    monkeypatch.delenv('IMAGE_TAGGER_DATA_DIR', raising=False)
+    monkeypatch.setattr(app_paths, 'program_dir',
+                        lambda: str(tmp_path / 'missing_program_dir'))
+    expected = os.path.join(os.path.expanduser('~'), '.imagegeotagger')
+    assert app_paths.app_data_dir() == expected
+
+
+def test_default_falls_back_to_home_when_program_dir_not_writable(
+        monkeypatch, tmp_path):
+    monkeypatch.delenv('IMAGE_TAGGER_DATA_DIR', raising=False)
+    prog = tmp_path / 'prog'
+    prog.mkdir()
+    monkeypatch.setattr(app_paths, 'program_dir', lambda: str(prog))
+    monkeypatch.setattr(app_paths.os, 'access', lambda p, m: False)
     expected = os.path.join(os.path.expanduser('~'), '.imagegeotagger')
     assert app_paths.app_data_dir() == expected
 

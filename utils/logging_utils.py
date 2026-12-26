@@ -1,8 +1,9 @@
 """应用日志工具 - 文件日志 + 控制台双重输出
 
 打包版（console=False 隐藏控制台）下 traceback.print_exc() 对用户不可见，
-异常只进 stderr 无处可查。本模块将日志写入
-~/.imagegeotagger/imagegeotagger.log（2MB 滚动 × 3 备份），
+异常只进 stderr 无处可查。本模块将日志写入程序数据目录
+<程序所在目录>/.imagegeotagger/imagegeotagger.log（程序目录不可写时回退
+~/.imagegeotagger/imagegeotagger.log；2MB 滚动 × 3 备份），
 同时保留 stderr 输出便于开发调试。数据目录可用环境变量
 IMAGE_TAGGER_DATA_DIR 覆盖（测试隔离），与备份/配置共用同一目录。
 """

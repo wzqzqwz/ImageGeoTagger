@@ -7,8 +7,9 @@ import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-# 测试隔离：程序数据目录默认 ~/.imagegeotagger（日志/备份缓存与台账/语言与
-# 窗口配置），测试期间通过环境变量改到独立临时目录，避免读写用户真实主目录。
+# 测试隔离：程序数据目录默认 <程序所在目录>/.imagegeotagger（程序目录不可写
+# 时回退 ~/.imagegeotagger；存日志/备份缓存与台账/语言与窗口配置），测试期间
+# 通过环境变量改到独立临时目录，避免读写用户真实程序目录与主目录。
 _TEST_DATA_DIR = tempfile.mkdtemp(prefix='igt-test-data-')
 os.environ['IMAGE_TAGGER_DATA_DIR'] = _TEST_DATA_DIR
 os.environ['IMAGE_TAGGER_BACKUP_DIR'] = os.path.join(_TEST_DATA_DIR, 'backups')

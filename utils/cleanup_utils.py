@@ -27,9 +27,11 @@
      同时只跑一个清理任务。
   5. 命名与台账：写前备份名保留原文件名便于人工识别；
      ``record_backup`` / ``lookup_backup_source`` / ``compact_backup_ledger``
-     通过 ~/.imagegeotagger/backup_ledger.jsonl 记录备份与原片完整路径对应。
+     通过程序数据目录（默认 程序所在目录/.imagegeotagger）的
+     backup_ledger.jsonl 记录备份与原片完整路径对应。
 """
 
+import contextlib
 import json
 import os
 import stat
@@ -57,10 +59,15 @@ STALE_TMP_GRACE_SECONDS = 300
 # 新鲜文件宽限期：新建/修改不足此秒数的 tmp、0 字节备份一律不自动清，
 # 避免误伤其它程序实例、外部 ExifTool 或用户脚本正在进行的写入
 FRESH_FILE_GRACE_SECONDS = 1800
+# 台账压缩临时文件（backup_ledger.jsonl.<随机>.tmp）超过该秒数视为崩溃残留可清理
+LEDGER_TEMP_GRACE_SECONDS = 3600
 
 _running_lock = threading.Lock()
 _running_dirs = set()
 _ledger_lock = threading.Lock()
+# 清理任务的 Future 登记：关窗时可等待这些执行文件删除/截断的任务完成
+_cleanup_futures_lock = threading.Lock()
+_cleanup_futures = set()
 # 等待延迟重试恢复的备份路径：恢复失败时原始备份可能是唯一原始副本，
 # 调用方 finally / 自动清理线程在其完成恢复前都不允许删除或截断它
 _protected_backup_lock = threading.Lock()
@@ -104,7 +111,8 @@ def is_protected_backup_path(path):
         return key in _protected_backup_paths
 
 def app_data_dir():
-    """返回程序数据目录（~/.imagegeotagger 或 IMAGE_TAGGER_DATA_DIR），不存在时创建。"""
+    """返回程序数据目录（默认 程序所在目录/.imagegeotagger，程序目录不可写时
+    回退 ~/.imagegeotagger，或 IMAGE_TAGGER_DATA_DIR 覆盖），不存在时创建。"""
     d = _base_data_dir()
     try:
         os.makedirs(d, exist_ok=True)
@@ -194,6 +202,61 @@ def ledger_path():
     return os.path.join(app_data_dir(), 'backup_ledger.jsonl')
 
 
+@contextlib.contextmanager
+def _ledger_process_lock(path=None):
+    """备份台账的跨进程互斥锁（尽力而为，失败降级为不加锁执行）。
+
+    使用同目录 ``<台账>.lock`` 文件 + POSIX flock / Windows msvcrt 文件锁，
+    覆盖多实例同时启动压缩台账或并发追加条目的场景；锁文件本身保持存在
+    （删除会破坏其它进程的锁语义）。
+    """
+    lock_path = (os.fspath(path) if path else ledger_path()) + '.lock'
+    fh = None
+    lock_kind = None
+    try:
+        d = os.path.dirname(lock_path)
+        if d:
+            os.makedirs(d, exist_ok=True)
+        fh = open(lock_path, 'a+', encoding='utf-8')
+    except Exception:
+        fh = None
+    if fh is not None:
+        try:
+            import fcntl
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            lock_kind = 'flock'
+        except Exception:
+            try:
+                import msvcrt
+                fh.seek(0, os.SEEK_END)
+                if fh.tell() == 0:
+                    fh.write('\0')
+                    fh.flush()
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+                lock_kind = 'msvcrt'
+            except Exception:
+                lock_kind = None
+    try:
+        yield
+    finally:
+        if fh is not None:
+            try:
+                if lock_kind == 'flock':
+                    import fcntl
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                elif lock_kind == 'msvcrt':
+                    import msvcrt
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            except Exception:
+                pass
+            try:
+                fh.close()
+            except Exception:
+                pass
+
+
 def record_backup(backup_path, source_path):
     """写一条备份台账：backup_path（本地缓存里的备份）← source_path（原片）。
 
@@ -207,7 +270,7 @@ def record_backup(backup_path, source_path):
             'created': time.time(),
         }
         line = json.dumps(entry, ensure_ascii=False)
-        with _ledger_lock:
+        with _ledger_lock, _ledger_process_lock():
             with open(ledger_path(), 'a', encoding='utf-8') as fh:
                 fh.write(line + '\n')
     except Exception:
@@ -245,13 +308,43 @@ def lookup_backup_source(backup_path):
     return found
 
 
+def _cleanup_stale_ledger_temps(path):
+    """清理台账压缩崩溃残留的 ``<台账名>.<随机>.tmp``（只清超过宽限期的）。"""
+    try:
+        d = os.path.dirname(path) or '.'
+        base = os.path.basename(path)
+        if not os.path.isdir(d):
+            return
+        now = time.time()
+        for name in os.listdir(d):
+            if not (name.startswith(base + '.') and name.endswith('.tmp')):
+                continue
+            tmp = os.path.join(d, name)
+            try:
+                st = os.lstat(tmp)
+                if stat.S_ISREG(st.st_mode) and now - st.st_mtime >= LEDGER_TEMP_GRACE_SECONDS:
+                    os.remove(tmp)
+            except OSError:
+                continue
+    except Exception:
+        log_exc()
+
+
 def compact_backup_ledger(min_bytes=128 * 1024):
-    """压缩台账：只保留备份文件仍存在的条目（防日志无限增长）。"""
+    """压缩台账：只保留备份文件仍存在的条目（防日志无限增长）。
+
+    临时文件使用唯一名（mkstemp），写入失败清理现场保持原台账不变；
+    进程内锁 + 跨进程文件锁避免多实例同时压缩/追加时互相截断或覆盖新条目。
+    """
     try:
         path = ledger_path()
+        _cleanup_stale_ledger_temps(path)
         if not os.path.isfile(path) or os.path.getsize(path) < min_bytes:
             return
-        with _ledger_lock:
+        with _ledger_lock, _ledger_process_lock(path):
+            # 持锁后重新检查大小：等待锁期间其它实例可能已完成压缩
+            if not os.path.isfile(path) or os.path.getsize(path) < min_bytes:
+                return
             latest = {}
             with open(path, encoding='utf-8') as fh:
                 for line in fh:
@@ -265,11 +358,20 @@ def compact_backup_ledger(min_bytes=128 * 1024):
                     if isinstance(entry, dict) and entry.get('backup'):
                         latest[entry['backup']] = entry
             keep = [e for b, e in latest.items() if os.path.exists(b)]
-            tmp = path + '.tmp'
-            with open(tmp, 'w', encoding='utf-8') as fh:
-                for e in keep:
-                    fh.write(json.dumps(e, ensure_ascii=False) + '\n')
-            os.replace(tmp, path)
+            fd, tmp = tempfile.mkstemp(
+                prefix=os.path.basename(path) + '.', suffix='.tmp',
+                dir=os.path.dirname(path) or '.')
+            try:
+                with os.fdopen(fd, 'w', encoding='utf-8') as fh:
+                    for e in keep:
+                        fh.write(json.dumps(e, ensure_ascii=False) + '\n')
+                os.replace(tmp, path)
+            except Exception:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+                raise
     except Exception:
         log_exc()
 
@@ -594,12 +696,52 @@ def schedule_folder_cleanup(folder, **kwargs):
                 _running_dirs.discard(key)
 
     try:
-        return io_pool().submit(_worker)
+        return _track_cleanup_future(io_pool().submit(_worker))
     except Exception:
         with _running_lock:
             _running_dirs.discard(key)
         log_exc()
         return None
+
+
+def _track_cleanup_future(fut):
+    """登记清理任务 Future，供关窗等待/状态查询；完成后自动移除。"""
+    if fut is None:
+        return None
+    with _cleanup_futures_lock:
+        _cleanup_futures.add(fut)
+
+    def _done(_f):
+        with _cleanup_futures_lock:
+            _cleanup_futures.discard(_f)
+
+    try:
+        fut.add_done_callback(_done)
+    except Exception:
+        log_exc()
+    return fut
+
+
+def has_pending_cleanup_tasks():
+    """是否有尚未完成的目录/备份缓存清理任务（含删除/截断文件）。"""
+    with _cleanup_futures_lock:
+        pending = list(_cleanup_futures)
+    return any(not f.done() for f in pending)
+
+
+def wait_pending_cleanup_tasks(timeout=None):
+    """等待已提交的清理任务完成；全部完成返回 True，超时仍有未完成返回 False。"""
+    try:
+        from concurrent.futures import wait as _wait
+        with _cleanup_futures_lock:
+            pending = [f for f in _cleanup_futures if not f.done()]
+        if not pending:
+            return True
+        _wait(pending, timeout=timeout)
+        return all(f.done() for f in pending)
+    except Exception:
+        log_exc()
+        return False
 
 
 def _purge_backup_dir(cache, max_age_seconds):
@@ -673,4 +815,4 @@ def purge_backup_cache_async(max_age_seconds=DEFAULT_BACKUP_GRACE_SECONDS):
                     f"已清理陈旧写前备份 {removed} 个，释放 {freed / (1024 ** 3):.2f} GB")
         except Exception:
             log_exc()
-    return io_pool().submit(_worker)
+    return _track_cleanup_future(io_pool().submit(_worker))

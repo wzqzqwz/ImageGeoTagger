@@ -66,9 +66,9 @@ def main():
     """应用程序主入口函数"""
     # 隐藏 Windows 控制台窗口（对于打包后的 exe 程序）
     hide_console_window()
-    # 初始化文件日志（打包版隐藏控制台后异常仍可写入 ~/.imagegeotagger/ 排查）
+    # 初始化文件日志（打包版隐藏控制台后异常仍可写入程序目录/.imagegeotagger/ 排查）
     setup_logging()
-    # 后台清理陈旧的写前备份缓存（程序所在目录/backups 与旧版数据目录/backups）
+    # 后台清理陈旧的写前备份缓存（程序所在目录/backups 与程序数据目录/backups）
     purge_backup_cache_async()
 
     root = None

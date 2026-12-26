@@ -1,8 +1,11 @@
 """程序数据目录与程序所在目录统一解析
 
-程序数据目录默认 ``~/.imagegeotagger``，可用环境变量 ``IMAGE_TAGGER_DATA_DIR``
-覆盖（测试隔离或多实例并行时使用）。日志、备份台账、窗口/语言/RAW 写入方式
-偏好等共用同一目录，避免测试运行时读写用户真实主目录。
+程序数据目录默认 ``<程序所在目录>/.imagegeotagger``（与写前备份缓存同样放在
+程序所在目录下，用户可直接查看日志/窗口配置/语言偏好/备份台账等运行数据），
+程序目录不可写（如安装到 /Applications 只读目录、只读挂载卷）时自动回退
+``~/.imagegeotagger``；可用环境变量 ``IMAGE_TAGGER_DATA_DIR`` 覆盖（测试隔离
+或多实例并行时使用）。日志、备份台账、窗口/语言/RAW 写入方式偏好等共用同一
+目录。
 
 写前备份缓存目录默认放在「程序所在目录/backups」：打包运行
 ImageGeoTagger.app 时就是 .app 所在目录，用户能直接看到；该目录不可写时
@@ -25,10 +28,37 @@ _NETWORK_FSTYPES = {
 }
 
 
+def _home_data_dir():
+    return os.path.join(os.path.expanduser('~'), '.imagegeotagger')
+
+
+def _default_data_dir():
+    """默认数据目录：优先程序所在目录/.imagegeotagger，程序目录不可写时
+    回退 ~/.imagegeotagger（保持只读安装场景下日志/偏好仍可用）。"""
+    fallback = _home_data_dir()
+    try:
+        prog = program_dir()
+    except Exception:
+        return fallback
+    if not prog:
+        return fallback
+    candidate = os.path.join(prog, '.imagegeotagger')
+    try:
+        if os.path.isdir(candidate):
+            return candidate if os.access(candidate, os.W_OK) else fallback
+        if os.path.exists(candidate):
+            # 同名普通文件/损坏的符号链接：无法作为目录使用，直接回退
+            return fallback
+        if os.path.isdir(prog) and os.access(prog, os.W_OK):
+            return candidate
+    except Exception:
+        return fallback
+    return fallback
+
+
 def app_data_dir(create=False):
     """返回程序数据目录；create=True 时尽量创建（创建失败不抛出）。"""
-    d = os.environ.get(DATA_DIR_ENV) or os.path.join(
-        os.path.expanduser('~'), '.imagegeotagger')
+    d = os.environ.get(DATA_DIR_ENV) or _default_data_dir()
     if create:
         try:
             os.makedirs(d, exist_ok=True)

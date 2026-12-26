@@ -2322,14 +2322,15 @@ def _make_backup(file_path):
 
     默认优先放到程序所在目录/backups（用户可见，便于确认备份位置），
     避免把 .igt_bak_* 隐藏文件写进照片目录；该目录不可写时回退程序数据
-    目录/backups（~/.imagegeotagger/backups），仍不可用再回退系统临时目录。
+    目录/backups（默认 <程序所在目录>/.imagegeotagger/backups，程序目录
+    不可写时回退 ~/.imagegeotagger/backups），仍不可用再回退系统临时目录。
     以上位置全部不可写（如权限/沙箱限制、只读卷、磁盘满）时直接抛出
     BackupError 中止写入，绝不把备份落到源文件同目录。
 
     备份文件名形如
       .igt_bak_<时间戳>_<原文件名>_<随机8位>.<扩展名>
     人工看名字即知对应哪张照片；复制并校验大小成功后，再在
-    ~/.imagegeotagger/backup_ledger.jsonl 记录备份→原文件完整路径
+    程序数据目录/backup_ledger.jsonl 记录备份→原文件完整路径
     （用于跨目录同名文件或名字被截断时精确查询）。
 
     复制完成后校验备份大小与源文件一致——进程被杀/磁盘满/权限拦截
@@ -3509,6 +3510,10 @@ def _gps_from_tags(tags):
         lat, lon = _validated_coords(lat, lon)
         if lat is None or lon is None:
             return None, None, None
+    # 与 _parse_gps_from_md 一致：无有效经纬度时不保留「仅高度」，
+    # 避免仅带 GPSAltitude 的文件被扫描为无位置文件却携带高度
+    if lat is None or lon is None:
+        return None, None, None
     if alt is not None:
         alt = _finite_float(alt)
     return lat, lon, alt
@@ -3601,6 +3606,12 @@ def extract_pil_gps(file_path):
                             lon_ref = lon_ref.decode('ascii', errors='ignore')
                         if str(lon_ref).strip().upper() == 'W':
                             lon = -lon
+                    if lat is not None or lon is not None:
+                        lat, lon = _validated_coords(lat, lon)
+                    # 与 _parse_gps_from_md/_gps_from_tags 一致：无有效经纬度时
+                    # 不返回「仅高度」，无位置文件不应携带残留高度
+                    if lat is None or lon is None:
+                        return None, None, None
                     if 'GPSAltitude' in gps_data:
                         v = gps_data['GPSAltitude']
                         if isinstance(v, tuple) and len(v) >= 2:
@@ -3613,10 +3624,6 @@ def extract_pil_gps(file_path):
                             alt_ref = alt_ref[0] if alt_ref else 0
                         if alt is not None and alt_ref == 1:
                             alt = -alt
-                    if lat is not None or lon is not None:
-                        lat, lon = _validated_coords(lat, lon)
-                        if lat is None or lon is None:
-                            return None, None, None
                     if alt is not None:
                         alt = _finite_float(alt)
                     return lat, lon, alt

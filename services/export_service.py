@@ -257,8 +257,10 @@ def generate_statistics(a_list, b_list, gps_data,
         if lat is not None and lon is not None:
             lats.append(lat)
             lons.append(lon)
-        if alt is not None:
-            alts.append(alt)
+            # 高度统计只纳入有有效经纬度的文件：无位置文件残留的高度
+            # 不应混入「位置信息分析」的高度范围/平均高度
+            if alt is not None:
+                alts.append(alt)
         dt = _get_val(item, 'dt')
         if dt:
             dt = to_local_naive(dt)
