@@ -436,7 +436,7 @@ class GeoTab:
         self._only_wpd_cache = self.only_process_with_date.get()
 
         self.progress_var.set(0)
-        self.status_var.set(_("迭代进度: 0/0"))
+        self.status_var.set(_("提取进度: 0/0"))
         self._geo_process_active = False
         self._stop_event = threading.Event()
         self.update_ui_state(True)
@@ -566,7 +566,7 @@ class GeoTab:
             if pct > _last_log_pct[0] or done >= total:
                 _last_log_pct[0] = pct
                 self.root_after(lambda d=done, t=total: self.status_var.set(
-                    _("迭代进度: ") + str(d) + "/" + str(t)))
+                    _("提取进度: ") + str(d) + "/" + str(t)))
 
         a_list, b_list, gps_data, total_scanned, skipped_count = scan_folder(
             folder, progress_callback,
@@ -635,7 +635,7 @@ class GeoTab:
         self.root_after(lambda: self.result_text.see(tk.END))
         self.root_after(lambda: self.result_text.config(state='disabled'))
         self.root_after(lambda: self.progress_var.set(100))
-        self.root_after(lambda: self.status_var.set(_("迭代进度: ") + str(total_scanned) + "/" + str(total_scanned)))
+        self.root_after(lambda: self.status_var.set(_("提取进度: ") + str(total_scanned) + "/" + str(total_scanned)))
 
     def process_location_info(self):
         # 互斥与按钮状态已由 start_process_thread 在启动时设置
