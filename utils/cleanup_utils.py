@@ -42,6 +42,7 @@ import time
 from utils.app_paths import app_data_dir as _base_data_dir, program_dir
 from utils.logging_utils import log_exc, log_warning
 from utils.io_pool import io_pool
+from utils.io_pool import IoPoolShutdownError, is_io_pool_shutting_down
 
 # ExifTool 在目标文件名后追加的临时后缀
 TMP_SUFFIX = '_exiftool_tmp'
@@ -672,6 +673,8 @@ def schedule_folder_cleanup(folder, **kwargs):
     try:
         if not folder or not os.path.isdir(folder):
             return None
+        if is_io_pool_shutting_down():
+            return None
         key = os.path.realpath(folder)
     except Exception:
         return None
@@ -705,6 +708,11 @@ def schedule_folder_cleanup(folder, **kwargs):
 
     try:
         return _track_cleanup_future(io_pool().submit(_worker))
+    except IoPoolShutdownError:
+        # 程序退出阶段线程池已关闭：静默跳过清理任务，不写 ERROR traceback
+        with _running_lock:
+            _running_dirs.discard(key)
+        return None
     except Exception:
         with _running_lock:
             _running_dirs.discard(key)
@@ -814,6 +822,9 @@ def purge_backup_cache_async(max_age_seconds=DEFAULT_BACKUP_GRACE_SECONDS):
     Returns:
         concurrent.futures.Future: 提交到全局池的 Future（便于测试等待完成）
     """
+    if is_io_pool_shutting_down():
+        return None
+
     def _worker():
         try:
             removed, freed = purge_backup_cache(max_age_seconds)
@@ -823,4 +834,7 @@ def purge_backup_cache_async(max_age_seconds=DEFAULT_BACKUP_GRACE_SECONDS):
                     f"已清理陈旧写前备份 {removed} 个，释放 {freed / (1024 ** 3):.2f} GB")
         except Exception:
             log_exc()
-    return _track_cleanup_future(io_pool().submit(_worker))
+    try:
+        return _track_cleanup_future(io_pool().submit(_worker))
+    except IoPoolShutdownError:
+        return None

@@ -20,7 +20,8 @@ from services.export_service import (
 from ui.tk_safe import pulse_progress, safe_after
 from utils.i18n import _
 from utils.logging_utils import log_exc, log_warning
-from utils.exif_utils import format_write_error
+from utils.exif_utils import format_write_error, has_pending_restore
+from utils.cleanup_utils import is_protected_backup_path
 from utils.media_utils import format_gps_coord, format_gps_for_clipboard
 from utils.datetime_utils import to_local_naive
 
@@ -402,7 +403,7 @@ class ResultsWindow:
                     menu.add_separator()
                     menu.add_command(
                         label=_("显示文件位置"),
-                        command=lambda: show_file_in_explorer(fi.path))
+                        command=lambda p=fi.path: self._show_file_in_explorer(p))
                     menu.add_command(
                         label=_("编辑位置信息"),
                         command=lambda fi=fi: EditCoordinatesDialog(
@@ -510,8 +511,26 @@ class ResultsWindow:
     def _delete_items(self, tree, selected_items, filtered_data):
         # selected_items 已由右键菜单在创建时解析为文件对象，
         # 不再按 iid 二次解析（菜单点击时 iid 可能已失效）
-        items = selected_items
+        items = list(selected_items or [])
 
+        if not items:
+            return
+
+        # 延迟恢复保护中的备份 / 原文件尚待自动恢复的文件不能移入回收站：
+        # 否则自动恢复会在原路径把已「删除」的文件还原（与日期页口径一致）
+        if any(is_protected_backup_path(getattr(i, 'path', '') or '')
+               for i in items):
+            items = [i for i in items
+                     if not is_protected_backup_path(getattr(i, 'path', '') or '')]
+            messagebox.showwarning(
+                _("警告"), _("备份正处于延迟恢复保护中，已跳过"),
+                parent=self.window)
+        if any(has_pending_restore(getattr(i, 'path', None)) for i in items):
+            items = [i for i in items
+                     if not has_pending_restore(getattr(i, 'path', None))]
+            messagebox.showwarning(
+                _("警告"), _("部分文件上次写入失败、原文件尚待自动恢复，已跳过"),
+                parent=self.window)
         if not items:
             return
 
@@ -537,40 +556,74 @@ class ResultsWindow:
                 paths.append(p)
 
         def worker():
+            skipped_protected = []
+            skipped_pending = []
             # 顶层兜底：回收站调用异常时线程不能静默死亡，
             # 否则 release_processing 永不执行、全局互斥锁被永久占用
             try:
-                # RAW 的 GPS 可能存于 <file>.xmp sidecar：一并移入回收站，
-                # 避免本体移走后遗留孤儿 sidecar；计数仍只按媒体文件统计
-                sidecars = [p + '.xmp' for p in paths
-                            if os.path.isfile(p + '.xmp')]
-                _raw_ok, raw_failed = send_to_recycle_bin(paths + sidecars)
-                run_set = set(paths)
-                failed = [(p, e) for p, e in raw_failed if p in run_set]
-                for p, e in raw_failed:
-                    if p not in run_set:
-                        log_warning(f"sidecar 移至回收站失败: {p} - {e}")
-                success = len(paths) - len(failed)
+                # 二次保护检查：确认弹窗/等待互斥锁期间新进入延迟恢复保护
+                # 的备份或待恢复文件不移走，也不从结果列表移除
+                skipped_protected = [p for p in paths
+                                     if is_protected_backup_path(p)]
+                skipped_pending = [p for p in paths
+                                   if has_pending_restore(p)]
+                skip_set = set(skipped_protected) | set(skipped_pending)
+                run_paths = [p for p in paths if p not in skip_set]
+                if run_paths:
+                    # RAW 的 GPS 可能存于 <file>.xmp sidecar：一并移入回收站，
+                    # 避免本体移走后遗留孤儿 sidecar；计数仍只按媒体文件统计
+                    sidecars = [p + '.xmp' for p in run_paths
+                                if os.path.isfile(p + '.xmp')]
+                    _raw_ok, raw_failed = send_to_recycle_bin(run_paths + sidecars)
+                    run_set = set(run_paths)
+                    failed = [(p, e) for p, e in raw_failed if p in run_set]
+                    for p, e in raw_failed:
+                        if p not in run_set:
+                            log_warning(f"sidecar 移至回收站失败: {p} - {e}")
+                    success = len(run_paths) - len(failed)
+                else:
+                    failed = []
+                    success = 0
+                paths_cb = run_paths
             except Exception as e:
                 log_exc()
                 # 兜底必须保存全路径：_apply_delete_results 用全路径
                 # 与列表项匹配，存 basename 会导致"文件未删但列表全移除"
                 success, failed = 0, [(p, str(e)) for p in paths]
+                paths_cb = paths
             self.app.post_to_ui(
-                lambda s=success, f=failed: self._apply_delete_results(items, s, f))
+                lambda s=success, f=failed, p=paths_cb: self._apply_delete_results(
+                    items, s, f, p))
+            if skipped_protected:
+                log_warning(
+                    f"移至回收站跳过受保护备份: {len(skipped_protected)} 个")
+                self.app.post_to_ui(lambda: messagebox.showwarning(
+                    _("警告"), _("备份正处于延迟恢复保护中，已跳过"),
+                    parent=self.window))
+            if skipped_pending:
+                log_warning(
+                    f"移至回收站跳过待恢复文件: {len(skipped_pending)} 个")
+                self.app.post_to_ui(lambda: messagebox.showwarning(
+                    _("警告"), _("部分文件上次写入失败、原文件尚待自动恢复，已跳过"),
+                    parent=self.window))
 
         thread = threading.Thread(target=worker, daemon=True)
         self.app.register_thread(thread)
         thread.start()
 
-    def _apply_delete_results(self, items, success, failed):
+    def _apply_delete_results(self, items, success, failed, attempted_paths=None):
         try:
             failed_paths = set(p for p, _ in failed) if failed else set()
+            if attempted_paths is None:
+                attempted_paths = [getattr(item, 'path', None) for item in items]
+            # 只有实际尝试移入回收站且未失败的文件才从列表中移除；
+            # 失败或被 worker 二次过滤（待恢复/受保护备份）的项保留以便重试
+            removed_paths = set(attempted_paths) - failed_paths
 
             with self.app.lock:
                 for item in items:
                     # 只有删除成功的文件才从列表中移除，失败的文件保留以便重试
-                    if getattr(item, 'path', None) in failed_paths:
+                    if getattr(item, 'path', None) not in removed_paths:
                         continue
                     if item in self.app.a:
                         self.app.a.remove(item)
@@ -607,6 +660,12 @@ class ResultsWindow:
     def _open_edit_with_map(self, fi, tree, item_id):
         edit = EditCoordinatesDialog(self.app, fi, tree, item_id, self.window, self)
         edit._map_selector()
+
+    def _show_file_in_explorer(self, file_path):
+        """右键「显示文件位置」：慢速卷超时时给出非阻塞提示（日志已降级为 WARNING）"""
+        if show_file_in_explorer(file_path) == 'timeout':
+            messagebox.showwarning(
+                _("警告"), _("打开文件超时"), parent=self.window)
 
     def refresh(self):
         try:

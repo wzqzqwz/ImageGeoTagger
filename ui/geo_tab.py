@@ -158,7 +158,15 @@ class GeoTab:
             self.process_btn.config(text=_("停止"), command=self.stop_processing)
         else:
             self.process_btn.config(text=_("处理位置信息"), command=self.start_process_thread)
-        self.status_var.set(_("就绪：请选择文件夹"))
+        # 有已提取/处理结果或任务进行中时保留状态栏文案，避免切换语言后
+        # 结果摘要仍在而状态栏被重置为「就绪：请选择文件夹」
+        has_data = bool(
+            (getattr(self.app, 'a', None) or [])
+            or (getattr(self.app, 'b', None) or [])
+            or (getattr(self.app, 'gps_data', None) or [])
+            or getattr(self.app, 'processed_count', 0))
+        if not has_data and not getattr(self, '_geo_process_active', False):
+            self.status_var.set(_("就绪：请选择文件夹"))
         self._lbl_folder.config(text=_("文件夹路径:"))
         self._btn_browse.config(text=_("浏览..."))
         self._lbl_threshold.config(text=_("时间差阈值(分钟):"))

@@ -11,7 +11,7 @@ import platform
 import subprocess
 import urllib.parse
 from utils.i18n import _
-from utils.logging_utils import log_exc
+from utils.logging_utils import log_exc, log_warning
 
 
 def parse_dropped_paths(data):
@@ -176,6 +176,10 @@ def show_file_in_explorer(file_path):
 
     Args:
         file_path: 文件路径
+
+    Returns:
+        str: 'ok' 成功发起；'timeout' 文件管理器响应超时；
+             'unavailable' 未找到文件管理器命令；'error' 其它异常
     """
     abs_path = os.path.abspath(file_path)
     system = platform.system()
@@ -189,10 +193,23 @@ def show_file_in_explorer(file_path):
         elif system == "Darwin":
             subprocess.run(['open', '-R', abs_path], check=False, timeout=5)
         else:
+            directory = os.path.dirname(abs_path)
             try:
-                directory = os.path.dirname(abs_path)
                 subprocess.run(['xdg-open', directory], check=False, timeout=5)
             except FileNotFoundError:
-                pass
+                log_warning("未找到文件管理器命令，无法显示文件位置: xdg-open")
+                return 'unavailable'
+    except subprocess.TimeoutExpired:
+        # 慢速卷（如 SMB）上 open -R/explorer 可能超时：只记一行 WARNING，
+        # 仅写文件名不写完整路径/堆栈，避免污染 ERROR 日志与泄露用户目录
+        log_warning(
+            f"在文件管理器中显示超时，已忽略: {os.path.basename(abs_path)}")
+        return 'timeout'
+    except FileNotFoundError:
+        log_warning(
+            f"在文件管理器中显示失败（未找到命令）: {os.path.basename(abs_path)}")
+        return 'unavailable'
     except Exception:
         log_exc()
+        return 'error'
+    return 'ok'

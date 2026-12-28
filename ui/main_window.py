@@ -4,6 +4,7 @@ import json
 import os
 import platform
 import queue
+import time
 import tkinter as tk
 from tkinter import ttk
 import threading
@@ -113,6 +114,9 @@ class MainWindow:
         self.current_thread = None
         self.lock = threading.Lock()
         self.edit_windows = []
+        # 退出标志：强制退出/正常关闭时置位，后台线程据此提前收敛，
+        # 避免继续向已关闭的 io_pool 提交任务产生 ERROR 日志
+        self._closing = False
 
         # 后台线程注册表：用于关窗时检测是否有未完成任务
         self.background_threads = []
@@ -302,13 +306,32 @@ class MainWindow:
                     parent=self.root)
                 if not force:
                     return
+                self._closing = True
+                # 先通知各标签页协作式停止（置位停止事件），再短暂等待
+                # 后台线程收敛，避免退出阶段继续向已关闭的线程池提交任务
+                for _tab in (getattr(self, 'geo_tab', None),
+                             getattr(self, 'date_tab', None)):
+                    ev = getattr(_tab, '_stop_event', None)
+                    if ev is not None:
+                        try:
+                            ev.set()
+                        except Exception:
+                            pass
+                deadline = time.monotonic() + 1.0
+                for t in alive:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    try:
+                        t.join(timeout=remaining)
+                    except Exception:
+                        break
                 # 关闭 ExifTool 常驻进程池，避免强制退出后残留孤儿 perl 进程
                 try:
                     from utils.exif_utils import close_exiftool_pool
                     close_exiftool_pool()
                 except Exception:
                     log_exc()
-                self._closing = True
                 self.root.destroy()
                 return
 

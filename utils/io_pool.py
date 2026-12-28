@@ -24,13 +24,27 @@ from config import MAX_THREAD_WORKERS
 
 _executor = None
 _executor_lock = threading.Lock()
+_shutting_down = False
+
+
+class IoPoolShutdownError(RuntimeError):
+    """程序退出阶段共享读写线程池已关闭，不能再提交新任务。"""
+
+
+def is_io_pool_shutting_down():
+    """进程退出阶段共享线程池已关闭/正在关闭时返回 True。"""
+    return _shutting_down
 
 
 def get_io_executor():
     """返回进程内唯一的读写线程池（最多 MAX_THREAD_WORKERS 条工作线程）。"""
     global _executor
+    if _shutting_down:
+        raise IoPoolShutdownError("io pool is shutting down")
     if _executor is None:
         with _executor_lock:
+            if _shutting_down:
+                raise IoPoolShutdownError("io pool is shutting down")
             if _executor is None:
                 ex = ThreadPoolExecutor(
                     max_workers=MAX_THREAD_WORKERS,
@@ -43,7 +57,8 @@ def get_io_executor():
 
 def _shutdown():
     """进程退出时关闭共享线程池（不阻塞解释器退出）。"""
-    global _executor
+    global _executor, _shutting_down
+    _shutting_down = True
     ex = _executor
     _executor = None
     if ex is not None:
@@ -62,7 +77,16 @@ class _IoPoolScope:
         self._lock = threading.Lock()
 
     def submit(self, fn, /, *args, **kwargs):
-        fut = self._executor.submit(fn, *args, **kwargs)
+        if _shutting_down or getattr(self._executor, '_shutdown', False):
+            raise IoPoolShutdownError("io pool is shutting down")
+        try:
+            fut = self._executor.submit(fn, *args, **kwargs)
+        except RuntimeError as e:
+            # 解释器退出阶段 concurrent.futures 全局关闭时，统一转为
+            # 可识别异常，由调用方静默跳过而非记录 ERROR traceback
+            if 'cannot schedule new futures' in str(e):
+                raise IoPoolShutdownError(str(e)) from e
+            raise
         with self._lock:
             self._pending.add(fut)
         fut.add_done_callback(self._discard)

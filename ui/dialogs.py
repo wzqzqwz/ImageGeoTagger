@@ -1526,6 +1526,15 @@ class EditCoordinatesDialog:
                 messagebox.showwarning(_("警告"), _("其他任务正在处理中，请等待完成"), parent=self.window)
                 return
             self._processing_acquired = True
+            # 复核：确认框等待/获取互斥锁期间文件可能进入延迟恢复保护，
+            # 此时清空写入会被稍后的旧备份恢复覆盖（与 _save 加锁后检查一致）
+            if has_pending_restore(self.file_info.path):
+                self._release_if_acquired()
+                messagebox.showwarning(
+                    _("警告"),
+                    _("该文件上次写入失败，原文件尚待自动恢复，请等待恢复完成后再操作"),
+                    parent=self.window)
+                return
 
             def _finish_clear():
                 try:

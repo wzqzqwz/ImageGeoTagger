@@ -24,7 +24,7 @@ from utils.exif_utils import (
     retry_pending_restores, has_pending_restore, format_write_error,
 )
 from config import ALL_MEDIA_EXTENSIONS, PIE_SUPPORTED_EXTENSIONS
-from utils.io_pool import io_pool
+from utils.io_pool import io_pool, IoPoolShutdownError
 from ui.dialogs import (
     EditShootingDateDialog, CompletionDialog
 )
@@ -712,7 +712,7 @@ class DateTab:
                             self.app.root, self, is_date_tab=True))
                 menu.add_command(
                     label=_("显示文件位置"),
-                    command=lambda p=file_path: show_file_in_explorer(p))
+                    command=lambda p=file_path: self._show_file_in_explorer(p))
                 menu.add_separator()
                 menu.add_command(
                     label=_("从序列中删除"),
@@ -780,6 +780,12 @@ class DateTab:
         self.status_var.set(_("就绪 - 共 ") + str(len(self.files_to_process)) + _(" 个文件"))
         self._append_log(_("已从序列中删除 ") + str(count) + _(" 个文件\n"))
         self._pulse_progress()
+
+    def _show_file_in_explorer(self, file_path):
+        """右键「显示文件位置」：慢速卷超时时给出非阻塞提示（日志已降级为 WARNING）"""
+        if show_file_in_explorer(file_path) == 'timeout':
+            messagebox.showwarning(
+                _("警告"), _("打开文件超时"), parent=self.app.root)
 
     def _delete_items(self, selected_items, selected_paths=None):
         if getattr(self, '_processing', False):
@@ -1300,6 +1306,9 @@ class DateTab:
     def _scan_thread(self, folder, scan_mode, scan_skip_with_date,
                      scan_skip_existing=True):
         self._last_scan_folder = folder
+        # 强制退出时不再启动/继续扫描，避免向已关闭的线程池提交任务
+        if getattr(self.app, '_closing', False):
+            return
         try:
             self.app.post_to_ui(lambda: self.status_var.set(_("正在扫描文件...")))
             self.app.post_to_ui(lambda: self.progress_var.set(0))
@@ -1319,6 +1328,8 @@ class DateTab:
                 walk_errors[0] += 1
 
             for r, dirs, fs in os.walk(folder, onerror=_on_walk_error):
+                if getattr(self.app, '_closing', False):
+                    return
                 # 跳过隐藏子目录（.Trashes/.Spotlight-V100 等系统目录）：
                 # 其中普通命名的照片不应被纳入扫描与后续写入
                 child_dirs = list(dirs)
@@ -1435,7 +1446,13 @@ class DateTab:
                     }
 
                 for fp in all_files:
-                    pending[pool.submit(process_one, fp)] = fp
+                    if getattr(self.app, '_closing', False):
+                        return
+                    try:
+                        pending[pool.submit(process_one, fp)] = fp
+                    except IoPoolShutdownError:
+                        # 退出阶段线程池已关闭：静默结束扫描，不写 ERROR traceback
+                        return
                     if len(pending) >= 500:
                         _process_batch()
                 if pending:
@@ -1495,14 +1512,16 @@ class DateTab:
             self.app.post_to_ui(
                 lambda: self._append_log(_("扫描失败\n")))
         finally:
-            # 先投递解锁回调再安排目录清理：cleanup 调度会对目录做
-            # isdir/realpath（SMB 上可能耗时数秒），不能拖住界面解锁
-            self.app.post_to_ui(lambda: setattr(self, '_scanning', False))
-            self.app.post_to_ui(lambda: self._set_ui_processing_state(False))
-            self.app.post_to_ui(self.app.release_processing)
-            # 日期页把非保护 .igt_bak_* 纳入恢复候选：清理残留临时文件，
-            # 但绝不自动删除刚列出给用户恢复的备份文件
-            schedule_folder_cleanup(folder, keep_backup_files=True)
+            # 强制退出阶段跳过 UI 回调与目录清理调度（线程池可能已关闭）
+            if not getattr(self.app, '_closing', False):
+                # 先投递解锁回调再安排目录清理：cleanup 调度会对目录做
+                # isdir/realpath（SMB 上可能耗时数秒），不能拖住界面解锁
+                self.app.post_to_ui(lambda: setattr(self, '_scanning', False))
+                self.app.post_to_ui(lambda: self._set_ui_processing_state(False))
+                self.app.post_to_ui(self.app.release_processing)
+                # 日期页把非保护 .igt_bak_* 纳入恢复候选：清理残留临时文件，
+                # 但绝不自动删除刚列出给用户恢复的备份文件
+                schedule_folder_cleanup(folder, keep_backup_files=True)
 
     def _update_preview(self):
         # 批量删除所有行，避免每个 item 一次 Tcl 往返
@@ -2054,6 +2073,12 @@ class DateTab:
         if is_protected_backup_path(fi.get('path', '')):
             return {'status': FileStatus.SKIPPED}
         fp = fi['path']
+        if not dry_run and has_pending_restore(fp):
+            # 文件写入失败且原文件待延迟恢复：本批不再改名，
+            # 待其它文件处理完后统一重试恢复（恢复的是原始内容与原始文件名）
+            return {'status': FileStatus.FAILED,
+                    'status_detail': _(
+                        "无法恢复原文件，已保留备份，将在其它文件处理完成后自动重试恢复")}
         # 复用扫描时缓存的 original_date（扫描已按 fallback_to_fs 解析过），
         # 避免重命名模式对每个文件重复读盘解析 EXIF
         cached = fi.get('original_date')
@@ -2173,9 +2198,14 @@ class DateTab:
             with io_pool() as pool:
                 futs = {}
                 for fi in to_process:
-                    futs[pool.submit(self._process_single_file, fi, operation_mode,
-                                     dry_run, skip_existing, rename_prefix_val,
-                                     rename_suffix_val, ev)] = fi
+                    if getattr(self.app, '_closing', False):
+                        break
+                    try:
+                        futs[pool.submit(self._process_single_file, fi, operation_mode,
+                                         dry_run, skip_existing, rename_prefix_val,
+                                         rename_suffix_val, ev)] = fi
+                    except IoPoolShutdownError:
+                        break
                 for fut in as_completed(futs):
                     fi = futs[fut]
                     try:
