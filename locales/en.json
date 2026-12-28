@@ -573,5 +573,16 @@
   "（其余失败详见日志）": " (see log for other failures)",
   "停止": "Stop",
   "备份正处于延迟恢复保护中，已跳过": "Backup is protected pending restore and was skipped",
-  "暂未找到完整恢复备份，已保留待恢复记录稍后重试: ": "Complete restore backup not found yet; pending restore kept for later retry: "
+  "暂未找到完整恢复备份，已保留待恢复记录稍后重试: ": "Complete restore backup not found yet; pending restore kept for later retry: ",
+  "提取完成: 仅解析到 GPX 轨迹点（已保留上次图像结果）": "Extraction finished: only GPX track points were parsed (previous image results kept)",
+  "未找到支持的图像文件，已更新 GPX 轨迹点（共 ": "No supported image files found. GPX track points updated (total ",
+  " 个），已保留上次提取的图像结果。": "), previous image extraction results kept.",
+  "提取完成: 未找到支持的图像或 GPX 文件（已保留上次提取结果）": "Extraction finished: no supported images or GPX files found (previous results kept)",
+  "未找到支持的图像或 GPX 文件，已保留上次提取结果。": "No supported images or GPX files found; previous extraction results were kept.",
+  "该文件上次写入失败，原文件尚待自动恢复，请等待恢复完成后再操作": "This file failed to be written last time and the original file is pending automatic restore. Please try again after restoration completes.",
+  "该文件上次写入失败，原文件尚待自动恢复，已跳过": "This file failed to be written last time and the original file is pending automatic restore; skipped.",
+  "部分文件上次写入失败、原文件尚待自动恢复，已跳过": "Some files failed to be written last time and their originals are pending automatic restore; skipped.",
+  "原文件尚待自动恢复，已跳过": "Original files pending automatic restore; skipped",
+  "选中的文件中有 ": "Of the selected files, ",
+  " 个上次写入失败、原文件尚待自动恢复，已跳过": " failed to be written last time and their originals are pending automatic restore; skipped"
 }

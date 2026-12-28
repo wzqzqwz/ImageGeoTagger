@@ -573,5 +573,16 @@
   "（其余失败详见日志）": " (voir le journal pour les autres échecs)",
   "停止": "Arrêter",
   "备份正处于延迟恢复保护中，已跳过": "La sauvegarde est protégée en attente de restauration et a été ignorée",
-  "暂未找到完整恢复备份，已保留待恢复记录稍后重试: ": "Sauvegarde de restauration complète introuvable pour l'instant ; restauration en attente conservée pour un nouvel essai : "
+  "暂未找到完整恢复备份，已保留待恢复记录稍后重试: ": "Sauvegarde de restauration complète introuvable pour l'instant ; restauration en attente conservée pour un nouvel essai : ",
+  "提取完成: 仅解析到 GPX 轨迹点（已保留上次图像结果）": "Extraction terminée : seuls les points de trace GPX ont été analysés (résultats d'images précédents conservés)",
+  "未找到支持的图像文件，已更新 GPX 轨迹点（共 ": "Aucun fichier image pris en charge n'a été trouvé. Points de trace GPX mis à jour (total ",
+  " 个），已保留上次提取的图像结果。": "), résultats d'extraction d'images précédents conservés.",
+  "提取完成: 未找到支持的图像或 GPX 文件（已保留上次提取结果）": "Extraction terminée : aucun fichier image ou GPX pris en charge n'a été trouvé (résultats précédents conservés)",
+  "未找到支持的图像或 GPX 文件，已保留上次提取结果。": "Aucun fichier image ou GPX pris en charge n'a été trouvé ; les résultats d'extraction précédents ont été conservés.",
+  "该文件上次写入失败，原文件尚待自动恢复，请等待恢复完成后再操作": "Ce fichier n'a pas pu être écrit la dernière fois et le fichier d'origine attend une restauration automatique. Veuillez réessayer une fois la restauration terminée.",
+  "该文件上次写入失败，原文件尚待自动恢复，已跳过": "Ce fichier n'a pas pu être écrit la dernière fois et le fichier d'origine attend une restauration automatique ; ignoré.",
+  "部分文件上次写入失败、原文件尚待自动恢复，已跳过": "Certains fichiers n'ont pas pu être écrits la dernière fois et leurs originaux attendent une restauration automatique ; ignorés.",
+  "原文件尚待自动恢复，已跳过": "Fichiers d'origine en attente de restauration automatique ; ignorés",
+  "选中的文件中有 ": "Parmi les fichiers sélectionnés, ",
+  " 个上次写入失败、原文件尚待自动恢复，已跳过": " n'ont pas pu être écrits la dernière fois et leurs originaux attendent une restauration automatique ; ignorés"
 }

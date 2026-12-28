@@ -176,7 +176,20 @@ class GeoTab:
         self._raw_write_combo.current(0 if self.raw_write_sidecar.get() else 1)
         if getattr(self, '_geo_process_active', False):
             self.update_ui_state(True)
-        self.show_usage_instructions()
+        self._refresh_usage_if_unchanged()
+
+    def _refresh_usage_if_unchanged(self):
+        """语言切换等重建界面时：仅当结果区仍是旧的使用说明才重写文案。
+
+        保留用户已提取的结果摘要/处理输出，避免切换语言时把已有内容清空。
+        """
+        try:
+            current = self.result_text.get("1.0", "end-1c")
+        except Exception:
+            return
+        prev = getattr(self, '_usage_text', None)
+        if current == '' or (prev is not None and current == prev):
+            self.show_usage_instructions()
 
     def create_interface(self):
         folder_frame = ttk.LabelFrame(
@@ -327,6 +340,7 @@ class GeoTab:
             _("   • 建议先在小批量文件上测试"),
         ]
         instructions = "\n".join(lines)
+        self._usage_text = instructions
         self.result_text.config(state='normal')
         self.result_text.delete(1.0, tk.END)
         self.result_text.insert(1.0, instructions)
@@ -572,6 +586,34 @@ class GeoTab:
             folder, progress_callback,
             only_process_with_date=only_wpd,
             log_callback=log_callback)
+
+        # 目录中没有任何支持的图像（total_scanned == 0）：保留上次提取的
+        # 图像结果与计数，避免用户已有数据被无提示清空（与 start_extract_thread
+        # 的约定一致）。仅当本次解析出 GPX 轨迹点时更新 gps_data。
+        if total_scanned == 0 and not a_list and not b_list:
+            if gps_data:
+                with self.app.lock:
+                    self.app.gps_data.clear()
+                    self.app.gps_data.extend(gps_data)
+                self.root_after(lambda: (
+                    self.status_var.set(_("提取完成: 仅解析到 GPX 轨迹点（已保留上次图像结果）")),
+                    self.result_text.config(state='normal'),
+                    self.result_text.insert(
+                        tk.END, "\n" + _("未找到支持的图像文件，已更新 GPX 轨迹点（共 ")
+                        + str(len(gps_data)) + _(" 个），已保留上次提取的图像结果。") + "\n"),
+                    self.result_text.see(tk.END),
+                    self.result_text.config(state='disabled'),
+                ))
+            else:
+                self.root_after(lambda: (
+                    self.status_var.set(_("提取完成: 未找到支持的图像或 GPX 文件（已保留上次提取结果）")),
+                    self.result_text.config(state='normal'),
+                    self.result_text.insert(
+                        tk.END, "\n" + _("未找到支持的图像或 GPX 文件，已保留上次提取结果。") + "\n"),
+                    self.result_text.see(tk.END),
+                    self.result_text.config(state='disabled'),
+                ))
+            return
 
         with self.app.lock:
             self.app.a.clear()

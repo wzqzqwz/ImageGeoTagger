@@ -1163,6 +1163,39 @@ def _ratio_deg_to_float(values):
         return None
 
 
+def _safe_pil_rational(value):
+    """把 Pillow 的 IFDRational/数值安全转成 float，失败返回 None。
+
+    Pillow <12 的 IFDRational.__float__ 在分母为 0 时抛 ZeroDivisionError，
+    12.x 则返回 nan；两者都视为“不可用分量”，避免整份 GPS 被丢弃或
+    每次扫描写一条 ERROR traceback。
+    """
+    try:
+        f = float(value)
+    except (ZeroDivisionError, OverflowError, ValueError, TypeError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _pil_dms_to_degrees(parts):
+    """Pillow 的 (度, 分, 秒) 转十进制度数；度缺失/结构非法返回 None。
+
+    分/秒分量为 0/0（EXIF 中常见占位）或不可用时按 0 处理，
+    不因单个占位分量丢掉仍然合法的度/分。
+    """
+    try:
+        if len(parts) != 3:
+            return None
+    except TypeError:
+        return None
+    deg = _safe_pil_rational(parts[0])
+    if deg is None:
+        return None
+    minutes = _safe_pil_rational(parts[1])
+    seconds = _safe_pil_rational(parts[2])
+    return deg + (minutes or 0.0) / 60 + (seconds or 0.0) / 3600
+
+
 def to_degrees(value):
     """将十进制度数转换为 (度, 分, 秒) 格式（带进位处理）
 
@@ -3592,8 +3625,10 @@ def extract_pil_gps(file_path):
                     lat = lon = alt = None
                     if 'GPSLatitude' in gps_data and 'GPSLongitude' in gps_data:
                         latv, lonv = gps_data['GPSLatitude'], gps_data['GPSLongitude']
-                        lat = float(latv[0]) + float(latv[1]) / 60 + float(latv[2]) / 3600
-                        lon = float(lonv[0]) + float(lonv[1]) / 60 + float(lonv[2]) / 3600
+                        # 逐分量安全转换：Pillow 11 零分母抛 ZeroDivisionError、
+                        # 12 返回 nan，未防护会导致整份坐标丢失并写 ERROR traceback
+                        lat = _pil_dms_to_degrees(latv)
+                        lon = _pil_dms_to_degrees(lonv)
                         # Pillow 对部分文件返回 bytes（如 b'S'），必须先解码再比较；
                         # 直接 str(b'S') 得到 "b'S'" 永不等于 'S'，会丢失南纬/西经符号
                         lat_ref = gps_data.get('GPSLatitudeRef', 'N')
@@ -3615,10 +3650,11 @@ def extract_pil_gps(file_path):
                     if 'GPSAltitude' in gps_data:
                         v = gps_data['GPSAltitude']
                         if isinstance(v, tuple) and len(v) >= 2:
-                            den = float(v[1])
-                            alt = float(v[0]) / den if den != 0 else None
+                            num = _safe_pil_rational(v[0])
+                            den = _safe_pil_rational(v[1])
+                            alt = num / den if (num is not None and den) else None
                         else:
-                            alt = float(v)
+                            alt = _safe_pil_rational(v)
                         alt_ref = gps_data.get('GPSAltitudeRef', 0)
                         if isinstance(alt_ref, bytes):
                             alt_ref = alt_ref[0] if alt_ref else 0

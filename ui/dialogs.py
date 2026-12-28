@@ -15,7 +15,8 @@ from utils.logging_utils import log_exc, log_warning
 from utils.media_utils import format_gps_coord, format_gps_for_clipboard
 from utils.exif_utils import (
     update_image_gps, update_raw_gps,
-    remove_gps_info, retry_pending_restores, format_write_error
+    remove_gps_info, retry_pending_restores, format_write_error,
+    has_pending_restore
 )
 from config import RAW_EXTENSIONS
 from utils.io_pool import io_pool
@@ -1174,6 +1175,15 @@ class EditCoordinatesDialog:
             messagebox.showwarning(_("警告"), _("其他任务正在处理中，请等待完成"), parent=self.window)
             return
         self._processing_acquired = True
+        if has_pending_restore(self.file_info.path):
+            # 该文件上次写入失败、原文件待延迟恢复：稍后的自动重试会用旧备份
+            # 覆盖原路径，此时的手动修改会被无提示覆盖
+            messagebox.showwarning(
+                _("警告"),
+                _("该文件上次写入失败，原文件尚待自动恢复，请等待恢复完成后再操作"),
+                parent=self.window)
+            self._release_if_acquired()
+            return
         try:
             new_lat = self.lat_var.get().strip()
             new_lon = self.lon_var.get().strip()
@@ -1353,6 +1363,8 @@ class EditCoordinatesDialog:
 
         def process_one(f):
             try:
+                if has_pending_restore(f.path):
+                    return False, _("该文件上次写入失败，原文件尚待自动恢复，已跳过")
                 # 文件可能在编辑期间被外部移动/删除：预检后直接报错，避免
                 # 对已不存在的路径写入（RAW sidecar 否则会生成孤儿 .xmp）
                 if not os.path.isfile(f.path):
@@ -1500,6 +1512,12 @@ class EditCoordinatesDialog:
             self._release_if_acquired()
 
     def _clear_gps(self):
+        if has_pending_restore(self.file_info.path):
+            messagebox.showwarning(
+                _("警告"),
+                _("该文件上次写入失败，原文件尚待自动恢复，请等待恢复完成后再操作"),
+                parent=self.window)
+            return
         if messagebox.askyesno(_("确认清空"),
                                 _("确定要清空 '") + self.file_info.filename + _(" 的GPS信息吗？"),
                                 parent=self.window):
@@ -1760,6 +1778,13 @@ class EditShootingDateDialog:
             messagebox.showwarning(_("警告"), _("其他任务正在处理中，请等待完成"), parent=self.window)
             return
         self._processing_acquired = True
+        if has_pending_restore(self.file_path):
+            messagebox.showwarning(
+                _("警告"),
+                _("该文件上次写入失败，原文件尚待自动恢复，请等待恢复完成后再操作"),
+                parent=self.window)
+            self._release_if_acquired()
+            return
         try:
             date_str = self.date_entry.get().strip()
             time_str = self.time_entry.get().strip()
@@ -1991,6 +2016,8 @@ class BatchDateEditDialog:
 
             def process_one(fi):
                 fp = get_val(fi, 'path', '')
+                if has_pending_restore(fp):
+                    return False, _("该文件上次写入失败，原文件尚待自动恢复，已跳过"), None
                 try:
                     # 文件可能在编辑期间被外部移动/删除：预检后给出可读错误
                     if not os.path.isfile(str(fp)):
@@ -2419,6 +2446,8 @@ class BatchLocationEditDialog:
 
         def process_one(fi):
             try:
+                if has_pending_restore(getattr(fi, 'path', None)):
+                    return False, _("该文件上次写入失败，原文件尚待自动恢复，已跳过")
                 # 文件可能在编辑期间被外部移动/删除：预检后给出可读错误，
                 # 避免对已不存在的路径写入（RAW sidecar 否则会生成孤儿 .xmp）
                 if not os.path.isfile(fi.path):

@@ -573,5 +573,16 @@
   "（其余失败详见日志）": " (consulte el registro para ver otros errores)",
   "停止": "Detener",
   "备份正处于延迟恢复保护中，已跳过": "La copia de seguridad está protegida a la espera de restauración y se omitió",
-  "暂未找到完整恢复备份，已保留待恢复记录稍后重试: ": "Aún no se encontró una copia de restauración completa; restauración pendiente conservada para reintentar más tarde: "
+  "暂未找到完整恢复备份，已保留待恢复记录稍后重试: ": "Aún no se encontró una copia de restauración completa; restauración pendiente conservada para reintentar más tarde: ",
+  "提取完成: 仅解析到 GPX 轨迹点（已保留上次图像结果）": "Extracción finalizada: solo se analizaron puntos de traza GPX (se conservaron los resultados de imágenes anteriores)",
+  "未找到支持的图像文件，已更新 GPX 轨迹点（共 ": "No se encontraron archivos de imagen compatibles. Puntos de traza GPX actualizados (total ",
+  " 个），已保留上次提取的图像结果。": "), se conservaron los resultados de extracción de imágenes anteriores.",
+  "提取完成: 未找到支持的图像或 GPX 文件（已保留上次提取结果）": "Extracción finalizada: no se encontraron imágenes ni archivos GPX compatibles (se conservaron los resultados anteriores)",
+  "未找到支持的图像或 GPX 文件，已保留上次提取结果。": "No se encontraron imágenes ni archivos GPX compatibles; se conservaron los resultados de extracción anteriores.",
+  "该文件上次写入失败，原文件尚待自动恢复，请等待恢复完成后再操作": "Este archivo no se pudo escribir la última vez y el archivo original está pendiente de restauración automática. Inténtelo de nuevo cuando finalice la restauración.",
+  "该文件上次写入失败，原文件尚待自动恢复，已跳过": "Este archivo no se pudo escribir la última vez y el archivo original está pendiente de restauración automática; omitido.",
+  "部分文件上次写入失败、原文件尚待自动恢复，已跳过": "Algunos archivos no se pudieron escribir la última vez y sus originales están pendientes de restauración automática; omitidos.",
+  "原文件尚待自动恢复，已跳过": "Archivos originales pendientes de restauración automática; omitidos",
+  "选中的文件中有 ": "De los archivos seleccionados, ",
+  " 个上次写入失败、原文件尚待自动恢复，已跳过": " no se pudieron escribir la última vez y sus originales están pendientes de restauración automática; omitidos"
 }

@@ -155,6 +155,21 @@ def _snapshot_date_rows(rows):
     return [dict(fi) for fi in rows]
 
 
+def _dir_entries_key(dir_path):
+    """名称存在性缓存中「目录 -> 文件名集合」条目的键（与完整路径键区分）"""
+    return ('__dir_entries__', dir_path)
+
+
+def _make_dir_entries(names):
+    """把目录文件名列表整理为 (精确名集合, 小写名集合)。
+
+    额外保留小写集合以兼容 macOS/SMB 等大小写不敏感卷：目标名仅大小写
+    不同也视为已存在，与 os.path.exists 行为保持一致。
+    """
+    exact = set(names)
+    return exact, {name.lower() for name in exact}
+
+
 class DateTab:
     """日期处理标签页"""
 
@@ -189,7 +204,10 @@ class DateTab:
         self.create_interface()
 
     def rebuild_ui(self):
-        self.status_var.set(_("就绪"))
+        # 语言切换等场景只刷新界面文案：保留已有预览列表/日志/状态，
+        # 不能重置为「就绪」或重新判定已处理文件的 status
+        if not self.files_to_process:
+            self.status_var.set(_("就绪"))
         if getattr(self, '_main_task_running', False):
             self.process_btn.config(text=_("停止"), command=self.stop_processing)
         else:
@@ -213,10 +231,21 @@ class DateTab:
         self._log_frame.config(text=_("处理日志"))
         for cid in _DATE_COL_IDS:
             self.date_tree.heading(cid, text=_(cid))
-        self._on_mode_change()
+        self._apply_mode_ui()
         if getattr(self, '_main_task_running', False):
             self._set_ui_processing_state(True)
-        self._show_usage_instructions()
+        self._refresh_usage_if_unchanged()
+
+    def _refresh_usage_if_unchanged(self):
+        """语言切换等重建界面时：仅当日志区仍是旧的使用说明才重写文案，
+        保留已有的处理日志，避免切换语言把处理结果日志清空。"""
+        try:
+            current = self.log_text.get("1.0", "end-1c")
+        except Exception:
+            return
+        prev = getattr(self, '_usage_text', None)
+        if current == '' or (prev is not None and current == prev):
+            self._show_usage_instructions(refresh_mode=False)
 
     def create_interface(self):
         self.frame.columnconfigure(0, weight=1)
@@ -372,7 +401,7 @@ class DateTab:
                                          variable=self.progress_var)
         self.progress.pack(side=tk.RIGHT)
 
-    def _show_usage_instructions(self):
+    def _show_usage_instructions(self, refresh_mode=True):
         self.log_text.config(state='normal')
         self.log_text.delete(1.0, tk.END)
         self.log_text.insert(tk.END, _("请先选择文件夹并扫描文件...") + "\n\n")
@@ -410,8 +439,13 @@ class DateTab:
         self.log_text.insert(tk.END, _("   • 重要文件请提前备份") + "\n\n")
         self.log_text.insert(tk.END, _("========================================") + "\n\n")
         self.log_text.config(state='disabled')
+        try:
+            self._usage_text = self.log_text.get("1.0", "end-1c")
+        except Exception:
+            self._usage_text = None
 
-        self._on_mode_change()
+        if refresh_mode:
+            self._on_mode_change()
 
     def browse_folder(self):
         from ui.native_dialog import askdirectory
@@ -442,19 +476,31 @@ class DateTab:
             self.operation_mode.set(self._applied_mode)
             return
         self._applied_mode = self.operation_mode.get()
+        self._apply_mode_ui()
+        self._refilter_files_for_mode()
+
+    def _apply_mode_ui(self):
+        """仅刷新与当前模式相关的按钮文案/布局/列可见性（不判定文件状态）。
+
+        与 _on_mode_change 拆分：语言切换重建界面时只更新文案，
+        不能顺带重新判定已完成文件的 status（会把已修改/已重命名/失败状态覆盖掉）。
+        """
         mode = self.operation_mode.get()
+        busy = (getattr(self, '_processing', False)
+                or getattr(self, '_main_task_running', False))
         if mode == "change_date":
-            self.process_btn.config(text=_("开始更改日期"))
+            if not busy:
+                self.process_btn.config(text=_("开始更改日期"))
             self.rename_frame.pack_forget()
             self.date_tree.heading('文件名日期', text=_('文件名日期'))
             self.date_tree.heading('新文件名', text=' ')
         else:
-            self.process_btn.config(text=_("开始重命名"))
+            if not busy:
+                self.process_btn.config(text=_("开始重命名"))
             self.rename_frame.pack(side=tk.LEFT, padx=(20, 0))
             self.date_tree.heading('文件名日期', text=' ')
             self.date_tree.heading('新文件名', text=_('新文件名'))
         self._apply_column_visibility()
-        self._refilter_files_for_mode()
 
     def _cached_original_dt(self, fi):
         """解析 original_date 为 datetime（按原始字符串缓存，不修改 fi）
@@ -729,6 +775,11 @@ class DateTab:
             messagebox.showwarning(
                 _("警告"), _("备份正处于延迟恢复保护中，已跳过"),
                 parent=self.app.root)
+        if any(has_pending_restore(p) for p in paths):
+            paths = [p for p in paths if not has_pending_restore(p)]
+            messagebox.showwarning(
+                _("警告"), _("部分文件上次写入失败、原文件尚待自动恢复，已跳过"),
+                parent=self.app.root)
         count = len(paths)
         if not count:
             return
@@ -748,9 +799,12 @@ class DateTab:
             # 顶层兜底：回收站调用异常时线程不能静默死亡，
             # 否则 release_processing 永不执行、全局互斥锁被永久占用
             try:
-                # 二次保护检查：确认弹窗期间新进入延迟恢复保护的备份不移走
-                run_paths = [p for p in paths if not is_protected_backup_path(p)]
+                # 二次保护检查：确认弹窗期间新进入延迟恢复保护的备份/文件不移走
+                run_paths = [p for p in paths
+                             if not is_protected_backup_path(p)
+                             and not has_pending_restore(p)]
                 newly_protected = [p for p in paths if is_protected_backup_path(p)]
+                newly_pending = [p for p in paths if has_pending_restore(p)]
                 # RAW 的 GPS 等元数据可能存于 <file>.xmp sidecar：一并移入回收站，
                 # 避免本体移走后遗留孤儿 sidecar；计数仍只按媒体文件统计
                 sidecars = [p + '.xmp' for p in run_paths
@@ -767,6 +821,10 @@ class DateTab:
                     self.app.post_to_ui(
                         lambda n=len(newly_protected): self._append_log(
                             _("备份正处于延迟恢复保护中，已跳过") + ": " + str(n) + "\n"))
+                if newly_pending:
+                    self.app.post_to_ui(
+                        lambda n=len(newly_pending): self._append_log(
+                            _("原文件尚待自动恢复，已跳过") + ": " + str(n) + "\n"))
             except Exception as e:
                 log_exc()
                 # 兜底必须保存全路径：_apply_delete_results 用全路径
@@ -837,6 +895,13 @@ class DateTab:
         if is_protected_backup_path(file_path):
             messagebox.showwarning(
                 _("警告"), _("备份正处于延迟恢复保护中，已跳过"),
+                parent=self.app.root)
+            return
+        if has_pending_restore(file_path):
+            # 该文件上次写入失败、原文件待延迟恢复：此时改名/移动会让
+            # 后续自动恢复把旧备份写回原路径，留下改名后的文件与恢复出的原文件两份
+            messagebox.showwarning(
+                _("警告"), _("该文件上次写入失败，原文件尚待自动恢复，请等待恢复完成后再操作"),
                 parent=self.app.root)
             return
         new_name = messagebox.askstring(_("重命名文件"),
@@ -933,10 +998,17 @@ class DateTab:
                     continue
                 candidates.append((fi, file_path))
         to_rename = []
+        pending_skipped = []
+        # 同一批待重命名项共用存在性索引，避免主线程逐个 os.path.exists
+        # （网络盘大目录上会反复卡住界面）
+        batch_exists_cache = {}
         for fi, file_path in candidates:
             if fi.get('status') != FileStatus.PENDING_RENAME:
                 continue
             if is_protected_backup_path(file_path):
+                continue
+            if has_pending_restore(file_path):
+                pending_skipped.append(file_path)
                 continue
             # 不能用树列显示文本当目标名：_gen_new_name 返回 None 时
             # 该列显示的是本地化占位符（"已手动重命名"/"与原文件名相同"），
@@ -948,12 +1020,20 @@ class DateTab:
                     existing = datetime.strptime(cached, '%Y-%m-%d %H:%M:%S')
                 except (ValueError, TypeError):
                     existing = None
-            new_fn = self._gen_new_name(file_path, existing, fi)
+            new_fn = self._gen_new_name(file_path, existing, fi,
+                                        exists_cache=batch_exists_cache)
             if not new_fn:
                 continue
             to_rename.append((fi, file_path, new_fn))
         if not to_rename:
-            messagebox.showinfo(_("批量重命名"), _("选中的文件中没有需要重命名的项"), parent=self.app.root)
+            if pending_skipped:
+                messagebox.showwarning(
+                    _("警告"),
+                    _("选中的文件中有 ") + str(len(pending_skipped))
+                    + _(" 个上次写入失败、原文件尚待自动恢复，已跳过"),
+                    parent=self.app.root)
+            else:
+                messagebox.showinfo(_("批量重命名"), _("选中的文件中没有需要重命名的项"), parent=self.app.root)
             return
         count = len(to_rename)
         if not messagebox.askyesno(
@@ -970,14 +1050,22 @@ class DateTab:
 
         def worker():
             try:
-                # worker 二次过滤：确认对话框到后台执行之间新进入保护的备份跳过
+                # worker 二次过滤：确认对话框到后台执行之间新进入保护的备份/待恢复文件跳过
+                skipped_prot = sum(
+                    1 for (_, fp, _) in to_rename if is_protected_backup_path(fp))
+                skipped_pend = sum(
+                    1 for (_, fp, _) in to_rename if has_pending_restore(fp))
                 active = [(fi, fp, n) for (fi, fp, n) in to_rename
-                          if not is_protected_backup_path(fp)]
-                skipped_prot = len(to_rename) - len(active)
+                          if not is_protected_backup_path(fp)
+                          and not has_pending_restore(fp)]
                 if skipped_prot:
                     self.app.post_to_ui(
                         lambda n=skipped_prot: self._append_log(
                             _("备份正处于延迟恢复保护中，已跳过") + ": " + str(n) + "\n"))
+                if pending_skipped or skipped_pend:
+                    self.app.post_to_ui(
+                        lambda n=len(pending_skipped) + skipped_pend: self._append_log(
+                            _("原文件尚待自动恢复，已跳过") + ": " + str(n) + "\n"))
                 if not active:
                     self.app.post_to_ui(
                         lambda: self.status_var.set(
@@ -1111,6 +1199,10 @@ class DateTab:
             # 第一阶段：先完整收集文件列表，确定总文件数，
             # 避免边遍历边处理时总数未定导致进度条来回跳动
             all_files = []
+            # 重命名模式预览需要知道目标文件名是否已存在：在 os.walk 阶段
+            # 顺手记录含媒体文件目录的完整文件名清单，主线程用集合 O(1)
+            # 查询，避免对每个候选目标名做一次网络盘 stat 导致界面冻结
+            dir_entries = {}
             # onerror 跳过无法访问的目录，避免一个无权限子目录中断整个扫描；
             # 累计无法访问的目录数并在扫描结束时汇总告警（不再静默吞掉）
             walk_errors = [0]
@@ -1121,7 +1213,9 @@ class DateTab:
             for r, dirs, fs in os.walk(folder, onerror=_on_walk_error):
                 # 跳过隐藏子目录（.Trashes/.Spotlight-V100 等系统目录）：
                 # 其中普通命名的照片不应被纳入扫描与后续写入
+                child_dirs = list(dirs)
                 dirs[:] = [d for d in dirs if not d.startswith('.')]
+                has_media = False
                 for f in fs:
                     # 日期处理入口按需求纳入残留的 .igt_bak_* 写前备份（便于通过
                     # 改日期/重命名找回并恢复为正常可见文件）；其它隐藏文件
@@ -1138,6 +1232,12 @@ class DateTab:
                     if is_protected_backup_path(fp):
                         continue
                     all_files.append(fp)
+                    has_media = True
+                if has_media:
+                    # 含该目录下全部条目（文件 + 子目录）：目标名与任意
+                    # 已有文件或同名目录冲突都要规避
+                    dir_entries[r] = _make_dir_entries(
+                        list(fs) + child_dirs)
             total = len(all_files)
 
             results = []
@@ -1233,6 +1333,11 @@ class DateTab:
                 if pending:
                     _process_batch()
 
+            # 预览阶段名称存在性索引：重命名模式下直接复用后台遍历时
+            # 收集的目录文件名清单，避免主线程逐文件 stat（SMB 网络盘上
+            # 每文件一次往返会把界面卡死数分钟）
+            self._pending_preview_dir_entries = (
+                dir_entries if scan_mode == "rename_file" else None)
             self.app.post_to_ui(lambda r=results: setattr(self, 'files_to_process', r))
             self.app.post_to_ui(self._update_preview)
             if error_count:
@@ -1285,6 +1390,16 @@ class DateTab:
 
         # 本预览周期内复用候选目标名的存在性判断，避免主线程逐行重复 stat
         self._name_exists_cache = {}
+        rename_mode = self.operation_mode.get() == "rename_file"
+        # 扫描阶段后台线程顺手收集的目录文件名清单（一次性消费）：
+        # 重命名模式直接作为存在性索引，主线程零 stat；后续刷新若没有
+        # 预置索引，则由 _path_exists 按目录 listdir 一次后缓存
+        pending_entries = getattr(self, '_pending_preview_dir_entries', None)
+        if pending_entries is not None:
+            self._pending_preview_dir_entries = None
+            if rename_mode:
+                for _d, _entry in pending_entries.items():
+                    self._name_exists_cache[_dir_entries_key(_d)] = _entry
         no_date = '9999-12-31 23:59:59'
         sort_col = getattr(self, 'date_sort_column', None)
         if sort_col == '文件名':
@@ -1307,7 +1422,6 @@ class DateTab:
             else:
                 sorted_files = sorted(self.files_to_process, key=key)
 
-        rename_mode = self.operation_mode.get() == "rename_file"
         for i, fi in enumerate(sorted_files, start=1):
             filename = fi.get('filename', '')
             orig_date = fi.get('original_date') or _('无')
@@ -1439,6 +1553,8 @@ class DateTab:
             return None
 
         if not self._path_exists(os.path.join(base_dir, base_new_name), exists_cache):
+            self._reserve_target_name(
+                os.path.join(base_dir, base_new_name), exists_cache)
             return base_new_name
 
         counter = 1
@@ -1447,20 +1563,58 @@ class DateTab:
             if candidate == orig_name:
                 return None
             if not self._path_exists(os.path.join(base_dir, candidate), exists_cache):
+                self._reserve_target_name(
+                    os.path.join(base_dir, candidate), exists_cache)
                 return candidate
             counter += 1
         return None
 
     def _path_exists(self, path, cache):
-        """带可选缓存的 os.path.exists：预览路径复用同一次刷新的判断结果，
-        避免主线程对同一目标名重复 stat（worker 处理路径传入 None 保持实时判断）。"""
+        """带目录索引缓存的路径存在性判断。
+
+        cache 为 None 时（worker 实时判断）保持原 os.path.exists 行为。
+        主线程预览传入 cache：首次访问某目录时只 listdir 一次并缓存
+        文件名集合，后续候选名用 O(1) 集合查询，避免每个文件都向
+        网络盘（SMB/NFS）发一次 stat 造成界面长时间卡死。
+        """
         if cache is None:
             return os.path.exists(path)
         if path in cache:
-            return cache[path]
-        exists = os.path.exists(path)
+            return bool(cache[path])
+        parent, name = os.path.split(path)
+        dir_key = _dir_entries_key(parent)
+        entry = cache.get(dir_key)
+        if entry is None:
+            try:
+                entry = _make_dir_entries(os.listdir(parent))
+            except OSError:
+                # 目录无法列举（权限/网络异常）：退回单次 stat 保持旧语义
+                exists = os.path.exists(path)
+                cache[path] = exists
+                return exists
+            cache[dir_key] = entry
+        exact, lower = entry
+        exists = name in exact or name.lower() in lower
         cache[path] = exists
         return exists
+
+    def _reserve_target_name(self, path, cache):
+        """预览阶段把即将生成的目标名登记进缓存。
+
+        同一目录多个文件生成同一目标名时（例如同秒拍摄），后者应显示
+        _001 后缀而不是与前者重名；仅影响预览，实际写入仍由 worker
+        在磁盘上实时判重。
+        """
+        if cache is None:
+            return
+        cache[path] = True
+        parent, name = os.path.split(path)
+        entry = cache.get(_dir_entries_key(parent))
+        if entry is None:
+            return
+        exact, lower = entry
+        exact.add(name)
+        lower.add(name.lower())
 
     def _sort_tree(self, column):
         if column == '序号':
