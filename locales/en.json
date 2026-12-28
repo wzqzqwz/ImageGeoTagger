@@ -584,5 +584,6 @@
   "部分文件上次写入失败、原文件尚待自动恢复，已跳过": "Some files failed to be written last time and their originals are pending automatic restore; skipped.",
   "原文件尚待自动恢复，已跳过": "Original files pending automatic restore; skipped",
   "选中的文件中有 ": "Of the selected files, ",
-  " 个上次写入失败、原文件尚待自动恢复，已跳过": " failed to be written last time and their originals are pending automatic restore; skipped"
+  " 个上次写入失败、原文件尚待自动恢复，已跳过": " failed to be written last time and their originals are pending automatic restore; skipped",
+  "类型": "Type"
 }

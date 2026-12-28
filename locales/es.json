@@ -584,5 +584,6 @@
   "部分文件上次写入失败、原文件尚待自动恢复，已跳过": "Algunos archivos no se pudieron escribir la última vez y sus originales están pendientes de restauración automática; omitidos.",
   "原文件尚待自动恢复，已跳过": "Archivos originales pendientes de restauración automática; omitidos",
   "选中的文件中有 ": "De los archivos seleccionados, ",
-  " 个上次写入失败、原文件尚待自动恢复，已跳过": " no se pudieron escribir la última vez y sus originales están pendientes de restauración automática; omitidos"
+  " 个上次写入失败、原文件尚待自动恢复，已跳过": " no se pudieron escribir la última vez y sus originales están pendientes de restauración automática; omitidos",
+  "类型": "Tipo"
 }

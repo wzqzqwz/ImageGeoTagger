@@ -103,9 +103,17 @@ def unprotect_backup_path(path):
 
 
 def is_protected_backup_path(path):
-    """该路径是否处于延迟恢复保护中。"""
+    """该路径是否处于延迟恢复保护中。
+
+    保护表为空时直接返回 False，不对路径调用 os.path.realpath()：
+    SMB 网络盘上 realpath 需逐级 lstat，实测单次要数秒，主线程对每个
+    候选文件调用会把界面冻结。
+    """
     if not path:
         return False
+    with _protected_backup_lock:
+        if not _protected_backup_paths:
+            return False
     key = _backup_path_key(path)
     with _protected_backup_lock:
         return key in _protected_backup_paths

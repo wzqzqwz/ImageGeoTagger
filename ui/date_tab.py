@@ -49,6 +49,12 @@ def _punct(zh_form, other_form):
     return zh_form if get_language() == "zh" else other_form
 
 
+# 已知不支持硬链接（os.link 返回 ENOTSUP/EPERM/EXDEV 等）的目标目录：
+# 记住失败结果，后续同目录改名直接走「预检 + rename」，不再每次白跑
+# 一次必然失败的 os.link（SMB 网络盘上单次往返可达数百毫秒）
+_LINK_UNSUPPORTED_DIRS = set()
+
+
 def _no_clobber_rename(src, dst):
     """原子重命名且不覆盖已存在目标（跨平台）
 
@@ -58,23 +64,27 @@ def _no_clobber_rename(src, dst):
     文件系统不支持硬链接（FAT32/exFAT/网络挂载/EPERM 等）时，
     回退为"预检目标不存在 + os.rename"（存在极窄 TOCTOU 窗口，
     与 Windows 主路径语义一致，可接受）。
-    跨分区时 os.link 抛 OSError(EXDEV)，由调用方按失败处理。
+    跨分区时 os.link 抛 OSError(EXDEV)，按文件系统不支持硬链接同样回退。
+
+    源文件不存在时抛 FileNotFoundError（不再静默返回成功）；
+    目标已存在时抛 FileExistsError。
     """
     if os.name == 'nt':
         os.rename(src, dst)
-    else:
+        return
+    dst_dir = os.path.dirname(dst)
+    if dst_dir not in _LINK_UNSUPPORTED_DIRS:
         try:
             os.link(src, dst)
         except FileExistsError:
             raise
-        except OSError:
-            # 跨分区（EXDEV）/文件系统不支持硬链接等：
-            # os.unlink 从未执行，源仍在，按原逻辑回退
-            if not os.path.exists(src):
-                return
-            if os.path.exists(dst):
-                raise FileExistsError(f"Destination exists: {dst}")
-            os.rename(src, dst)
+        except OSError as e:
+            if isinstance(e, FileNotFoundError):
+                # 源文件/目标目录不存在：与 os.rename 失败语义一致
+                raise
+            # 跨分区/文件系统不支持硬链接等：os.unlink 从未执行，源仍在，
+            # 回退为预检 + rename；记住该目录不再尝试 os.link
+            _LINK_UNSUPPORTED_DIRS.add(dst_dir)
         else:
             # 硬链接已建立；源删除失败时若不清理目标，
             # 源与目标会同时存在（磁盘双份文件），且调用方
@@ -87,6 +97,10 @@ def _no_clobber_rename(src, dst):
                 except OSError:
                     pass
                 raise
+            return
+    if os.path.exists(dst):
+        raise FileExistsError(f"Destination exists: {dst}")
+    os.rename(src, dst)
 
 
 def _move_raw_sidecar_after_rename(src, dst):
@@ -111,7 +125,26 @@ def _move_raw_sidecar_after_rename(src, dst):
 
 
 # 内部 Treeview 列标识符（作为列 ID 使用，用户可见表头经 _() 翻译）
-_DATE_COL_IDS = ('序号', '文件名', '文件拍摄日期', '文件名日期', '新文件名', '状态')
+# 「类型」列展示文件后缀名（_file_type_text 计算），置于末尾避免改动既有列序
+_DATE_COL_IDS = ('序号', '文件名', '文件拍摄日期', '文件名日期', '新文件名', '状态', '类型')
+
+# 树行 values 末尾隐藏存放文件完整路径：values 长度 = 可见列数 + 1。
+# 读取路径统一经 _row_path()，不再在业务代码里硬编码 6/7。
+_ROW_PATH_INDEX = len(_DATE_COL_IDS)
+_ROW_VALUE_COUNT = _ROW_PATH_INDEX + 1
+
+
+def _file_type_text(filename):
+    """预览「类型」列文本：文件后缀名（含点、保留原大小写），无后缀用占位文案。"""
+    ext = os.path.splitext(str(filename or ''))[1]
+    return ext if ext else _('无扩展名')
+
+
+def _row_path(values):
+    """从树行 values 取隐藏的文件路径；行值不完整（缺路径项）返回 None。"""
+    if values and len(values) > _ROW_PATH_INDEX:
+        return values[_ROW_PATH_INDEX]
+    return None
 
 
 def _classify_change_date(existing, has_parsed_date, skip_existing):
@@ -366,6 +399,7 @@ class DateTab:
         self.date_tree.column('文件名日期', width=130, stretch=False, anchor=tk.CENTER)
         self.date_tree.column('新文件名', width=130, stretch=True)
         self.date_tree.column('状态', width=70, stretch=False, anchor=tk.CENTER)
+        self.date_tree.column('类型', width=64, stretch=False, anchor=tk.CENTER)
 
         scrollbar = ttk.Scrollbar(self._preview_frame, orient=tk.VERTICAL,
                                   command=self.date_tree.yview)
@@ -592,9 +626,9 @@ class DateTab:
             if not sel:
                 return
             values = self.date_tree.item(sel[0], 'values')
-            if not values or len(values) < 7:
+            file_path = _row_path(values)
+            if not file_path:
                 return
-            file_path = values[6]
             file_info = None
             for f in self.files_to_process:
                 fp = str(f.get('path', ''))
@@ -632,24 +666,31 @@ class DateTab:
         # 在菜单创建时快照选中行对应的文件路径/对象：菜单弹出期间列表
         # 可能被刷新/重排（_update_preview 重建树行），点击时再按旧 iid
         # 读取树行会取到其他文件或抛 TclError。命令一律基于此快照执行。
+        # 预构建 path -> fi 字典（O(N)），避免对每个选中行线性扫描
+        # files_to_process（全选大列表时 O(sel×N)）以及用 dict 深比较去重。
+        path_to_file = {}
+        for f in self.files_to_process:
+            p = str(f.get('path', ''))
+            if p not in path_to_file:
+                path_to_file[p] = f
         selected_paths = []
         selected_fis = []
+        seen_paths = set()
+        seen_fi_ids = set()
         for s in sel:
             try:
                 vals = self.date_tree.item(s, 'values')
             except Exception:
                 continue
-            if not vals or len(vals) < 7:
+            fp = _row_path(vals)
+            if not fp:
                 continue
-            fp = vals[6]
-            if fp not in selected_paths:
+            if fp not in seen_paths:
+                seen_paths.add(fp)
                 selected_paths.append(fp)
-            fi = None
-            for f in self.files_to_process:
-                if str(f.get('path', '')) == fp:
-                    fi = f
-                    break
-            if fi is not None and fi not in selected_fis:
+            fi = path_to_file.get(fp)
+            if fi is not None and id(fi) not in seen_fi_ids:
+                seen_fi_ids.add(id(fi))
                 selected_fis.append(fi)
 
         menu = tk.Menu(self.date_tree, tearoff=0)
@@ -689,10 +730,6 @@ class DateTab:
                              command=lambda p=selected_paths: self._delete_items(
                                  sel, selected_paths=p))
             menu.add_separator()
-            path_to_file = {}
-            for f in self.files_to_process:
-                p = str(f.get('path', ''))
-                path_to_file[p] = f
             menu.add_command(
                 label=_("批量重命名文件"),
                 command=lambda sel=sel, ptf=path_to_file, fs=selected_fis: self._batch_rename_items(
@@ -723,8 +760,9 @@ class DateTab:
                     values = self.date_tree.item(item_id, 'values')
                 except Exception:
                     continue
-                if values and len(values) >= 7:
-                    items_to_remove.append(values[6])
+                p = _row_path(values)
+                if p:
+                    items_to_remove.append(p)
         count = len(items_to_remove)
         if not count:
             return
@@ -760,8 +798,9 @@ class DateTab:
                     values = self.date_tree.item(item_id, 'values')
                 except Exception:
                     continue
-                if values and len(values) >= 7:
-                    raw_paths.append(values[6])
+                p = _row_path(values)
+                if p:
+                    raw_paths.append(p)
         else:
             raw_paths = list(selected_paths)
         seen = set()
@@ -849,7 +888,7 @@ class DateTab:
 
             for item_id in list(self.date_tree.get_children()):
                 values = self.date_tree.item(item_id, 'values')
-                if values and len(values) >= 7 and values[6] in removed_paths:
+                if _row_path(values) in removed_paths:
                     try:
                         self.date_tree.delete(item_id)
                     except Exception:
@@ -955,6 +994,7 @@ class DateTab:
         sidecar_err = _move_raw_sidecar_after_rename(str(file_path), new_path)
         if sidecar_err:
             self._append_log(_("警告") + ": " + sidecar_err + "\n")
+        self._update_dir_index_after_rename(str(file_path), new_path)
         file_info['path'] = new_path
         file_info['filename'] = new_name
         file_info['status'] = FileStatus.MANUALLY_RENAMED
@@ -987,9 +1027,9 @@ class DateTab:
                     vals = self.date_tree.item(item_id, 'values')
                 except Exception:
                     continue
-                if len(vals) < 7:
+                file_path = _row_path(vals)
+                if not file_path:
                     continue
-                file_path = vals[6]
                 if file_path in seen or file_path not in path_to_file:
                     continue
                 seen.add(file_path)
@@ -999,9 +1039,13 @@ class DateTab:
                 candidates.append((fi, file_path))
         to_rename = []
         pending_skipped = []
-        # 同一批待重命名项共用存在性索引，避免主线程逐个 os.path.exists
-        # （网络盘大目录上会反复卡住界面）
-        batch_exists_cache = {}
+        # 预判哪些文件的同名 .xmp sidecar 确定不存在（来自目录索引）：worker
+        # 无需再对每个文件做一次 isfile 网络查询（SMB 负向查询实测 0.4~2 秒）
+        sidecar_absent = {}
+        # 复用扫描阶段已收集（或前次预览补建）的目录索引副本：避免主线程
+        # 逐目录重新 os.listdir（SMB 网络盘单次枚举实测 1~6 秒，跨目录
+        # 选择时界面会冻结数十秒到数分钟）
+        batch_exists_cache = self._new_name_cache()
         for fi, file_path in candidates:
             if fi.get('status') != FileStatus.PENDING_RENAME:
                 continue
@@ -1020,10 +1064,20 @@ class DateTab:
                     existing = datetime.strptime(cached, '%Y-%m-%d %H:%M:%S')
                 except (ValueError, TypeError):
                     existing = None
+            if existing is None:
+                # 无可用拍摄日期无法生成目标名（_gen_new_name 需要 datetime），
+                # 跳过而不是在 Tk 回调中抛 AttributeError
+                continue
             new_fn = self._gen_new_name(file_path, existing, fi,
                                         exists_cache=batch_exists_cache)
             if not new_fn:
                 continue
+            _dir_key = _dir_entries_key(os.path.dirname(file_path))
+            _entry = batch_exists_cache.get(_dir_key)
+            if _entry is not None:
+                _xmp_name = os.path.basename(file_path) + '.xmp'
+                if _xmp_name not in _entry[0] and _xmp_name.lower() not in _entry[1]:
+                    sidecar_absent[file_path] = True
             to_rename.append((fi, file_path, new_fn))
         if not to_rename:
             if pending_skipped:
@@ -1071,61 +1125,107 @@ class DateTab:
                         lambda: self.status_var.set(
                             _("备份正处于延迟恢复保护中，已跳过")))
                     return
-                renamed = 0
                 total_rename = len(active)
-                used_targets = set()
+                state_lock = threading.Lock()
+                claimed_targets = set()  # 已被本批任务占用（含重试中）的目标路径
                 renamed_items = []  # (fi, target, actual_new_fn)，收尾在主线程写回
-                self.app.post_to_ui(lambda: self.progress_var.set(0))
-                self.app.post_to_ui(lambda t=total_rename: self.status_var.set(_("正在重命名... 0/") + str(t)))
-                for i, (fi, fp, new_fn) in enumerate(active):
+                state = {'renamed': 0, 'done': 0}
+
+                def _rename_one(item):
+                    """单个文件的重命名流程（在 io_pool 工作线程执行）。
+
+                    初始目标名由主线程基于目录索引批内去重生成，正常情况下
+                    直接尝试即可；只有磁盘上确有同名文件时（索引过期/外部新建）
+                    才按 _001、_002... 递增重试，不再为每个文件预先做一次
+                    exists(os.path.exists) 网络查询。
+                    """
+                    fi, fp, new_fn = item
                     base_dir = os.path.dirname(fp)
                     orig_stem, ext = os.path.splitext(new_fn)
-                    target = os.path.join(base_dir, new_fn)
+                    candidate = new_fn
                     counter = 1
-                    # 同时检查批内已用目标和磁盘上真实存在的文件，避免覆盖
-                    while (target in used_targets or os.path.exists(target)) and counter < 10000:
-                        candidate = f"{orig_stem}_{counter:03d}{ext}"
-                        target = os.path.join(base_dir, candidate)
-                        counter += 1
-                    if counter >= 10000:
-                        self.app.post_to_ui(lambda n=os.path.basename(fp), nf=new_fn: self._append_log(
-                            _("重命名失败（无法生成唯一文件名）") + ": " + n + " → " + nf + "\n"))
-                        continue
-                    actual_new_fn = os.path.basename(target)
-                    try:
-                        _no_clobber_rename(fp, target)
-                        sidecar_err = _move_raw_sidecar_after_rename(fp, target)
-                        if sidecar_err:
+                    target = None
+                    while True:
+                        cand_path = os.path.join(base_dir, candidate)
+                        with state_lock:
+                            conflict = cand_path in claimed_targets
+                            if not conflict:
+                                claimed_targets.add(cand_path)
+                        if not conflict:
+                            try:
+                                _no_clobber_rename(fp, cand_path)
+                            except FileExistsError:
+                                with state_lock:
+                                    claimed_targets.discard(cand_path)
+                            except Exception as e:
+                                with state_lock:
+                                    claimed_targets.discard(cand_path)
+                                # 完整错误写日志；界面只显示可读原因（不含绝对路径）
+                                log_warning(f"批量重命名失败: {fp} -> {cand_path} - {e}")
+                                reason = format_write_error(e, fp)
+                                self.app.post_to_ui(
+                                    lambda n=os.path.basename(fp), e=reason: self._append_log(
+                                        _("重命名失败") + ": " + n + " → " + e + "\n"))
+                                return
+                            else:
+                                target = cand_path
+                                break
+                        if counter >= 10000:
                             self.app.post_to_ui(
-                                lambda e=sidecar_err: self._append_log(
-                                    _("警告") + ": " + e + "\n"))
-                        self.app.post_to_ui(lambda n=os.path.basename(fp), an=actual_new_fn: self._append_log(
-                            _("已重命名") + ": " + n + " → " + an + "\n"))
-                        # worker 只写磁盘、不改写 fi 字典（Tk 主线程可能正在读
-                        # 同一字典刷新预览）：成功项收集后由收尾的主线程回调
-                        # _apply_rename_results 一次性写回 path/filename/status
+                                lambda n=os.path.basename(fp), nf=new_fn: self._append_log(
+                                    _("重命名失败（无法生成唯一文件名）") + ": " + n + " → " + nf + "\n"))
+                            return
+                        candidate = f"{orig_stem}_{counter:03d}{ext}"
+                        counter += 1
+                    actual_new_fn = os.path.basename(target)
+                    if sidecar_absent.get(fp):
+                        sidecar_err = None
+                    else:
+                        sidecar_err = _move_raw_sidecar_after_rename(fp, target)
+                    if sidecar_err:
+                        self.app.post_to_ui(
+                            lambda e=sidecar_err: self._append_log(
+                                _("警告") + ": " + e + "\n"))
+                    self.app.post_to_ui(lambda n=os.path.basename(fp), an=actual_new_fn: self._append_log(
+                        _("已重命名") + ": " + n + " → " + an + "\n"))
+                    # worker 只写磁盘、不改写 fi 字典（Tk 主线程可能正在读
+                    # 同一字典刷新预览）：成功项收集后由收尾的主线程回调
+                    # _apply_rename_results 一次性写回 path/filename/status
+                    with state_lock:
                         renamed_items.append((fi, target, actual_new_fn))
-                        used_targets.add(target)
-                        if actual_new_fn != new_fn:
-                            self.app.post_to_ui(lambda an=actual_new_fn, o=new_fn: self._append_log(
-                                _punct("  （", "  (") + _("原目标") + " " + o + " " + _("已存在，自动使用") + " " + an + _punct("）\n", ")\n")))
-                        renamed += 1
-                    except FileExistsError:
-                        self.app.post_to_ui(lambda n=os.path.basename(fp), nf=new_fn: self._append_log(
-                            _("重命名失败（目标文件已存在）") + ": " + n + " → " + nf + "\n"))
-                    except Exception as e:
-                        # 完整错误写日志；界面只显示可读原因（不含绝对路径）
-                        log_warning(f"批量重命名失败: {fp} -> {target} - {e}")
-                        reason = format_write_error(e, fp)
-                        self.app.post_to_ui(lambda n=os.path.basename(fp), e=reason: self._append_log(
-                            _("重命名失败") + ": " + n + " → " + e + "\n"))
-                    done = i + 1
-                    self.app.post_to_ui(lambda d=done, t=total_rename: (
-                        self.progress_var.set(d / t * 100),
-                        self.status_var.set(_("正在重命名... ") + str(d) + "/" + str(t))))
+                        state['renamed'] += 1
+                    if actual_new_fn != new_fn:
+                        self.app.post_to_ui(lambda an=actual_new_fn, o=new_fn: self._append_log(
+                            _punct("  （", "  (") + _("原目标") + " " + o + " " + _("已存在，自动使用") + " " + an + _punct("）\n", ")\n")))
+
+                def _run_one(item):
+                    try:
+                        _rename_one(item)
+                    except Exception:
+                        log_exc()
+                    finally:
+                        with state_lock:
+                            state['done'] += 1
+                            done = state['done']
+                        self.app.post_to_ui(lambda d=done: (
+                            self.progress_var.set(d / total_rename * 100),
+                            self.status_var.set(
+                                _("正在重命名... ") + str(d) + "/" + str(total_rename))))
+
+                self.app.post_to_ui(lambda: self.progress_var.set(0))
+                self.app.post_to_ui(lambda t=total_rename: self.status_var.set(_("正在重命名... 0/") + str(t)))
+                # 并发提交到全局读写线程池（上限 6）：SMB 网络盘上单次
+                # rename/预检往返可达数百毫秒至数秒，串行处理 141 个文件
+                # 需数分钟；并发后多个请求可被 NAS 并行处理，耗时降至秒级
+                with io_pool() as pool:
+                    for item in active:
+                        pool.submit(_run_one, item)
+                with state_lock:
+                    renamed = state['renamed']
+                    renamed_snapshot = list(renamed_items)
                 failed = total_rename - renamed
                 self.app.post_to_ui(
-                    lambda items=renamed_items: self._apply_rename_results(items))
+                    lambda items=renamed_snapshot: self._apply_rename_results(items))
                 self.app.post_to_ui(lambda r=renamed: self.status_var.set(
                     _("批量重命名完成，共重命名 ") + str(r) + _(" 个文件")))
                 if renamed:
@@ -1135,12 +1235,15 @@ class DateTab:
                     self.app.post_to_ui(lambda m=msg: messagebox.showinfo(
                         _("批量重命名"), m, parent=self.app.root))
             finally:
-                schedule_folder_cleanup(
-                    getattr(self, '_last_scan_folder', '') or '',
-                    keep_backup_files=True)
+                # 先投递解除处理锁的回调，再安排目录清理：schedule_folder_cleanup
+                # 会对目录做 isdir/realpath（SMB 上可能耗时数秒），放在后面
+                # 不会拖住界面解锁
                 self.app.post_to_ui(lambda: setattr(self, '_processing', False))
                 self.app.post_to_ui(lambda: self._set_ui_processing_state(False))
                 self.app.post_to_ui(self.app.release_processing)
+                schedule_folder_cleanup(
+                    getattr(self, '_last_scan_folder', '') or '',
+                    keep_backup_files=True)
 
         thread = threading.Thread(target=worker, daemon=True)
         self.app.register_thread(thread)
@@ -1149,10 +1252,15 @@ class DateTab:
     def _apply_rename_results(self, items):
         """主线程统一写回批量重命名成功项并刷新预览（worker 不直接改写 fi）"""
         for fi, target, actual_new_fn in items:
+            old_path = fi.get('path')
             fi['path'] = target
             fi['filename'] = actual_new_fn
             fi['status'] = FileStatus.MANUALLY_RENAMED
             fi['manual_rename'] = True
+            if old_path and old_path != target:
+                _update_index = getattr(self, '_update_dir_index_after_rename', None)
+                if _update_index is not None:
+                    _update_index(old_path, target)
         self._update_preview()
 
     def scan_files(self):
@@ -1336,6 +1444,18 @@ class DateTab:
             # 预览阶段名称存在性索引：重命名模式下直接复用后台遍历时
             # 收集的目录文件名清单，避免主线程逐文件 stat（SMB 网络盘上
             # 每文件一次往返会把界面卡死数分钟）
+            #
+            # 同时写入持久目录索引：即使本次不是重命名模式扫描，或后续
+            # 预览被反复重建（处理完成/切换模式/改前缀后缀/批量重命名），
+            # 都无需再向网络盘同步 listdir。集合做副本隔离，索引只由本类
+            # 改名结果/重扫更新。
+            try:
+                self._dir_entries_cache = {
+                    _d: (set(_entry[0]), set(_entry[1]))
+                    for _d, _entry in dir_entries.items()
+                }
+            except Exception:
+                self._dir_entries_cache = {}
             self._pending_preview_dir_entries = (
                 dir_entries if scan_mode == "rename_file" else None)
             self.app.post_to_ui(lambda r=results: setattr(self, 'files_to_process', r))
@@ -1375,12 +1495,14 @@ class DateTab:
             self.app.post_to_ui(
                 lambda: self._append_log(_("扫描失败\n")))
         finally:
-            # 日期页把非保护 .igt_bak_* 纳入恢复候选：清理残留临时文件，
-            # 但绝不自动删除刚列出给用户恢复的备份文件
-            schedule_folder_cleanup(folder, keep_backup_files=True)
+            # 先投递解锁回调再安排目录清理：cleanup 调度会对目录做
+            # isdir/realpath（SMB 上可能耗时数秒），不能拖住界面解锁
             self.app.post_to_ui(lambda: setattr(self, '_scanning', False))
             self.app.post_to_ui(lambda: self._set_ui_processing_state(False))
             self.app.post_to_ui(self.app.release_processing)
+            # 日期页把非保护 .igt_bak_* 纳入恢复候选：清理残留临时文件，
+            # 但绝不自动删除刚列出给用户恢复的备份文件
+            schedule_folder_cleanup(folder, keep_backup_files=True)
 
     def _update_preview(self):
         # 批量删除所有行，避免每个 item 一次 Tcl 往返
@@ -1388,18 +1510,25 @@ class DateTab:
         if children:
             self.date_tree.delete(*children)
 
-        # 本预览周期内复用候选目标名的存在性判断，避免主线程逐行重复 stat
-        self._name_exists_cache = {}
+        # 本预览周期内复用候选目标名的存在性判断，避免主线程逐行重复 stat。
+        # 以扫描阶段收集的持久目录索引为底（复制集合，本轮登记的预留名
+        # 不污染持久索引），每次预览重建都不再需要向网络盘 listdir。
         rename_mode = self.operation_mode.get() == "rename_file"
         # 扫描阶段后台线程顺手收集的目录文件名清单（一次性消费）：
-        # 重命名模式直接作为存在性索引，主线程零 stat；后续刷新若没有
-        # 预置索引，则由 _path_exists 按目录 listdir 一次后缓存
+        # 重命名模式直接并入持久目录索引，主线程零 stat；后续刷新
+        # （处理完成/切换模式/改前缀后缀）直接复用持久索引
         pending_entries = getattr(self, '_pending_preview_dir_entries', None)
         if pending_entries is not None:
             self._pending_preview_dir_entries = None
             if rename_mode:
+                store = getattr(self, '_dir_entries_cache', None)
+                if store is None:
+                    store = {}
+                    self._dir_entries_cache = store
                 for _d, _entry in pending_entries.items():
-                    self._name_exists_cache[_dir_entries_key(_d)] = _entry
+                    if _d not in store:
+                        store[_d] = _entry
+        self._name_exists_cache = self._new_name_cache()
         no_date = '9999-12-31 23:59:59'
         sort_col = getattr(self, 'date_sort_column', None)
         if sort_col == '文件名':
@@ -1411,6 +1540,11 @@ class DateTab:
             sorted_files = sorted(
                 self.files_to_process,
                 key=lambda x: status_sort_key(x.get('status')),
+                reverse=self.date_sort_reverse)
+        elif sort_col == '类型':
+            sorted_files = sorted(
+                self.files_to_process,
+                key=lambda x: _file_type_text(x.get('filename', '')).lower(),
                 reverse=self.date_sort_reverse)
         else:
             # 默认按拍摄日期升序；用户点了表头排序后保持其列与方向，
@@ -1461,12 +1595,15 @@ class DateTab:
                             new_filename = _('无拍摄日期')
 
             display_status = status_text(st, fi.get('status_detail', ''))
+            file_type = _file_type_text(filename)
             if rename_mode:
                 item_id = self.date_tree.insert('', tk.END, values=(
-                    str(i), filename, orig_date, '', new_filename, display_status, str(fi.get('path', ''))))
+                    str(i), filename, orig_date, '', new_filename, display_status,
+                    file_type, str(fi.get('path', ''))))
             else:
                 item_id = self.date_tree.insert('', tk.END, values=(
-                    str(i), filename, orig_date, new_date, '', display_status, str(fi.get('path', ''))))
+                    str(i), filename, orig_date, new_date, '', display_status,
+                    file_type, str(fi.get('path', ''))))
             fi['_tree_id'] = item_id
 
     def _update_preview_row(self, fi):
@@ -1479,13 +1616,14 @@ class DateTab:
         st = fi.get('status')
         file_path = str(fi.get('path', ''))
         display_status = status_text(st, fi.get('status_detail', ''))
+        file_type = _file_type_text(filename)
         if self.operation_mode.get() == "rename_file":
             new_fn = fi.get('_new_filename_display', '')
             self.date_tree.item(item_id, values=(
-                '', filename, orig_date, '', new_fn, display_status, file_path))
+                '', filename, orig_date, '', new_fn, display_status, file_type, file_path))
         else:
             self.date_tree.item(item_id, values=(
-                '', filename, orig_date, new_date, '', display_status, file_path))
+                '', filename, orig_date, new_date, '', display_status, file_type, file_path))
         seq = self.date_tree.index(item_id) + 1
         values = list(self.date_tree.item(item_id, 'values'))
         values[0] = seq
@@ -1500,8 +1638,8 @@ class DateTab:
         # 扫描进行中 files_to_process 尚未就绪，跳过避免重复工作
         if getattr(self, '_scanning', False) or not self.files_to_process:
             return
-        # 本刷新周期内复用候选目标名的存在性判断
-        self._name_exists_cache = {}
+        # 本刷新周期内复用候选目标名的存在性判断（优先复用持久目录索引）
+        self._name_exists_cache = self._new_name_cache()
         for fi in self.files_to_process:
             item_id = fi.get('_tree_id')
             if not item_id or not self.date_tree.exists(item_id):
@@ -1569,6 +1707,54 @@ class DateTab:
             counter += 1
         return None
 
+    def _new_name_cache(self):
+        """构建一轮预览/批量操作用的工作存在性缓存。
+
+        以持久目录索引 ``_dir_entries_cache``（扫描阶段收集、本程序改名
+        后同步更新）为底，逐目录复制文件名集合：调用方 ``_reserve_target_name``
+        会修改集合，不能污染持久索引。返回的键为 ``_dir_entries_key(dir)``，
+        与 ``_path_exists``/``_reserve_target_name`` 约定一致。
+        """
+        cache = {}
+        store = getattr(self, '_dir_entries_cache', None)
+        if not store:
+            return cache
+        for _d, _entry in list(store.items()):
+            try:
+                _exact, _lower = _entry
+            except (TypeError, ValueError):
+                continue
+            cache[_dir_entries_key(_d)] = (set(_exact), set(_lower))
+        return cache
+
+    def _update_dir_index_after_rename(self, old_path, new_path):
+        """改名成功后同步持久目录索引：移除旧名、登记新名。
+
+        索引与磁盘保持一致后，下一次预览/批量预检无需再对目录 listdir。
+        """
+        store = getattr(self, '_dir_entries_cache', None)
+        if not store:
+            return
+        try:
+            old_dir, old_name = os.path.split(old_path)
+            new_dir, new_name = os.path.split(new_path)
+        except (TypeError, ValueError):
+            return
+        old_entry = store.get(old_dir)
+        if old_entry is not None:
+            try:
+                old_entry[0].discard(old_name)
+                old_entry[1].discard(old_name.lower())
+            except Exception:
+                pass
+        new_entry = store.get(new_dir)
+        if new_entry is not None:
+            try:
+                new_entry[0].add(new_name)
+                new_entry[1].add(new_name.lower())
+            except Exception:
+                pass
+
     def _path_exists(self, path, cache):
         """带目录索引缓存的路径存在性判断。
 
@@ -1593,6 +1779,13 @@ class DateTab:
                 cache[path] = exists
                 return exists
             cache[dir_key] = entry
+            # 同步写入持久目录索引（独立副本，避免被本轮预留名污染），
+            # 让后续预览/批量重命名/模式切换不必再次 listdir 网络盘
+            store = getattr(self, '_dir_entries_cache', None)
+            if store is None:
+                store = {}
+                self._dir_entries_cache = store
+            store[parent] = (set(entry[0]), set(entry[1]))
         exact, lower = entry
         exists = name in exact or name.lower() in lower
         cache[path] = exists
@@ -1643,8 +1836,10 @@ class DateTab:
         for item in items:
             values = self.date_tree.item(item, 'values')
             values_map[item] = values
-            if item in selected and values and len(values) >= 7:
-                selected_paths.add(values[6])
+            if item in selected:
+                selected_path = _row_path(values)
+                if selected_path:
+                    selected_paths.add(selected_path)
             if column == '状态':
                 fi = tid_map.get(item)
                 key_map[item] = status_sort_key(fi.get('status')) if fi is not None else 999
@@ -1670,13 +1865,13 @@ class DateTab:
         new_ids = {}
         for i, item in enumerate(items):
             values = list(values_map.get(item) or [])
-            if len(values) < 7:
-                values = [str(i + 1), '', '', '', '', '', '']
+            if len(values) < _ROW_VALUE_COUNT:
+                values = [str(i + 1)] + [''] * (_ROW_VALUE_COUNT - 1)
             else:
                 values[0] = i + 1
             new_id = self.date_tree.insert('', tk.END, values=tuple(values))
             new_ids[item] = new_id
-            if values[6] in selected_paths:
+            if values[_ROW_PATH_INDEX] in selected_paths:
                 self.date_tree.selection_add(new_id)
         for old_id, new_id in new_ids.items():
             fi = tid_map.get(old_id)
@@ -1994,7 +2189,13 @@ class DateTab:
                         # 单次 dict.update 在 GIL 下整体生效：Tk 主线程读取 fi 时
                         # 只会看到更新前/更新后的完整状态，不会读到半更新的中间态
                         # （worker 只写磁盘并返回数据，内存回填统一由本消费线程完成）
+                        old_path = fi.get('path')
                         fi.update(updates)
+                        new_path = updates.get('path')
+                        if new_path and old_path and new_path != old_path:
+                            # 重命名已落盘：同步持久目录索引，收尾后的预览
+                            # 刷新无需重新 listdir 网络盘目录
+                            self._update_dir_index_after_rename(old_path, new_path)
                     with lock:
                         done += 1
                     # 节流：每 5 个文件刷新一行，避免万级文件排队大量 Tk 回调
@@ -2092,12 +2293,14 @@ class DateTab:
             self.app.post_to_ui(lambda: self.status_var.set(_("处理失败")))
         finally:
             self._main_task_running = False
-            schedule_folder_cleanup(
-                getattr(self, '_last_scan_folder', '') or '',
-                keep_backup_files=True)
+            # 先解锁界面/释放全局互斥，再安排目录清理：cleanup 调度对目录
+            # 做 isdir/realpath（SMB 上可能耗时数秒），不应拖住界面解锁
             self._set_ui_processing_state(False)
             self.app.post_to_ui(lambda: setattr(self, '_processing', False))
             self.app.post_to_ui(self.app.release_processing)
+            schedule_folder_cleanup(
+                getattr(self, '_last_scan_folder', '') or '',
+                keep_backup_files=True)
 
     def _pulse_progress(self):
         self.progress.config(mode='determinate')
@@ -2157,9 +2360,9 @@ class DateTab:
                     values = self.date_tree.item(item_id, 'values')
                 except Exception:
                     continue
-                if len(values) < 7:
+                file_path = _row_path(values)
+                if not file_path:
                     continue
-                file_path = values[6]
                 fi = path_to_file.get(file_path)
                 if not fi:
                     continue

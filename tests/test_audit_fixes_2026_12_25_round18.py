@@ -382,7 +382,7 @@ class TestRound18LocaleKeys:
             data = json.load(open(
                 os.path.join(root, 'locales', lang + '.json'),
                 encoding='utf-8'))
-            assert len(data) == 586, (lang, len(data))
+            assert len(data) == 587, (lang, len(data))
             for k in keys:
                 assert k in data and data[k], (lang, k)
             assert old not in data

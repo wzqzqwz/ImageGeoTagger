@@ -1905,9 +1905,17 @@ def _drop_pending_restore(key):
 
 
 def has_pending_restore(file_path):
-    """该文件是否在等待延迟重试恢复（存在则本批不应再对其重复写入）。"""
+    """该文件是否在等待延迟重试恢复（存在则本批不应再对其重复写入）。
+
+    待恢复队列为空时直接返回 False，避免对每个候选路径调用
+    os.path.realpath()：SMB 网络盘上 realpath 实测单次要数秒，主线程
+    逐文件调用会冻结界面。
+    """
     if not file_path:
         return False
+    with _PENDING_RESTORE_LOCK:
+        if not _PENDING_RESTORES:
+            return False
     try:
         key = _restore_key(file_path)
     except Exception:
