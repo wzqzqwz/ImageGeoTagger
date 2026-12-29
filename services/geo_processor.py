@@ -20,7 +20,7 @@ from concurrent.futures import as_completed
 from config import (
     RAW_EXTENSIONS, DEFAULT_TIME_THRESHOLD_MINUTES, MAX_ITERATIONS,
 )
-from utils.io_pool import io_pool
+from utils.io_pool import io_pool, IoPoolShutdownError
 from utils.exif_utils import (
     update_image_gps, update_raw_gps,
     preflight_backup_writability, retry_pending_restores,
@@ -151,8 +151,12 @@ def process_location_info(a_list, b_list, gps_data,
     updated_in_iteration = True
 
     # 使用全局共享读写线程池（整个程序最多 6 条读写线程，多页面共用不叠加）
-    match_pool = io_pool()
-    write_pool = io_pool()
+    try:
+        match_pool = io_pool()
+        write_pool = io_pool()
+    except IoPoolShutdownError:
+        # 退出阶段共享线程池已关闭：静默中止，不写 ERROR 日志
+        return 0, a_list, b_list
 
     try:
         # 迭代处理，直到没有文件可以匹配或达到最大迭代次数
@@ -314,6 +318,9 @@ def process_location_info(a_list, b_list, gps_data,
                 [x for x in all_reference if _get_dt(x) is not None],
                 key=lambda x: _to_local_naive(_get_dt(x)) or datetime.min
             )
+    except IoPoolShutdownError:
+        # 退出阶段线程池在执行中途关闭：静默中止剩余迭代
+        pass
     finally:
         # wait=True 确保所有已提交的写文件任务完成后再返回，
         # 避免窗口关闭时写入被截断导致文件损坏

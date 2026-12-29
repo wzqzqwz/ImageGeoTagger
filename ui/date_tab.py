@@ -577,6 +577,7 @@ class DateTab:
             self.date_tree.heading('文件名日期', text=' ')
             self.date_tree.heading('新文件名', text=_('新文件名'))
         self._apply_column_visibility()
+        self._update_sort_indicators()
 
     def _cached_original_dt(self, fi):
         """解析 original_date 为 datetime（按原始字符串缓存，不修改 fi）
@@ -1265,7 +1266,13 @@ class DateTab:
                 # 并发提交到全局读写线程池（上限 6）：SMB 网络盘上单次
                 # rename/预检往返可达数百毫秒至数秒，串行处理 141 个文件
                 # 需数分钟；并发后多个请求可被 NAS 并行处理，耗时降至秒级
-                with io_pool() as pool:
+                try:
+                    pool_cm = io_pool()
+                except IoPoolShutdownError:
+                    # 退出阶段共享线程池已关闭：静默结束本批，不写 ERROR、
+                    # 不弹虚假完成提示（finally 仍会解除处理状态）
+                    return
+                with pool_cm as pool:
                     for item in active:
                         pool.submit(_run_one, item)
                 with state_lock:
@@ -1403,7 +1410,12 @@ class DateTab:
 
             results = []
             error_count = 0
-            with io_pool() as pool:
+            try:
+                pool_cm = io_pool()
+            except IoPoolShutdownError:
+                # 退出阶段共享线程池已关闭：静默结束扫描，不写 ERROR traceback
+                return
+            with pool_cm as pool:
                 # 分块提交任务，避免一次性持有全部路径/任务对象导致内存峰值
                 pending = {}
                 count = 0
@@ -1960,10 +1972,28 @@ class DateTab:
         self._update_sort_indicators()
 
     def _update_sort_indicators(self):
+        """刷新表头排序指示；当前模式隐藏的列保持空白表头。
+
+        隐藏列（width=0）由 _apply_mode_ui 设为 ' '，不能在此被覆盖为
+        列名（否则隐藏列会显示文字并丢失空白占位）。
+        """
+        mode_var = getattr(self, 'operation_mode', None)
+        mode = mode_var.get() if mode_var is not None and hasattr(mode_var, 'get') else None
+        if mode == 'change_date':
+            hidden_col = '新文件名'
+        elif mode == 'rename_file':
+            hidden_col = '文件名日期'
+        else:
+            hidden_col = None
+        sort_col = getattr(self, 'date_sort_column', None)
+        reverse = bool(getattr(self, 'date_sort_reverse', False))
         for cid in _DATE_COL_IDS:
+            if cid == hidden_col:
+                self.date_tree.heading(cid, text=' ')
+                continue
             display = _(cid)
-            if cid == self.date_sort_column:
-                ind = " ↓" if self.date_sort_reverse else " ↑"
+            if cid == sort_col:
+                ind = " ↓" if reverse else " ↑"
                 self.date_tree.heading(cid, text=display + ind)
             else:
                 self.date_tree.heading(cid, text=display)
@@ -2252,7 +2282,12 @@ class DateTab:
                     self.app.post_to_ui(lambda r=retry_round, c=len(to_process): (
                         self.status_var.set(_("重试第 ") + str(r) + _(" 轮, 剩余 ") + str(c) + _(" 个文件..."))))
 
-            with io_pool() as pool:
+            try:
+                pool_cm = io_pool()
+            except IoPoolShutdownError:
+                # 退出阶段共享线程池已关闭：静默结束本轮及后续重试
+                break
+            with pool_cm as pool:
                 futs = {}
                 for fi in to_process:
                     if getattr(self.app, '_closing', False):
@@ -2554,7 +2589,13 @@ class DateTab:
                 done = 0
                 moves = []
 
-                with io_pool() as pool:
+                try:
+                    pool_cm = io_pool()
+                except IoPoolShutdownError:
+                    # 退出阶段共享线程池已关闭：静默中止本批，不写 ERROR、
+                    # 不显示虚假「处理失败」（finally 仍会解除处理状态）
+                    return
+                with pool_cm as pool:
                     futs = {pool.submit(process_one, fi): fi for fi in files_to_process}
                     for fut in as_completed(futs):
                         fi = futs[fut]

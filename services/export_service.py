@@ -125,6 +125,15 @@ def export_to_json(filepath, a_list, b_list, gps_data):
         """坐标/高度取整到指定小数位，消除 float 读回长尾（如 35.420289999999994）"""
         return None if v is None else round(v, n)
 
+    def _iso(dt):
+        """datetime 转 ISO 字符串；字符串原样返回（兼容 dict 轨迹点/外部数据）"""
+        if not dt:
+            return None
+        iso = getattr(dt, 'isoformat', None)
+        if callable(iso):
+            return iso()
+        return dt if isinstance(dt, str) else str(dt)
+
     export_data = {
         'export_info': {
             'timestamp': datetime.now().isoformat(),
@@ -143,7 +152,7 @@ def export_to_json(filepath, a_list, b_list, gps_data):
         export_data['files_with_location'].append({
             'filename': _get_val(item, 'filename', ''),
             'path': _get_val(item, 'path', ''),
-            'datetime': dt.isoformat() if dt and dt != datetime.min else None,
+            'datetime': _iso(dt) if dt and dt != datetime.min else None,
             'latitude': _rc(_get_val(item, 'latitude')),
             'longitude': _rc(_get_val(item, 'longitude')),
             'altitude': _rc(_get_val(item, 'altitude'), 2),
@@ -155,7 +164,7 @@ def export_to_json(filepath, a_list, b_list, gps_data):
         export_data['files_without_location'].append({
             'filename': _get_val(item, 'filename', ''),
             'path': _get_val(item, 'path', ''),
-            'datetime': dt.isoformat() if dt and dt != datetime.min else None,
+            'datetime': _iso(dt) if dt and dt != datetime.min else None,
             'latitude': _rc(_get_val(item, 'latitude')),
             'longitude': _rc(_get_val(item, 'longitude')),
             'altitude': _rc(_get_val(item, 'altitude'), 2),
@@ -166,7 +175,7 @@ def export_to_json(filepath, a_list, b_list, gps_data):
         for point in gps_data:
             if isinstance(point, dict):
                 export_data['gps_track_data'].append({
-                    'datetime': point.get('datetime').isoformat() if point.get('datetime') else None,
+                    'datetime': _iso(point.get('datetime')),
                     'latitude': _rc(point.get('latitude')),
                     'longitude': _rc(point.get('longitude')),
                     'altitude': _rc(point.get('altitude'), 2),
@@ -178,7 +187,7 @@ def export_to_json(filepath, a_list, b_list, gps_data):
                 d['longitude'] = _rc(d.get('longitude'))
                 d['altitude'] = _rc(d.get('altitude'), 2)
                 # 对象分支的 datetime 需显式转 ISO 字符串，否则 json.dump 抛 TypeError
-                d['datetime'] = d['datetime'].isoformat() if d.get('datetime') else None
+                d['datetime'] = _iso(d.get('datetime'))
                 export_data['gps_track_data'].append(d)
 
     with open(filepath, 'w', encoding='utf-8', newline='') as f:

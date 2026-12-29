@@ -15,7 +15,7 @@ from config import (
     GEO_SCAN_EXTENSIONS, RAW_EXTENSIONS, PIE_SUPPORTED_EXTENSIONS,
     EXIFTOOL_XMP_GPS_EXTENSIONS,
 )
-from utils.io_pool import io_pool
+from utils.io_pool import io_pool, IoPoolShutdownError
 from utils.exif_utils import (
     extract_exif_metadata, extract_pil_gps,
     extract_raw_gps_with_exiftool, extract_media_datetime_exiftool,
@@ -160,16 +160,25 @@ def scan_folder(folder_path, progress_callback=None, only_process_with_date=Fals
                         _last_log_pct = pct
                         log_callback(done, total)
 
-    with io_pool() as pool:
-        # 分块提交，避免超大目录一次性持有全部 Future 对象导致内存峰值
-        # （与 date_tab._scan_thread 的分块策略一致）
-        pending = {}
-        for p in files:
-            pending[pool.submit(_extract_file_info, p, only_process_with_date)] = p
-            if len(pending) >= 500:
+    try:
+        pool_cm = io_pool()
+    except IoPoolShutdownError:
+        # 退出阶段共享线程池已关闭：静默中止，按未扫描返回（不写 ERROR）
+        return [], [], [], 0, 0
+    try:
+        with pool_cm as pool:
+            # 分块提交，避免超大目录一次性持有全部 Future 对象导致内存峰值
+            # （与 date_tab._scan_thread 的分块策略一致）
+            pending = {}
+            for p in files:
+                pending[pool.submit(_extract_file_info, p, only_process_with_date)] = p
+                if len(pending) >= 500:
+                    _drain(pending)
+            if pending:
                 _drain(pending)
-        if pending:
-            _drain(pending)
+    except IoPoolShutdownError:
+        # 退出阶段线程池在执行中途关闭：静默中止，按未扫描返回
+        return [], [], [], 0, 0
 
     # 按拍摄时间排序两个列表（带时区值统一转本地 naive 再比较，
     # 与 geo_processor 的匹配基准一致，避免 aware/naive 混比抛 TypeError）

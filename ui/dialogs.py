@@ -19,7 +19,7 @@ from utils.exif_utils import (
     has_pending_restore
 )
 from config import RAW_EXTENSIONS
-from utils.io_pool import io_pool
+from utils.io_pool import io_pool, IoPoolShutdownError
 from models.media_file import FileStatus, get_val, status_text
 from services.date_processor import (
     update_file_shooting_date, clear_file_shooting_date
@@ -1390,24 +1390,34 @@ class EditCoordinatesDialog:
             failure_errors = []
             moves = []
             _lock = threading.Lock()
+            aborted = False
             try:
-                with io_pool() as pool:
-                    futs = {pool.submit(process_one, f): f for f in same_loc_files}
-                    for fut in as_completed(futs):
-                        ok, move = fut.result()
-                        if ok:
+                try:
+                    pool_cm = io_pool()
+                except IoPoolShutdownError:
+                    aborted = True
+                    pool_cm = None
+                if pool_cm is not None:
+                    with pool_cm as pool:
+                        futs = {pool.submit(process_one, f): f for f in same_loc_files}
+                        for fut in as_completed(futs):
+                            ok, move = fut.result()
+                            if ok:
+                                with _lock:
+                                    moves.append(move)
+                            else:
+                                with _lock:
+                                    batch_failures += 1
+                                    failure_errors.append(
+                                        (os.path.basename(str(futs[fut].path)), move or _("写入失败")))
                             with _lock:
-                                moves.append(move)
-                        else:
-                            with _lock:
-                                batch_failures += 1
-                                failure_errors.append(
-                                    (os.path.basename(str(futs[fut].path)), move or _("写入失败")))
-                        with _lock:
-                            done += 1
-                        if rw and (done % 5 == 0 or done == total):
-                            self.app.post_to_ui(
-                                lambda d=done, t=total: self._update_batch_progress(rw, d, t))
+                                done += 1
+                            if rw and (done % 5 == 0 or done == total):
+                                self.app.post_to_ui(
+                                    lambda d=done, t=total: self._update_batch_progress(rw, d, t))
+            except IoPoolShutdownError:
+                # 退出阶段共享线程池已关闭：静默中止本批，不写 ERROR 日志
+                aborted = True
             except Exception:
                 log_exc()
             # 本批其它文件全部处理完后，重试恢复写入失败且保留备份的文件
@@ -1415,6 +1425,10 @@ class EditCoordinatesDialog:
                 retry_pending_restores()
             except Exception:
                 log_exc()
+            if aborted:
+                # 退出阶段静默收敛：仅释放全局互斥锁，不投递完成回调
+                self._release_if_acquired()
+                return
             self.app.post_to_ui(
                 lambda errs=failure_errors: self._finish_same_location_batch(
                     batch_failures, total, moves, errs))
@@ -2070,6 +2084,9 @@ class BatchDateEditDialog:
                                         os.path.basename(str(get_val(failed_fi, 'path', ''))),
                                         err or _("写入失败")))
                                 prog_done[0] += 1
+                except IoPoolShutdownError:
+                    # 退出阶段共享线程池已关闭：静默中止，不写 ERROR 日志
+                    pass
                 except Exception:
                     log_exc()
                 finally:
@@ -2516,6 +2533,9 @@ class BatchLocationEditDialog:
                                                               _("进度: ") + str(d) + "/" + str(total))
                             ))
                 completed = True
+            except IoPoolShutdownError:
+                # 退出阶段共享线程池已关闭：静默中止，不写 ERROR 日志
+                pass
             except Exception:
                 log_exc()
             finally:
