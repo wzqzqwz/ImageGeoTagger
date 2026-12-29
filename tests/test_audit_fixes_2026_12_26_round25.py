@@ -65,7 +65,7 @@ class _FakeTree:
     def item(self, item_id, option=None):
         if option == 'values':
             return ('1', os.path.basename(self.rows[item_id]),
-                    '', '', '', '', '', self.rows[item_id])
+                    '', '', '', '', '', '', self.rows[item_id])
         return self.rows[item_id]
 
     def delete(self, item_id):

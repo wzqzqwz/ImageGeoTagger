@@ -2,8 +2,8 @@
 
 需求：日期处理页「文件预览」增加「类型」一列，显示文件后缀名。
 实现要点：
-- 「类型」列追加在 _DATE_COL_IDS 末尾（索引 6），隐藏的文件路径顺延到
-  values 最后一项（_ROW_PATH_INDEX == len(_DATE_COL_IDS) == 7）。
+- 「类型」列位于索引 6（后续第三十四轮又在末尾追加了「文件大小」列），
+  隐藏的文件路径始终位于 values 最后一项（_ROW_PATH_INDEX == len(_DATE_COL_IDS)）。
 - 预览插入/单行刷新/按列排序/上下文菜单取路径统一以常量推导，不再硬编码。
 - 无后缀文件显示已有语言包键「无扩展名」；6 个语言包新增「类型」键。
 """
@@ -117,7 +117,7 @@ def _fi(tmp_path, name, status=FileStatus.PENDING_DATE_CHANGE):
 # ---------------------------------------------------------------------------
 
 def test_date_col_ids_appends_type_column_and_path_index():
-    assert dt._DATE_COL_IDS[-1] == '类型'
+    assert dt._DATE_COL_IDS[6] == '类型'
     assert dt._DATE_COL_IDS.count('类型') == 1
     assert dt._ROW_PATH_INDEX == len(dt._DATE_COL_IDS)
     assert dt._ROW_VALUE_COUNT == len(dt._DATE_COL_IDS) + 1
@@ -137,7 +137,7 @@ def test_file_type_text_shows_extension(filename, expected):
 
 
 def test_row_path_reads_last_hidden_value_and_tolerates_short_rows():
-    full = ('1', 'a.jpg', '', '', '', '', '.jpg', '/p/a.jpg')
+    full = ('1', 'a.jpg', '', '', '', '', '.jpg', '1.0 KB', '/p/a.jpg')
     assert dt._row_path(full) == '/p/a.jpg'
     assert dt._row_path(('1', 'a.jpg')) is None
     assert dt._row_path(None) is None
@@ -161,12 +161,12 @@ def test_update_preview_fills_type_column_and_keeps_path_hidden(tmp_path):
     assert len(rows) == 3
     for row in rows:
         assert len(row) == dt._ROW_VALUE_COUNT
-        assert row[7] in {f['path'] for f in files}
+        assert row[dt._ROW_PATH_INDEX] in {f['path'] for f in files}
     by_name = {row[1]: row for row in rows}
     assert by_name['a.jpg'][6] == '.jpg'
     assert by_name['b.NEF'][6] == '.NEF'
     assert by_name['README'][6] == dt._('无扩展名')
-    assert by_name['b.NEF'][7] == files[1]['path']
+    assert by_name['b.NEF'][dt._ROW_PATH_INDEX] == files[1]['path']
 
 
 def test_update_preview_rename_mode_fills_type_column(tmp_path):
@@ -180,7 +180,7 @@ def test_update_preview_rename_mode_fills_type_column(tmp_path):
 
     rows = [tab.date_tree.rows[iid] for iid in tab.date_tree.get_children()]
     assert [row[6] for row in rows] == ['.JPG', dt._('无扩展名')]
-    assert [row[7] for row in rows] == [f['path'] for f in files]
+    assert [row[dt._ROW_PATH_INDEX] for row in rows] == [f['path'] for f in files]
     # 新文件名仍位于第 4 列（索引不变）
     assert rows[0][4].startswith('2024-01-01_00-00-00')
     assert rows[0][4].endswith('.JPG')
@@ -200,7 +200,7 @@ def test_update_preview_row_preserves_type_column(tmp_path):
     assert row[0] == 1
     assert row[2] == '2023-05-06 07:08:09'
     assert row[6] == '.NEF'
-    assert row[7] == fi['path']
+    assert row[dt._ROW_PATH_INDEX] == fi['path']
 
 
 def test_update_preview_row_rename_mode_preserves_type_column(tmp_path):
@@ -214,7 +214,7 @@ def test_update_preview_row_rename_mode_preserves_type_column(tmp_path):
     row = tab.date_tree.rows[iid]
     assert row[4] == 'new.MOV'
     assert row[6] == '.MOV'
-    assert row[7] == fi['path']
+    assert row[dt._ROW_PATH_INDEX] == fi['path']
 
 
 def test_refresh_new_filenames_keeps_type_column(tmp_path):
@@ -230,7 +230,7 @@ def test_refresh_new_filenames_keeps_type_column(tmp_path):
     row = tab.date_tree.rows[iid]
     assert row[4] == '2024-01-01_00-00-00.jpg'
     assert row[6] == '.jpg'
-    assert row[7] == fi['path']
+    assert row[dt._ROW_PATH_INDEX] == fi['path']
 
 
 # ---------------------------------------------------------------------------
@@ -254,7 +254,7 @@ def test_sort_tree_by_type_orders_rows_and_preserves_selection(tmp_path):
     assert tab.date_sort_column == dt._('类型')
     assert tab.date_sort_reverse is False
     # 选中行（a.jpg）重建后仍保持选中，且 _tree_id 同步为新 id
-    selected_paths = {tab.date_tree.rows[iid][7] for iid in tab.date_tree.selection()}
+    selected_paths = {tab.date_tree.rows[iid][dt._ROW_PATH_INDEX] for iid in tab.date_tree.selection()}
     assert selected_paths == {files[1]['path']}
     assert all(fi.get('_tree_id') in tab.date_tree.rows for fi in files)
 
@@ -328,12 +328,12 @@ def test_refresh_date_tab_row_keeps_type_and_path(tmp_path):
     fi = _fi(tmp_path, 'a.JPG')
     tree = _FakeTree()
     iid = tree.insert('', 'end', values=(
-        '1', 'a.JPG', '', '', '', '', '.JPG', fi['path']))
+        '1', 'a.JPG', '', '', '', '', '.JPG', '2.0 KB', fi['path']))
     _refresh_date_tab_row(tree, iid, fi, None, None, fi['path'])
     row = tree.rows[iid]
     assert row[2] == '2024-01-01 00:00:00'
     assert row[6] == '.JPG'
-    assert row[7] == fi['path']
+    assert row[dt._ROW_PATH_INDEX] == fi['path']
 
 
 # ---------------------------------------------------------------------------

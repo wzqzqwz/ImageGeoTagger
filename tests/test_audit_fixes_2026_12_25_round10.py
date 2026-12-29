@@ -610,8 +610,8 @@ class TestDateTabContextMenuSnapshot:
         fi2 = {'path': str(tmp_path / 'two.jpg'), 'filename': 'two.jpg',
                'status': FileStatus.PENDING_RENAME}
         rows = {
-            'I001': ('1', 'one.jpg', '2024-01-01 00:00:00', '', '', '', '', fi1['path']),
-            'I002': ('2', 'two.jpg', '2024-01-01 00:00:00', '', '', '', '', fi2['path']),
+            'I001': ('1', 'one.jpg', '2024-01-01 00:00:00', '', '', '', '', '', fi1['path']),
+            'I002': ('2', 'two.jpg', '2024-01-01 00:00:00', '', '', '', '', '', fi2['path']),
         }
         obj = self._make_obj(tmp_path, rows, ['I001', 'I002'], [fi1, fi2])
         obj.date_tree.selected = ['I001']
@@ -659,9 +659,9 @@ class TestDateTabContextMenuSnapshot:
                'new_date': '2024-01-03 04:05:06'}
         rows = {
             'I001': ('1', 'a.jpg', '2020-01-01 00:00:00', '2024-01-02 03:04:05',
-                     '', '', '', fi1['path']),
+                     '', '', '', '', fi1['path']),
             'I002': ('2', 'b.jpg', '2020-01-01 00:00:00', '2024-01-03 04:05:06',
-                     '', '', '', fi2['path']),
+                     '', '', '', '', fi2['path']),
         }
         obj = self._make_obj(tmp_path, rows, ['I001', 'I002'], [fi1, fi2])
         class FakeMenu:

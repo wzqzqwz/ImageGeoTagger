@@ -303,9 +303,9 @@ def test_context_menu_snapshot_is_linear_and_dedupes(monkeypatch):
     ])
     rows = {
         'i1': ('1', 'a.jpg', '2024-01-01 00:00:00', '', '', '待重命名', '',
-               '/photos/a.jpg'),
+               '1.0 KB', '/photos/a.jpg'),
         'i2': ('2', 'b.jpg', '2024-01-01 00:00:00', '', '', '待重命名', '',
-               '/photos/b.jpg'),
+               '1.0 KB', '/photos/b.jpg'),
     }
     tab = dt.DateTab.__new__(dt.DateTab)
     tab.date_tree = _MenuTree(rows)

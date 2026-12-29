@@ -125,8 +125,10 @@ def _move_raw_sidecar_after_rename(src, dst):
 
 
 # 内部 Treeview 列标识符（作为列 ID 使用，用户可见表头经 _() 翻译）
-# 「类型」列展示文件后缀名（_file_type_text 计算），置于末尾避免改动既有列序
-_DATE_COL_IDS = ('序号', '文件名', '文件拍摄日期', '文件名日期', '新文件名', '状态', '类型')
+# 「类型」列展示文件后缀名（_file_type_text 计算），「文件大小」展示人类可读
+# 大小（_file_size_text 计算），均追加在末尾避免改动既有列序
+_DATE_COL_IDS = ('序号', '文件名', '文件拍摄日期', '文件名日期', '新文件名',
+                 '状态', '类型', '文件大小')
 
 # 树行 values 末尾隐藏存放文件完整路径：values 长度 = 可见列数 + 1。
 # 读取路径统一经 _row_path()，不再在业务代码里硬编码 6/7。
@@ -138,6 +140,45 @@ def _file_type_text(filename):
     """预览「类型」列文本：文件后缀名（含点、保留原大小写），无后缀用占位文案。"""
     ext = os.path.splitext(str(filename or ''))[1]
     return ext if ext else _('无扩展名')
+
+
+def _safe_file_size(path):
+    """读取文件字节数；读取失败返回 None（不抛异常）。"""
+    try:
+        return os.path.getsize(path)
+    except OSError:
+        return None
+
+
+def _file_size_text(size):
+    """预览「文件大小」列文本：人类可读单位（B/KB/MB/GB/TB）。
+
+    None / 非法值 / 负数显示语言无关占位符「—」。单位不做本地化。
+    """
+    if isinstance(size, bool) or not isinstance(size, (int, float)):
+        return '—'
+    try:
+        size = int(size)
+    except (TypeError, ValueError, OverflowError):
+        return '—'
+    if size < 0:
+        return '—'
+    if size < 1024:
+        return f"{size} B"
+    if size < 1024 ** 2:
+        return f"{size / 1024:.1f} KB"
+    if size < 1024 ** 3:
+        return f"{size / 1024 ** 2:.2f} MB"
+    if size < 1024 ** 4:
+        return f"{size / 1024 ** 3:.2f} GB"
+    return f"{size / 1024 ** 4:.2f} TB"
+
+
+def _file_size_sort_key(size):
+    """「文件大小」列排序键：数值排序，缺失/非法值按 -1 处理。"""
+    if isinstance(size, bool) or not isinstance(size, (int, float)):
+        return -1
+    return size if size >= 0 else -1
 
 
 def _row_path(values):
@@ -400,6 +441,7 @@ class DateTab:
         self.date_tree.column('新文件名', width=130, stretch=True)
         self.date_tree.column('状态', width=70, stretch=False, anchor=tk.CENTER)
         self.date_tree.column('类型', width=64, stretch=False, anchor=tk.CENTER)
+        self.date_tree.column('文件大小', width=88, stretch=False, anchor=tk.E)
 
         scrollbar = ttk.Scrollbar(self._preview_frame, orient=tk.VERTICAL,
                                   command=self.date_tree.yview)
@@ -1388,6 +1430,7 @@ class DateTab:
                                 # 标记为扫描阶段失败的占位记录：不含日期信息，
                                 # 后续模式切换/处理阶段不得将其降级或重新纳入处理
                                 'scan_error': True,
+                                'file_size': _safe_file_size(str(fp)),
                             })
                         count += 1
                         if count % 10 == 0 or count == total:
@@ -1443,6 +1486,7 @@ class DateTab:
                         'original_date': existing.strftime('%Y-%m-%d %H:%M:%S') if existing and existing != datetime.min else None,
                         'new_date': parsed.strftime('%Y-%m-%d %H:%M:%S') if parsed else None,
                         'status': status,
+                        'file_size': _safe_file_size(str(p)),
                     }
 
                 for fp in all_files:
@@ -1565,6 +1609,11 @@ class DateTab:
                 self.files_to_process,
                 key=lambda x: _file_type_text(x.get('filename', '')).lower(),
                 reverse=self.date_sort_reverse)
+        elif sort_col == '文件大小':
+            sorted_files = sorted(
+                self.files_to_process,
+                key=lambda x: _file_size_sort_key(x.get('file_size')),
+                reverse=self.date_sort_reverse)
         else:
             # 默认按拍摄日期升序；用户点了表头排序后保持其列与方向，
             # 不再被预览刷新无条件打回日期序
@@ -1615,14 +1664,15 @@ class DateTab:
 
             display_status = status_text(st, fi.get('status_detail', ''))
             file_type = _file_type_text(filename)
+            file_size = _file_size_text(fi.get('file_size'))
             if rename_mode:
                 item_id = self.date_tree.insert('', tk.END, values=(
                     str(i), filename, orig_date, '', new_filename, display_status,
-                    file_type, str(fi.get('path', ''))))
+                    file_type, file_size, str(fi.get('path', ''))))
             else:
                 item_id = self.date_tree.insert('', tk.END, values=(
                     str(i), filename, orig_date, new_date, '', display_status,
-                    file_type, str(fi.get('path', ''))))
+                    file_type, file_size, str(fi.get('path', ''))))
             fi['_tree_id'] = item_id
 
     def _update_preview_row(self, fi):
@@ -1636,13 +1686,16 @@ class DateTab:
         file_path = str(fi.get('path', ''))
         display_status = status_text(st, fi.get('status_detail', ''))
         file_type = _file_type_text(filename)
+        file_size = _file_size_text(fi.get('file_size'))
         if self.operation_mode.get() == "rename_file":
             new_fn = fi.get('_new_filename_display', '')
             self.date_tree.item(item_id, values=(
-                '', filename, orig_date, '', new_fn, display_status, file_type, file_path))
+                '', filename, orig_date, '', new_fn, display_status, file_type,
+                file_size, file_path))
         else:
             self.date_tree.item(item_id, values=(
-                '', filename, orig_date, new_date, '', display_status, file_type, file_path))
+                '', filename, orig_date, new_date, '', display_status, file_type,
+                file_size, file_path))
         seq = self.date_tree.index(item_id) + 1
         values = list(self.date_tree.item(item_id, 'values'))
         values[0] = seq
@@ -1866,6 +1919,10 @@ class DateTab:
                 fi = tid_map.get(item)
                 raw = fi.get('original_date') if fi is not None else None
                 key_map[item] = raw if raw else no_date
+            elif column == '文件大小':
+                fi = tid_map.get(item)
+                key_map[item] = _file_size_sort_key(
+                    fi.get('file_size') if fi is not None else None)
             else:
                 val = values[col_idx] if values and len(values) > col_idx else ""
                 key_map[item] = val.lower() if isinstance(val, str) else str(val)
