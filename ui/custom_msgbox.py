@@ -6,6 +6,25 @@ from tkinter import ttk
 from utils.i18n import _
 
 
+def _parent_usable(parent):
+    """parent 是否可用于创建子窗口（None/已销毁/所属 Tk 解释器已销毁均不可用）
+
+    已销毁控件在 Tk 解释器仍存活时 winfo_exists() 返回 0；若解释器本身
+    已销毁（如 root.destroy() 之后把 root 当 parent 传入），winfo_exists()
+    会抛 TclError，必须捕获后按不可用处理，才能回退 tk._default_root /
+    临时 Tk。无 winfo_exists 属性的替身对象按可用处理。
+    """
+    if parent is None:
+        return False
+    winfo_exists = getattr(parent, 'winfo_exists', None)
+    if winfo_exists is None:
+        return True
+    try:
+        return bool(winfo_exists())
+    except tk.TclError:
+        return False
+
+
 class _MessageBoxDialog:
     """通用的应用程序内对话框"""
 
@@ -13,9 +32,9 @@ class _MessageBoxDialog:
         self.result = False
         _temp_root = None
 
-        if parent is None or (hasattr(parent, 'winfo_exists') and not parent.winfo_exists()):
+        if not _parent_usable(parent):
             parent = tk._default_root
-            if parent is None or (hasattr(parent, 'winfo_exists') and not parent.winfo_exists()):
+            if not _parent_usable(parent):
                 try:
                     _temp_root = tk.Tk()
                     _temp_root.withdraw()
@@ -133,9 +152,9 @@ class _AskStringDialog:
         self.result = None
         _temp_root = None
 
-        if parent is None or (hasattr(parent, 'winfo_exists') and not parent.winfo_exists()):
+        if not _parent_usable(parent):
             parent = tk._default_root
-            if parent is None or (hasattr(parent, 'winfo_exists') and not parent.winfo_exists()):
+            if not _parent_usable(parent):
                 try:
                     _temp_root = tk.Tk()
                     _temp_root.withdraw()

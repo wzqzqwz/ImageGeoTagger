@@ -13,6 +13,7 @@ from ui.tk_safe import pulse_progress
 from utils.i18n import _
 from utils.logging_utils import log_exc, log_warning
 from utils.media_utils import format_gps_coord, format_gps_for_clipboard
+from utils.datetime_utils import parse_any_datetime
 from utils.exif_utils import (
     update_image_gps, update_raw_gps,
     remove_gps_info, retry_pending_restores, format_write_error,
@@ -57,14 +58,45 @@ def _warn_batch_failures(parent, errors):
         log_exc()
 
 
+def _widget_alive(widget):
+    """控件是否仍存在（已销毁控件的 Tk 操作会抛 TclError）。
+
+    无 winfo_exists 属性的替身对象按存活处理（兼容单元测试替身）。
+    """
+    if widget is None:
+        return False
+    winfo_exists = getattr(widget, 'winfo_exists', None)
+    if winfo_exists is None:
+        return True
+    try:
+        return bool(winfo_exists())
+    except Exception:
+        return False
+
+
+def _results_window_alive(rw):
+    """结果窗口是否仍存在（写盘回调期间用户可能已关闭结果窗口）。
+
+    编辑对话框持有创建时传入的 results_window 引用，窗口关闭后该引用
+    不会自动置空；无 window 属性的替身对象按存活处理。
+    """
+    if rw is None:
+        return False
+    win = getattr(rw, 'window', None)
+    if win is None:
+        return True
+    return _widget_alive(win)
+
+
 def _resolve_live_item_id(tree, item_id, file_info):
     """按文件对象重定位树行 id，避免刷新/重排后旧 iid 误操作其他行
 
     结果窗口树在更新时挂载 `_row_objects`（与行顺序一致），优先按对象
     身份查找；日期页字典用 `_tree_id`（刷新时会同步更新）。找不到时返回
     None，不退回已失效的旧 item_id（可能已指向另一个文件）。
+    树控件已销毁时静默返回 None，不产生 ERROR 日志。
     """
-    if tree is None:
+    if tree is None or not _widget_alive(tree):
         return None
     try:
         rows = getattr(tree, '_row_objects', None)
@@ -1356,10 +1388,13 @@ class EditCoordinatesDialog:
         from concurrent.futures import as_completed
         total = len(same_loc_files)
         rw = self.results_window
-        if rw and rw.window.winfo_exists():
-            rw.progress_bar['value'] = 0
-            rw.progress_bar['maximum'] = total
-            rw.progress_label.config(text=_("批量更新中... 0/") + str(total))
+        if _results_window_alive(rw):
+            try:
+                rw.progress_bar['value'] = 0
+                rw.progress_bar['maximum'] = total
+                rw.progress_label.config(text=_("批量更新中... 0/") + str(total))
+            except Exception:
+                pass
 
         def process_one(f):
             try:
@@ -1438,33 +1473,43 @@ class EditCoordinatesDialog:
         t.start()
 
     def _update_batch_progress(self, rw, done, total):
+        if not _results_window_alive(rw):
+            return
         try:
-            if rw.window.winfo_exists():
-                rw.progress_bar.config(value=done)
-                rw.progress_label.config(
-                    text=_("批量更新中... ") + str(done) + "/" + str(total))
+            rw.progress_bar.config(value=done)
+            rw.progress_label.config(
+                text=_("批量更新中... ") + str(done) + "/" + str(total))
         except Exception:
-            log_exc()
+            pass
 
     def _finish_same_location_batch(self, batch_failures, total, moves=None,
                                     errors=None):
         rw = self.results_window
-        try:
-            if rw:
+        rw_alive = _results_window_alive(rw)
+        if rw_alive:
+            try:
                 rw.progress_bar['maximum'] = 100
-            if batch_failures > 0:
-                if rw:
-                    rw.progress_label.config(text=_("部分失败: ") + str(batch_failures) + _(" 个失败"))
-                    _warn_batch_failures(getattr(self, 'window', None), errors)
-                else:
-                    if errors:
-                        _warn_batch_failures(getattr(self, 'window', None), errors)
-                    else:
-                        messagebox.showwarning(_("部分失败"),
-                            _("有 ") + str(batch_failures) + _(" 个相同位置的文件更新失败"),
-                            parent=self.window)
-        except Exception:
-            log_exc()
+            except Exception:
+                pass
+        # 失败提示不依赖结果窗口控件：窗口已关闭时进度条更新异常
+        # 不得跳过失败弹窗（_warn_batch_failures 内部对已销毁 parent 有回退保护）
+        if batch_failures > 0:
+            if rw_alive:
+                try:
+                    rw.progress_label.config(
+                        text=_("部分失败: ") + str(batch_failures) + _(" 个失败"))
+                except Exception:
+                    pass
+            if errors:
+                _warn_batch_failures(getattr(self, 'window', None), errors)
+            else:
+                try:
+                    messagebox.showwarning(
+                        _("部分失败"),
+                        _("有 ") + str(batch_failures) + _(" 个相同位置的文件更新失败"),
+                        parent=getattr(self, 'window', None))
+                except Exception:
+                    log_exc()
         if moves:
             # 主线程加锁统一写入属性，避免 worker 线程直接改对象造成撕裂读
             with self.app.lock:
@@ -1500,18 +1545,19 @@ class EditCoordinatesDialog:
             except Exception:
                 log_exc()
 
-            if self.results_window:
+            if _results_window_alive(self.results_window) and hasattr(
+                    self.results_window, 'refresh'):
                 self.results_window.refresh()
 
-            try:
-                rw = self.results_window
-                if rw:
+            rw = self.results_window
+            if _results_window_alive(rw):
+                try:
                     rw.progress_label.config(text="")
                     rw.progress_bar['value'] = 25
                     pulse_progress(rw.window, rw.progress_bar, rw.progress_label,
                                    _("位置信息已更新"))
-            except Exception:
-                log_exc()
+                except Exception:
+                    pass
             self._on_close()
 
         except Exception:
@@ -1569,16 +1615,21 @@ class EditCoordinatesDialog:
                     except Exception:
                         log_exc()
 
-                    if self.results_window:
+                    if _results_window_alive(self.results_window) and hasattr(
+                            self.results_window, 'refresh'):
                         try:
                             self.results_window.refresh()
                         except Exception:
                             log_exc()
 
-                    try:
-                        messagebox.showinfo(_("成功"), _("GPS信息已清空"), parent=self.window)
-                    except Exception:
-                        log_exc()
+                    # 写盘期间用户可能已关闭对话框：此时只更新数据并释放
+                    # 互斥锁，不再对已销毁窗口弹成功提示
+                    if self._dialog_alive():
+                        try:
+                            messagebox.showinfo(_("成功"), _("GPS信息已清空"),
+                                                parent=self.window)
+                        except Exception:
+                            log_exc()
                     self._on_close()
                 except Exception:
                     log_exc()
@@ -1855,7 +1906,7 @@ class EditShootingDateDialog:
                     self.file_info.dt = new_dt
                     self.file_info.manual_edit_date = True
 
-                if self.tree:
+                if self.tree and _widget_alive(self.tree):
                     if self.is_date_tab:
                         try:
                             _refresh_date_tab_row(
@@ -1869,7 +1920,8 @@ class EditShootingDateDialog:
                         except Exception:
                             log_exc()
 
-                if self.results_window and hasattr(self.results_window, 'refresh'):
+                rw_alive = _results_window_alive(self.results_window)
+                if rw_alive and hasattr(self.results_window, 'refresh'):
                     try:
                         self.results_window.refresh()
                     except Exception:
@@ -1878,7 +1930,7 @@ class EditShootingDateDialog:
                 try:
                     log_date = new_dt.strftime('%Y-%m-%d %H:%M:%S') if new_dt else _('无（已清除）')
                     log_msg = _("编辑拍摄日期: ") + os.path.basename(self.file_path) + " → " + log_date + "\n"
-                    if hasattr(self.results_window, '_append_log'):
+                    if rw_alive and hasattr(self.results_window, '_append_log'):
                         try:
                             self.results_window._append_log(log_msg)
                         except Exception:
@@ -1886,9 +1938,9 @@ class EditShootingDateDialog:
                 except Exception:
                     log_exc()
                 try:
-                    if self.results_window and hasattr(self.results_window, '_pulse_progress'):
+                    if rw_alive and hasattr(self.results_window, '_pulse_progress'):
                         self.results_window._pulse_progress()
-                    elif self.results_window and hasattr(self.results_window, 'progress_bar'):
+                    elif rw_alive and hasattr(self.results_window, 'progress_bar'):
                         rw = self.results_window
                         rw.progress_label.config(text="")
                         rw.progress_bar['value'] = 25
@@ -1897,7 +1949,9 @@ class EditShootingDateDialog:
                 except Exception:
                     log_exc()
                 try:
-                    self.window.destroy()
+                    # 写盘期间用户可能已关闭对话框：销毁前先确认存活
+                    if self._dialog_alive():
+                        self.window.destroy()
                 except Exception:
                     log_exc()
             except Exception:
@@ -2629,9 +2683,10 @@ class GpxPointDetails:
         ttk.Label(self.window, text=_("GPX轨迹点详细信息"),
                  font=('', 12, 'bold')).pack(pady=12)
 
+        point_dt = parse_any_datetime(gpx_point.get('datetime'))
         data = [
             (_("来源文件"), gpx_point.get('source_file', _('未知'))),
-            (_("记录时间"), gpx_point['datetime'].strftime('%Y-%m-%d %H:%M:%S') if gpx_point.get('datetime') else _('未知')),
+            (_("记录时间"), point_dt.strftime('%Y-%m-%d %H:%M:%S') if point_dt else _('未知')),
             (_("纬度"), f"{gpx_point['latitude']:.8f}°" if gpx_point.get('latitude') is not None else _('未知')),
             (_("经度"), f"{gpx_point['longitude']:.8f}°" if gpx_point.get('longitude') is not None else _('未知')),
             (_("高度"), f"{gpx_point['altitude']:.2f}" + _(" 米") if gpx_point.get('altitude') is not None else _('未知')),

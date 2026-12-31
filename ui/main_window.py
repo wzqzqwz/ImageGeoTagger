@@ -281,6 +281,15 @@ class MainWindow:
         new_width = max(self._calc_tab_width(idx), 520 if idx == 0 else 750)
         self.root.geometry(f"{new_width}x{cur_h}+{self.root.winfo_x()}+{self.root.winfo_y()}")
 
+    def _destroy_edit_windows(self):
+        """销毁所有编辑对话框（正常退出与强制退出分支共用）"""
+        for win in list(self.edit_windows):
+            try:
+                if win.winfo_exists():
+                    win.destroy()
+            except Exception:
+                pass
+
     def _on_window_close(self):
         try:
             self._save_window_geometry()
@@ -332,15 +341,12 @@ class MainWindow:
                     close_exiftool_pool()
                 except Exception:
                     log_exc()
+                # 与正常退出分支一致：先销毁仍打开的编辑对话框再销毁主窗口
+                self._destroy_edit_windows()
                 self.root.destroy()
                 return
 
-            for win in self.edit_windows:
-                try:
-                    if win.winfo_exists():
-                        win.destroy()
-                except Exception:
-                    pass
+            self._destroy_edit_windows()
             self._closing = True
             self.root.destroy()
         except Exception:

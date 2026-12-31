@@ -220,6 +220,14 @@ def _parse_original_date_dt(original_date):
         return None
 
 
+def _new_date_sort_text(fi):
+    """「文件名日期」列排序键：与预览显示文本一致（小写比较）"""
+    if fi.get('scan_error'):
+        return '—'
+    val = fi.get('new_date')
+    return (val if val else _('无法解析')).lower()
+
+
 def _snapshot_date_rows(rows):
     """导出用值快照：每条记录复制为独立字典
 
@@ -562,6 +570,7 @@ class DateTab:
         不能顺带重新判定已完成文件的 status（会把已修改/已重命名/失败状态覆盖掉）。
         """
         mode = self.operation_mode.get()
+        self._reset_hidden_sort_state(mode)
         busy = (getattr(self, '_processing', False)
                 or getattr(self, '_main_task_running', False))
         if mode == "change_date":
@@ -653,6 +662,29 @@ class DateTab:
         # 上执行抛 TclError（_refresh_new_filenames 内部无 winfo_exists 兜底）
         self._rename_after_id = safe_after(
             self.app.root, 500, self._on_rename_params_change)
+
+    def _reset_hidden_sort_state(self, mode=None):
+        """若当前排序列在新模式中被隐藏，则清除排序状态。
+
+        「新文件名」/「文件名日期」两列按模式互斥显示：隐藏列既无表头
+        箭头，_sort_tree 对其也只会按空显示值稳定保持原序。若保留旧
+        排序状态，切换模式后 _update_preview 会继续按隐藏列（或回退到
+        忽略方向的默认分支）重排，导致列表顺序与可见排序指示不一致。
+        """
+        if mode is None:
+            mode_var = getattr(self, 'operation_mode', None)
+            mode = (mode_var.get()
+                    if mode_var is not None and hasattr(mode_var, 'get')
+                    else None)
+        if mode == 'change_date':
+            hidden_col = '新文件名'
+        elif mode == 'rename_file':
+            hidden_col = '文件名日期'
+        else:
+            hidden_col = None
+        if hidden_col and getattr(self, 'date_sort_column', None) == hidden_col:
+            self.date_sort_column = None
+            self.date_sort_reverse = False
 
     def _apply_column_visibility(self):
         mode = self.operation_mode.get()
@@ -1273,8 +1305,13 @@ class DateTab:
                     # 不弹虚假完成提示（finally 仍会解除处理状态）
                     return
                 with pool_cm as pool:
-                    for item in active:
-                        pool.submit(_run_one, item)
+                    try:
+                        for item in active:
+                            pool.submit(_run_one, item)
+                    except IoPoolShutdownError:
+                        # 退出阶段共享线程池在构造成功后、提交前被关闭：
+                        # 静默结束本批（with 退出时仍等待已提交任务，finally 释放互斥锁）
+                        return
                 with state_lock:
                     renamed = state['renamed']
                     renamed_snapshot = list(renamed_items)
@@ -1579,6 +1616,33 @@ class DateTab:
                 # 但绝不自动删除刚列出给用户恢复的备份文件
                 schedule_folder_cleanup(folder, keep_backup_files=True)
 
+    def _compute_new_filename_display(self, fi):
+        """计算重命名模式预览「新文件名」列显示文本（含同名预留）
+
+        与 _update_preview 的显示逻辑一致，供「新文件名」排序预计算与
+        预览刷新共用，避免排序键与显示文本不一致。
+        """
+        if fi.get('scan_error'):
+            # 扫描阶段读取失败：文件没有可用日期，不能显示「无拍摄日期」
+            # （会与真正无拍摄日期的文件混淆），使用语言无关占位符
+            return '—'
+        # 复用扫描时缓存的 original_date，避免主线程逐文件重读 EXIF 卡顿
+        cached = fi.get('original_date')
+        existing = self._cached_original_dt(fi) if cached else None
+        if fi.get('status') == FileStatus.SKIPPED:
+            if not existing or existing == datetime.min:
+                return _('无拍摄日期')
+            return _('原文件名有日期')
+        if existing and existing != datetime.min:
+            new_name = self._gen_new_name(fi.get('path', ''), existing, fi,
+                                          exists_cache=self._name_exists_cache)
+            if new_name is None:
+                if fi.get('manual_rename'):
+                    return _('已手动重命名')
+                return _('与原文件名相同')
+            return new_name
+        return _('无拍摄日期')
+
     def _update_preview(self):
         # 批量删除所有行，避免每个 item 一次 Tcl 往返
         children = self.date_tree.get_children()
@@ -1606,6 +1670,19 @@ class DateTab:
         self._name_exists_cache = self._new_name_cache()
         no_date = '9999-12-31 23:59:59'
         sort_col = getattr(self, 'date_sort_column', None)
+        # 当前模式下隐藏的列不参与排序（与 _sort_tree 对隐藏列保持原序的
+        # 语义一致）：防止残留的隐藏列排序状态继续重排预览
+        if sort_col == '新文件名' and not rename_mode:
+            sort_col = None
+        elif sort_col == '文件名日期' and rename_mode:
+            sort_col = None
+        # 「新文件名」排序需先按预览原顺序预计算显示名（含同名预留），
+        # 排序后插入时直接复用；否则 key 函数与插入循环各调用一次
+        # _gen_new_name 会把同名预留登记两次，导致 _001 后缀错位
+        new_filename_map = None
+        if rename_mode and sort_col == '新文件名':
+            new_filename_map = {id(fi): self._compute_new_filename_display(fi)
+                                for fi in self.files_to_process}
         if sort_col == '文件名':
             sorted_files = sorted(
                 self.files_to_process,
@@ -1626,6 +1703,16 @@ class DateTab:
                 self.files_to_process,
                 key=lambda x: _file_size_sort_key(x.get('file_size')),
                 reverse=self.date_sort_reverse)
+        elif sort_col == '文件名日期':
+            sorted_files = sorted(
+                self.files_to_process,
+                key=_new_date_sort_text,
+                reverse=self.date_sort_reverse)
+        elif sort_col == '新文件名' and rename_mode:
+            sorted_files = sorted(
+                self.files_to_process,
+                key=lambda x: str(new_filename_map.get(id(x), '')).lower(),
+                reverse=self.date_sort_reverse)
         else:
             # 默认按拍摄日期升序；用户点了表头排序后保持其列与方向，
             # 不再被预览刷新无条件打回日期序
@@ -1645,34 +1732,13 @@ class DateTab:
                 # 「无法解析」（那是文件名日期解析失败的正常文案，会混淆）
                 new_date = '—'
             st = fi.get('status')
-            file_path = fi.get('path', '')
             new_filename = ''
 
             if rename_mode:
-                if fi.get('scan_error'):
-                    # 扫描阶段读取失败：文件没有可用日期，不能显示「无拍摄日期」
-                    # （会与真正无拍摄日期的文件混淆），使用语言无关占位符
-                    new_filename = '—'
+                if new_filename_map is not None:
+                    new_filename = new_filename_map.get(id(fi), '')
                 else:
-                    # 复用扫描时缓存的 original_date，避免主线程逐文件重读 EXIF 卡顿
-                    cached = fi.get('original_date')
-                    existing = self._cached_original_dt(fi) if cached else None
-                    if st == FileStatus.SKIPPED:
-                        if not existing or existing == datetime.min:
-                            new_filename = _('无拍摄日期')
-                        else:
-                            new_filename = _('原文件名有日期')
-                    else:
-                        if existing and existing != datetime.min:
-                            new_filename = self._gen_new_name(file_path, existing, fi,
-                                                              exists_cache=self._name_exists_cache)
-                            if new_filename is None:
-                                if fi.get('manual_rename'):
-                                    new_filename = _('已手动重命名')
-                                else:
-                                    new_filename = _('与原文件名相同')
-                        else:
-                            new_filename = _('无拍摄日期')
+                    new_filename = self._compute_new_filename_display(fi)
 
             display_status = status_text(st, fi.get('status_detail', ''))
             file_type = _file_type_text(filename)
@@ -2596,7 +2662,12 @@ class DateTab:
                     # 不显示虚假「处理失败」（finally 仍会解除处理状态）
                     return
                 with pool_cm as pool:
-                    futs = {pool.submit(process_one, fi): fi for fi in files_to_process}
+                    try:
+                        futs = {pool.submit(process_one, fi): fi for fi in files_to_process}
+                    except IoPoolShutdownError:
+                        # 退出阶段共享线程池在构造成功后、提交前被关闭：
+                        # 静默结束本批（finally 恢复日志区只读并释放互斥锁）
+                        return
                     for fut in as_completed(futs):
                         fi = futs[fut]
                         try:
@@ -2651,6 +2722,9 @@ class DateTab:
                     self.log_text.see(tk.END),
                     self.log_text.config(state='disabled')))
             finally:
+                # 统一恢复日志区只读：正常结束/异常/退出阶段早退（io_pool 关闭）
+                # 所有路径都必须把开工时置为 normal 的 log_text 恢复为 disabled
+                self.app.post_to_ui(lambda: self.log_text.config(state='disabled'))
                 self.app.post_to_ui(lambda: setattr(self, '_processing', False))
                 self.app.post_to_ui(lambda: self._set_ui_processing_state(False))
                 self.app.post_to_ui(self.app.release_processing)

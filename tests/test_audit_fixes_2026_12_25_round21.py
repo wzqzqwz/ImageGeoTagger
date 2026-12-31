@@ -221,7 +221,8 @@ def test_results_recycle_failures_hide_paths_and_log_details(monkeypatch):
     obj = rw.ResultsWindow.__new__(rw.ResultsWindow)
     obj.app = SimpleNamespace(lock=threading.Lock(), a=[], b=[],
                               release_processing=lambda: None)
-    obj.window = SimpleNamespace(winfo_exists=lambda: False)
+    obj.window = SimpleNamespace(winfo_exists=lambda: True,
+                                 after=lambda delay, fn: None)
     obj.progress_label = SimpleNamespace(config=lambda **k: None)
     obj.progress_bar = {'value': 0}
     obj.refresh = lambda: None

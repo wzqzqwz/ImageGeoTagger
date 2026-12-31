@@ -23,7 +23,7 @@ from utils.logging_utils import log_exc, log_warning
 from utils.exif_utils import format_write_error, has_pending_restore
 from utils.cleanup_utils import is_protected_backup_path
 from utils.media_utils import format_gps_coord, format_gps_for_clipboard
-from utils.datetime_utils import to_local_naive
+from utils.datetime_utils import parse_any_datetime
 
 
 def _location_search_text(latitude, longitude):
@@ -188,7 +188,7 @@ class ResultsWindow:
             if col == 'filename':
                 return item.filename.lower() if item.filename else ''
             if col == 'time':
-                return to_local_naive(item.dt) if item.dt else datetime.min
+                return parse_any_datetime(item.dt) or datetime.min
             if col == 'loc':
                 if item.latitude is not None:
                     return (item.latitude, item.longitude)
@@ -242,11 +242,12 @@ class ResultsWindow:
         scrollbar.pack(side=tk.RIGHT, fill=tk.Y, pady=(0, 3))
 
         original_data = sorted(data_list.copy(),
-                               key=lambda x: to_local_naive(x.dt) if x.dt else datetime.min)
+                               key=lambda x: parse_any_datetime(x.dt) or datetime.min)
         filtered_data = original_data.copy()
 
         def _format_row(i, item):
-            time_str = item.dt.strftime('%Y-%m-%d %H:%M:%S') if item.dt and item.dt != datetime.min else _('未知时间')
+            dt = parse_any_datetime(item.dt)
+            time_str = dt.strftime('%Y-%m-%d %H:%M:%S') if dt and dt != datetime.min else _('未知时间')
             loc_str = _("无位置信息")
             if item.latitude is not None and item.longitude is not None:
                 loc_str = f"({format_gps_coord(item.latitude)}, {format_gps_coord(item.longitude)})"
@@ -323,8 +324,9 @@ class ResultsWindow:
                     match = False
                     if search_fn.get() and text in item.filename.lower():
                         match = True
-                    if search_tm.get() and item.dt:
-                        if text in item.dt.strftime('%Y-%m-%d %H:%M:%S').lower():
+                    if search_tm.get():
+                        dt = parse_any_datetime(item.dt)
+                        if dt and text in dt.strftime('%Y-%m-%d %H:%M:%S').lower():
                             match = True
                     if search_loc.get() and item.latitude is not None:
                         if text in _location_search_text(
@@ -456,15 +458,15 @@ class ResultsWindow:
             nonlocal original_data
             if data_snapshot is not None:
                 original_data = sorted(data_snapshot,
-                                       key=lambda x: to_local_naive(x.dt) if x.dt else datetime.min)
+                                       key=lambda x: parse_any_datetime(x.dt) or datetime.min)
             elif tab_type == 'with_location':
                 with self.app.lock:
                     original_data = sorted(list(self.app.a),
-                                           key=lambda x: to_local_naive(x.dt) if x.dt else datetime.min)
+                                           key=lambda x: parse_any_datetime(x.dt) or datetime.min)
             else:
                 with self.app.lock:
                     original_data = sorted(list(self.app.b),
-                                           key=lambda x: to_local_naive(x.dt) if x.dt else datetime.min)
+                                           key=lambda x: parse_any_datetime(x.dt) or datetime.min)
             perform_search()
 
         tree.sync_search = sync_search
@@ -611,6 +613,19 @@ class ResultsWindow:
         self.app.register_thread(thread)
         thread.start()
 
+    def _window_alive(self):
+        """结果窗口是否仍存在（删除 worker 回调期间用户可能已关闭窗口）
+
+        无 window 属性（单元测试替身等极端构造路径）按存活处理。
+        """
+        win = getattr(self, 'window', None)
+        if win is None:
+            return True
+        try:
+            return bool(win.winfo_exists())
+        except Exception:
+            return False
+
     def _apply_delete_results(self, items, success, failed, attempted_paths=None):
         try:
             failed_paths = set(p for p, _ in failed) if failed else set()
@@ -630,28 +645,34 @@ class ResultsWindow:
                     if item in self.app.b:
                         self.app.b.remove(item)
 
-            self.refresh()
-            self.progress_label.config(text="")
-            self.progress_bar['value'] = 25
-            pulse_progress(self.window, self.progress_bar, self.progress_label,
-                           _("已将 ") + str(success) + _(" 个文件移至回收站"))
+            # 删除 worker 运行期间用户可能已关闭结果窗口：窗口不存在时
+            # 跳过全部控件操作与弹窗（避免对已销毁控件 TclError 刷 ERROR 日志），
+            # 数据列表已在上面更新，互斥锁仍由 finally 释放
+            alive = self._window_alive()
+            if alive:
+                self.refresh()
+                self.progress_label.config(text="")
+                self.progress_bar['value'] = 25
+                pulse_progress(self.window, self.progress_bar, self.progress_label,
+                               _("已将 ") + str(success) + _(" 个文件移至回收站"))
             # 失败时给出具体原因：此前仅显示成功数，失败文件留在列表里
             # 却没有提示，容易被误认为「删除没生效」
             if failed:
                 try:
                     for p, err in failed:
                         log_warning(f"移至回收站失败: {p} - {err}")
-                    lines = []
-                    for p, err in failed[:10]:
-                        reason = format_write_error(Exception(str(err)), str(p))
-                        lines.append(os.path.basename(str(p)) + " - " + reason)
-                    if len(failed) > 10:
-                        lines.append("...")
-                    messagebox.showwarning(
-                        _("警告"),
-                        _("已将 ") + str(success) + _(" 个文件移至回收站") + "\n\n"
-                        + _("失败: ") + "\n".join(lines),
-                        parent=self.window)
+                    if alive:
+                        lines = []
+                        for p, err in failed[:10]:
+                            reason = format_write_error(Exception(str(err)), str(p))
+                            lines.append(os.path.basename(str(p)) + " - " + reason)
+                        if len(failed) > 10:
+                            lines.append("...")
+                        messagebox.showwarning(
+                            _("警告"),
+                            _("已将 ") + str(success) + _(" 个文件移至回收站") + "\n\n"
+                            + _("失败: ") + "\n".join(lines),
+                            parent=self.window)
                 except Exception:
                     log_exc()
         finally:
@@ -668,6 +689,9 @@ class ResultsWindow:
                 _("警告"), _("打开文件超时"), parent=self.window)
 
     def refresh(self):
+        if not self._window_alive():
+            # 窗口已关闭（删除/处理 worker 回调晚到）：静默返回，不操作已销毁控件
+            return
         try:
             with self.app.lock:
                 a_list = list(self.app.a)
@@ -713,7 +737,8 @@ class ResultsWindow:
                         state['data'] = gpx_data_list
                         state['indices'] = list(range(len(gps_data)))
                     for i, point in enumerate(gpx_data_list):
-                        time_str = point['datetime'].strftime('%Y-%m-%d %H:%M:%S') if point.get('datetime') else _('未知')
+                        point_dt = parse_any_datetime(point.get('datetime'))
+                        time_str = point_dt.strftime('%Y-%m-%d %H:%M:%S') if point_dt else _('未知')
                         lat_str = format_gps_coord(point['latitude']) if point.get('latitude') is not None else _('未知')
                         lon_str = format_gps_coord(point['longitude']) if point.get('longitude') is not None else _('未知')
                         alt_str = format_gps_coord(point['altitude']) if point.get('altitude') is not None else _('未知')
@@ -818,7 +843,8 @@ class ResultsWindow:
         scrollbar.pack(side=tk.RIGHT, fill=tk.Y, pady=(0, 3))
 
         for i, point in enumerate(gpx_state['data']):
-            time_str = point['datetime'].strftime('%Y-%m-%d %H:%M:%S') if point.get('datetime') else _('未知')
+            point_dt = parse_any_datetime(point.get('datetime'))
+            time_str = point_dt.strftime('%Y-%m-%d %H:%M:%S') if point_dt else _('未知')
             lat_str = format_gps_coord(point['latitude']) if point.get('latitude') is not None else _('未知')
             lon_str = format_gps_coord(point['longitude']) if point.get('longitude') is not None else _('未知')
             alt_str = format_gps_coord(point['altitude']) if point.get('altitude') is not None else _('未知')
@@ -987,8 +1013,12 @@ class ResultsWindow:
 
     def _show_gpx_stats(self, points):
         count = len(points)
-        # 归一化后再 min/max：避免混合 aware/naive 时间比较抛 TypeError
-        times = [to_local_naive(p['datetime']) for p in points if p.get('datetime')]
+        # 归一化后再 min/max：避免混合 aware/naive 时间或字符串时间比较抛异常
+        times = []
+        for p in points:
+            t = parse_any_datetime(p.get('datetime'))
+            if t is not None:
+                times.append(t)
         lats = [p['latitude'] for p in points if p.get('latitude') is not None]
         lons = [p['longitude'] for p in points if p.get('longitude') is not None]
         alts = [p['altitude'] for p in points if p.get('altitude') is not None]

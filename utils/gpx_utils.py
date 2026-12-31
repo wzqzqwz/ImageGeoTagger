@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from utils.coord_utils import to_wgs84
 from utils.i18n import _
 from utils.logging_utils import log_exc, log_info, log_warning
-from utils.datetime_utils import to_local_naive
+from utils.datetime_utils import parse_any_datetime
 
 try:
     from defusedxml import ElementTree as SafeET
@@ -538,7 +538,7 @@ def create_gpx_element(points, name="Image Geo Data"):
         return alt if (alt is not None and math.isfinite(alt)) else None
 
     sorted_items = sorted(
-        [dict(p, datetime=to_local_naive(p.get('datetime')),
+        [dict(p, datetime=parse_any_datetime(p.get('datetime')),
               altitude=_clean_altitude(p.get('altitude'))) for p in points
          if p.get('latitude') is not None
          and p.get('longitude') is not None],

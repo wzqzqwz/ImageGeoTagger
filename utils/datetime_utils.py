@@ -1,8 +1,20 @@
 """日期时间归一化工具
 
-提供 datetime 时区归一化的公共函数，供各模块统一使用，
+提供 datetime 时区归一化与字符串时间解析的公共函数，供各模块统一使用，
 避免多处各自实现相同的 aware→本地 naive 转换导致语义漂移。
 """
+
+from datetime import datetime
+
+# 字符串时间兜底格式（fromisoformat 无法解析时依次尝试）
+_STRING_DATETIME_FORMATS = (
+    '%Y-%m-%d %H:%M:%S',
+    '%Y/%m/%d %H:%M:%S',
+    '%Y:%m:%d %H:%M:%S',
+    '%Y-%m-%d %H:%M:%S.%f',
+    '%Y/%m/%d',
+    '%Y-%m-%d',
+)
 
 
 def to_local_naive(dt):
@@ -29,3 +41,45 @@ def to_local_naive(dt):
             # tzinfo 损坏等极端情况：退回原值，避免因归一化本身抛错
             return dt
     return dt
+
+
+def parse_any_datetime(value):
+    """把 datetime 或常见时间字符串归一为本地无时区 datetime
+
+    用于导出/统计/GPX 等可能收到 dict 数据（字符串时间）的链路：
+      - datetime（含 aware）：经 to_local_naive 转本地 naive 后返回
+      - 字符串：支持 ISO 8601（含 Z / ±HH:MM / 小数秒）与常见日期时间格式，
+        解析成功再转本地 naive
+      - None / 空串 / 无法解析：返回 None
+
+    Args:
+        value: datetime、字符串或 None
+
+    Returns:
+        datetime 或 None：本地无时区 datetime
+    """
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return to_local_naive(value)
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    iso_text = text
+    if iso_text.endswith(('Z', 'z')):
+        iso_text = iso_text[:-1] + '+00:00'
+    parsed = None
+    try:
+        parsed = datetime.fromisoformat(iso_text)
+    except ValueError:
+        for fmt in _STRING_DATETIME_FORMATS:
+            try:
+                parsed = datetime.strptime(text, fmt)
+                break
+            except ValueError:
+                continue
+    if parsed is None:
+        return None
+    return to_local_naive(parsed)

@@ -9,7 +9,7 @@ from collections.abc import Mapping
 from utils.gpx_utils import create_gpx_element, prettify_xml
 from utils.i18n import _
 from utils.media_utils import format_gps_coord
-from utils.datetime_utils import to_local_naive
+from utils.datetime_utils import parse_any_datetime
 
 
 def _get_val(item, key, default=None):
@@ -56,7 +56,7 @@ def export_to_txt(filepath, a_list, b_list, gps_data, stats_text):
             f.write("-" * 30 + "\n")
             for i, point in enumerate(gps_data, 1):
                 f.write(f"{i}. " + _("轨迹点") + "\n")
-                dt = _get_val(point, 'datetime')
+                dt = parse_any_datetime(_get_val(point, 'datetime'))
                 time_str = dt.strftime('%Y-%m-%d %H:%M:%S') if dt else _('未知时间')
                 f.write(_("   时间: ") + time_str + "\n")
                 lat, lon = _get_val(point, 'latitude'), _get_val(point, 'longitude')
@@ -71,7 +71,7 @@ def export_to_txt(filepath, a_list, b_list, gps_data, stats_text):
 
 def _write_file_info_txt(f, i, item):
     filename = _get_val(item, 'filename', '')
-    dt = _get_val(item, 'dt')
+    dt = parse_any_datetime(_get_val(item, 'dt'))
     lat = _get_val(item, 'latitude')
     lon = _get_val(item, 'longitude')
     alt = _get_val(item, 'altitude')
@@ -100,7 +100,7 @@ def export_to_csv(filepath, a_list, b_list):
                         _('经度'), _('高度(米)'), _('文件大小(MB)'), _('是否有位置信息')])
 
         for item in a_list + b_list:
-            dt = _get_val(item, 'dt')
+            dt = parse_any_datetime(_get_val(item, 'dt'))
             lat = _get_val(item, 'latitude')
             lon = _get_val(item, 'longitude')
             alt = _get_val(item, 'altitude')
@@ -198,7 +198,7 @@ def export_to_gpx(filepath, a_list):
     points = []
     for item in a_list:
         points.append({
-            'datetime': _get_val(item, 'dt'),
+            'datetime': parse_any_datetime(_get_val(item, 'dt')),
             'latitude': _get_val(item, 'latitude'),
             'longitude': _get_val(item, 'longitude'),
             'altitude': _get_val(item, 'altitude'),
@@ -238,7 +238,7 @@ def generate_statistics(a_list, b_list, gps_data,
         stats += INDENT + _("轨迹点总数: ") + str(len(gps_data)) + "\n"
         times = []
         for p in gps_data:
-            t = to_local_naive(_get_val(p, 'datetime'))
+            t = parse_any_datetime(_get_val(p, 'datetime'))
             # 排除清空日期后的哨兵值 datetime.min（0001-01-01），
             # 否则时间跨度/时长会显示为 0001 年
             if t is not None and t != datetime.min:
@@ -270,13 +270,9 @@ def generate_statistics(a_list, b_list, gps_data,
             # 不应混入「位置信息分析」的高度范围/平均高度
             if alt is not None:
                 alts.append(alt)
-        dt = _get_val(item, 'dt')
-        if dt:
-            dt = to_local_naive(dt)
-            # 清空拍摄日期后的哨兵值（datetime.min）不计入"有时间信息"，
-            # 避免"最早时间"输出 0001-01-01
-            if dt is not None and dt != datetime.min:
-                with_time.append(dt)
+        dt = parse_any_datetime(_get_val(item, 'dt'))
+        if dt is not None and dt != datetime.min:
+            with_time.append(dt)
         total_size += _get_val(item, 'file_size') or 0
 
     for ext, count in sorted(file_types.items()):
