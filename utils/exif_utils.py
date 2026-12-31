@@ -520,7 +520,13 @@ class _StayOpenWorker:
                         self._timeout_hit = True
                         raise self._timeout_error(timeout)
                     raise _PoolExecutionError(_("ExifTool 常驻进程意外退出"))
-                text = line.decode(enc, errors='replace')
+                # stdout 固定按 UTF-8 解码：ExifTool 的 -j JSON 输出恒为 UTF-8
+                # （与 -L/-charset 无关，且脚本对 STDOUT 执行 binmode 不做代码页
+                # 转换）；Windows 上若按系统 ANSI 代码页（cp936/cp932/cp1252…）
+                # 解码，非 ASCII 值会乱码，且 cp932 等双字节代码页的 trail 字节
+                # 范围包含 0x5C（反斜杠），非 ASCII 值后紧跟 JSON 转义时可能吞掉
+                # 反斜杠导致 JSON 解析失败。stdin 仍按 enc（系统代码页）编码。
+                text = line.decode('utf-8', errors='replace')
                 # 只有独占一行的 {ready} 才是命令结束标记：元数据值里可能
                 # 恰好包含 "{ready}" 子串（如描述/注释），用 in 判断会提前
                 # 截断 JSON 输出并使后续命令读取错位
@@ -874,9 +880,12 @@ def _set_creation_time_windows(path, ts):
     import ctypes
     from ctypes import wintypes
 
-    GENERIC_WRITE = 0x40000000
+    # 仅需写属性权限：GENERIC_WRITE 在只读文件/被占用文件上会被拒绝，
+    # 而 SetFileTime 只需要 FILE_WRITE_ATTRIBUTES；共享删除避免阻塞其它程序
+    FILE_WRITE_ATTRIBUTES = 0x0100
     FILE_SHARE_READ = 0x00000001
     FILE_SHARE_WRITE = 0x00000002
+    FILE_SHARE_DELETE = 0x00000004
     OPEN_EXISTING = 3
     FILE_ATTRIBUTE_NORMAL = 0x00000080
     INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
@@ -900,7 +909,8 @@ def _set_creation_time_windows(path, ts):
     kernel32.CloseHandle.restype = wintypes.BOOL
     kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     handle = kernel32.CreateFileW(
-        os.fspath(path), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        os.fspath(path), FILE_WRITE_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         None, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, None)
     if handle == INVALID_HANDLE_VALUE or handle is None:
         raise ctypes.WinError()
@@ -1367,7 +1377,8 @@ def check_exiftool():
         try:
             r = subprocess.run([exiftool_path, '-ver'],
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                               text=True, timeout=5, startupinfo=si, errors='replace')
+                               text=True, encoding='utf-8', timeout=5,
+                               startupinfo=si, errors='replace')
             if r.returncode == 0:
                 return True, exiftool_path
         except Exception:
@@ -1375,7 +1386,8 @@ def check_exiftool():
     try:
         r = subprocess.run(['exiftool', '-ver'],
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                           text=True, timeout=5, startupinfo=si, errors='replace')
+                           text=True, encoding='utf-8', timeout=5,
+                           startupinfo=si, errors='replace')
         if r.returncode == 0:
             return True, 'exiftool'
     except Exception:
@@ -1436,7 +1448,7 @@ def _run_exiftool_json(targets, timeout=30):
         with _exiftool_semaphore:
             r = subprocess.run([tool_path, *args],
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                               text=True, timeout=timeout,
+                               text=True, encoding='utf-8', timeout=timeout,
                                startupinfo=get_startupinfo(), errors='replace')
         if r.returncode != 0:
             return None
@@ -2557,7 +2569,8 @@ def _execute_exiftool(tool_path, args, file_path, overwrite_in_place=False):
             try:
                 r = subprocess.run([tool_path, *cmd_args],
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                   text=True, timeout=timeout, startupinfo=get_startupinfo(),
+                                   text=True, encoding='utf-8', timeout=timeout,
+                                   startupinfo=get_startupinfo(),
                                    errors='replace')
             except subprocess.TimeoutExpired as e:
                 # 独立进程超时同样给出明确中文提示并交由上层恢复原文件；
@@ -2787,7 +2800,8 @@ def _run_exiftool_sidecar(args, src_file_path, sidecar_path):
             try:
                 r = subprocess.run([tool_path, *cmd_args],
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                   text=True, timeout=60, startupinfo=get_startupinfo(),
+                                   text=True, encoding='utf-8', timeout=60,
+                                   startupinfo=get_startupinfo(),
                                    errors='replace')
             except subprocess.TimeoutExpired as e:
                 raise _make_write_timeout_error(60, sidecar_path) from e
@@ -2801,7 +2815,8 @@ def _run_exiftool_sidecar(args, src_file_path, sidecar_path):
                 r = subprocess.run(
                     [tool_path, '-charset', 'filename=' + charset_name, *cmd_args],
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                    text=True, timeout=60, startupinfo=get_startupinfo(),
+                    text=True, encoding='utf-8', timeout=60,
+                    startupinfo=get_startupinfo(),
                     errors='replace')
             except subprocess.TimeoutExpired as e:
                 raise _make_write_timeout_error(60, sidecar_path) from e

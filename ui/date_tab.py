@@ -55,6 +55,33 @@ def _punct(zh_form, other_form):
 _LINK_UNSUPPORTED_DIRS = set()
 
 
+def _is_same_file(path_a, path_b):
+    """两个路径是否指向同一文件（大小写不敏感文件系统上仅大小写不同即为同一文件）。"""
+    try:
+        return os.path.samefile(path_a, path_b)
+    except OSError:
+        return False
+
+
+def _is_case_only_rename(src, dst):
+    """src → dst 是否「同目录且仅大小写不同」的改名。
+
+    大小写不敏感文件系统（Windows / macOS 默认 APFS/HFS+）上这类改名的目标
+    就是源文件本身，不应按「目标已存在」拒绝；文件系统区分大小写时还需配合
+    _is_same_file 判断，避免误覆盖仅大小写不同的另一个文件。
+    """
+    try:
+        src_abs = os.path.abspath(src)
+        dst_abs = os.path.abspath(dst)
+        return (os.path.normcase(os.path.dirname(src_abs))
+                == os.path.normcase(os.path.dirname(dst_abs))
+                and os.path.basename(src_abs) != os.path.basename(dst_abs)
+                and os.path.basename(src_abs).lower()
+                == os.path.basename(dst_abs).lower())
+    except Exception:
+        return False
+
+
 def _no_clobber_rename(src, dst):
     """原子重命名且不覆盖已存在目标（跨平台）
 
@@ -65,6 +92,9 @@ def _no_clobber_rename(src, dst):
     回退为"预检目标不存在 + os.rename"（存在极窄 TOCTOU 窗口，
     与 Windows 主路径语义一致，可接受）。
     跨分区时 os.link 抛 OSError(EXDEV)，按文件系统不支持硬链接同样回退。
+
+    仅大小写不同的改名（大小写不敏感文件系统上目标即源文件本身）：
+    直接 os.rename 完成改名，不视为「目标已存在」。
 
     源文件不存在时抛 FileNotFoundError（不再静默返回成功）；
     目标已存在时抛 FileExistsError。
@@ -77,6 +107,13 @@ def _no_clobber_rename(src, dst):
         try:
             os.link(src, dst)
         except FileExistsError:
+            # 大小写不敏感文件系统（macOS 默认 APFS/HFS+）上仅改大小写时，
+            # 目标与源是同一文件，os.link 也会报 FileExistsError：改为直接
+            # os.rename 完成改名（不覆盖其它文件）。此处不做 exists 预检：
+            # 批量重命名路径要求不逐文件调用 os.path.exists。
+            if _is_case_only_rename(src, dst) and _is_same_file(src, dst):
+                os.rename(src, dst)
+                return
             raise
         except OSError as e:
             if isinstance(e, FileNotFoundError):
@@ -1036,11 +1073,19 @@ class DateTab:
             return
 
         import re
-        if platform.system() == 'Windows':
+        system = platform.system()
+        if system == 'Windows':
             if not re.match(r'^[^<>:"/\\|?*]+$', new_name):
                 messagebox.showerror(_("错误"), _("文件名包含非法字符"))
                 return
-        elif platform.system() == 'Darwin':
+            # Windows 额外限制：结尾空格/点会被资源管理器静默截断，保留设备名
+            # （CON/PRN/AUX/NUL/COM1-9/LPT1-9，含带扩展名形式如 CON.jpg）无法创建
+            if new_name.endswith((' ', '.')) or re.match(
+                    r'^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\..*)?$',
+                    new_name, re.IGNORECASE):
+                messagebox.showerror(_("错误"), _("文件名包含非法字符"))
+                return
+        elif system == 'Darwin':
             if ':' in new_name or '/' in new_name:
                 messagebox.showerror(_("错误"), _("文件名包含非法字符"))
                 return
@@ -1051,8 +1096,12 @@ class DateTab:
 
         new_path = os.path.join(os.path.dirname(str(file_path)), new_name)
 
-        # 目标文件存在性检查：跨平台防止 os.rename 静默覆盖已有文件
-        if os.path.exists(new_path):
+        # 目标文件存在性检查：跨平台防止 os.rename 静默覆盖已有文件；
+        # 大小写不敏感文件系统（Windows/macOS 默认）上「仅大小写不同」的改名
+        # 目标是源文件本身，不视为冲突
+        if os.path.exists(new_path) and not (
+                _is_case_only_rename(str(file_path), new_path)
+                and _is_same_file(str(file_path), new_path)):
             messagebox.showerror(_("错误"), _("目标文件已存在: ") + new_name)
             return
 

@@ -168,6 +168,8 @@ class TestCleanupFolder:
         assert stats['freed_bytes'] == 100
         assert any('删除失败' in w and '已截断' in w for w in warnings)
 
+    @pytest.mark.skipif(os.name == 'nt',
+                        reason='Windows 创建符号链接需要开发者模式/管理员')
     def test_symlink_never_truncated(self, tmp_path, monkeypatch):
         """符号链接命中残留名字且删除失败时，不得截断到指向的原片"""
         photo = tmp_path / 'real_photo.NEF'

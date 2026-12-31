@@ -287,31 +287,37 @@ def record_backup(backup_path, source_path):
 
 
 def lookup_backup_source(backup_path):
-    """按备份文件查它对应的原片完整路径（查不到返回 None）。"""
+    """按备份文件查它对应的原片完整路径（查不到返回 None）。
+
+    读取时持有进程内 _ledger_lock：与 compact_backup_ledger 的 os.replace
+    互斥，避免 Windows 上读取句柄未关闭导致台账压缩的原子替换失败
+    （Windows 的 open() 默认不共享删除，POSIX 无此限制）。
+    """
     target = os.path.abspath(os.fspath(backup_path))
     base = os.path.basename(target)
     found = None
     try:
         path = ledger_path()
-        if not os.path.isfile(path):
-            return None
-        with open(path, encoding='utf-8') as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    entry = json.loads(line)
-                except Exception:
-                    continue
-                if not isinstance(entry, dict):
-                    continue
-                b = entry.get('backup', '')
-                s = entry.get('source', '')
-                if not b or not s:
-                    continue
-                if b == target or os.path.basename(b) == base:
-                    found = s
+        with _ledger_lock:
+            if not os.path.isfile(path):
+                return None
+            with open(path, encoding='utf-8') as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        entry = json.loads(line)
+                    except Exception:
+                        continue
+                    if not isinstance(entry, dict):
+                        continue
+                    b = entry.get('backup', '')
+                    s = entry.get('source', '')
+                    if not b or not s:
+                        continue
+                    if b == target or os.path.basename(b) == base:
+                        found = s
     except Exception:
         return None
     return found
@@ -374,7 +380,16 @@ def compact_backup_ledger(min_bytes=128 * 1024):
                 with os.fdopen(fd, 'w', encoding='utf-8') as fh:
                     for e in keep:
                         fh.write(json.dumps(e, ensure_ascii=False) + '\n')
-                os.replace(tmp, path)
+                # Windows 上目标台账若正被其它实例/线程读取（open 默认不共享
+                # 删除），os.replace 会短暂抛 PermissionError：重试几次再放弃
+                for attempt in range(3):
+                    try:
+                        os.replace(tmp, path)
+                        break
+                    except PermissionError:
+                        if attempt == 2:
+                            raise
+                        time.sleep(0.05)
             except Exception:
                 try:
                     os.remove(tmp)

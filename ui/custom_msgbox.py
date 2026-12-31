@@ -1,9 +1,23 @@
 """自定义消息框对话框（替代系统 tkinter 消息框）"""
 
-import platform
 import tkinter as tk
 from tkinter import ttk
 from utils.i18n import _
+
+# 对话框图标字符与颜色：三平台统一用 ASCII 字符（'i' '!' 'X' '?'）。
+# 不用 U+2139 / U+26A0 / U+2715（信息/警告/叉号符号）：Windows 默认 Tk 字体
+# （Segoe UI）缺这两个码位的字形且 Tk 不做字体回退，会显示为豆腐块。
+_DIALOG_ICONS = {
+    'info': ('i', '#1565C0'),
+    'warning': ('!', '#E65100'),
+    'error': ('X', '#C62828'),
+    'question': ('?', '#1565C0'),
+}
+
+
+def _dialog_icon(dialog_type):
+    """返回对话框图标字符与颜色（未知类型返回空字符与默认色）"""
+    return _DIALOG_ICONS.get(dialog_type, ('', '#333'))
 
 
 def _parent_usable(parent):
@@ -65,21 +79,7 @@ class _MessageBoxDialog:
             pass
         self.window.protocol("WM_DELETE_WINDOW", self._on_close)
 
-        if platform.system() == "Darwin":
-            icon_map = {
-                'info': ('i', '#1565C0'),
-                'warning': ('!', '#E65100'),
-                'error': ('X', '#C62828'),
-                'question': ('?', '#1565C0'),
-            }
-        else:
-            icon_map = {
-                'info': ('ℹ', '#1565C0'),
-                'warning': ('⚠', '#E65100'),
-                'error': ('✕', '#C62828'),
-                'question': ('?', '#1565C0'),
-            }
-        icon_char, icon_color = icon_map.get(dialog_type, ('', '#333'))
+        icon_char, icon_color = _dialog_icon(dialog_type)
 
         main = ttk.Frame(self.window, padding=16)
         main.pack(fill=tk.BOTH, expand=True)

@@ -71,14 +71,19 @@ def _detect_system_lang():
                         return lang
         except Exception:
             pass
-    # Linux/macOS 兜底：LANG 环境变量（如 zh_CN.UTF-8 → zh）
-    try:
-        env = os.environ.get('LANG', '')
-        code = env.split('.')[0].split('_')[0].lower()
-        if code in _SUPPORTED:
-            return code
-    except Exception:
-        pass
+    # Linux/macOS 兜底：locale 相关环境变量
+    # 优先级参照 POSIX/glibc：LC_ALL > LC_MESSAGES > LANG，另兼容 LANGUAGE 列表
+    # （如 zh_CN.UTF-8 / zh_CN@euro / zh-CN / "zh_CN:en_US"）
+    for var in ('LC_ALL', 'LC_MESSAGES', 'LANG', 'LANGUAGE'):
+        try:
+            env = os.environ.get(var, '')
+        except Exception:
+            env = ''
+        for item in env.split(':'):
+            code = (item.split('.')[0].split('@')[0]
+                    .split('_')[0].split('-')[0].strip().lower())
+            if code in _SUPPORTED:
+                return code
     return 'en'
 
 def _load_saved_lang():

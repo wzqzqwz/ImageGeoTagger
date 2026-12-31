@@ -174,14 +174,12 @@ def _macos_trash(file_paths):
 def _linux_trash(file_paths):
     """Linux 垃圾箱操作
 
-    尝试使用 gio trash（GNOME 环境）或 trash-put（FreeDesktop 标准）。
-    如果都没有找到，则提示安装。
+    优先 gio trash（GNOME/gvfs），失败时回退 trash-put（trash-cli）：
+    gio 在无 gvfs 守护进程、FAT/exFAT U 盘或部分网络挂载上会报
+    「Unable to trash file」而 trash-put 仍可用，只按 which 选一个工具
+    会导致整批失败。两个工具都不可用/都失败才报错，错误取最后一次失败原因。
     """
-    trash_cmd = None
-    for cmd_name in ['gio', 'trash-put']:
-        if shutil.which(cmd_name):
-            trash_cmd = cmd_name
-            break
+    tools = [name for name in ('gio', 'trash-put') if shutil.which(name)]
 
     success_count = 0
     failed = []
@@ -189,27 +187,27 @@ def _linux_trash(file_paths):
         if not os.path.exists(fp):
             failed.append((fp, _("文件不存在")))
             continue
-        try:
-            if trash_cmd == 'gio':
+        if not tools:
+            failed.append((fp, _("未找到垃圾箱工具（需要安装 gio 或 trash-put）")))
+            continue
+        last_err = ''
+        trashed = False
+        for cmd_name in tools:
+            cmd = ['gio', 'trash', fp] if cmd_name == 'gio' else ['trash-put', fp]
+            try:
                 result = subprocess.run(
-                    ['gio', 'trash', fp],
-                    capture_output=True, text=True, timeout=15, errors='replace',
-                    encoding='utf-8'
+                    cmd, capture_output=True, text=True, timeout=15,
+                    errors='replace', encoding='utf-8'
                 )
-            elif trash_cmd == 'trash-put':
-                result = subprocess.run(
-                    ['trash-put', fp],
-                    capture_output=True, text=True, timeout=15, errors='replace',
-                    encoding='utf-8'
-                )
-            else:
-                failed.append((fp, _("未找到垃圾箱工具（需要安装 gio 或 trash-put）")))
+            except Exception as e:
+                last_err = str(e)
                 continue
-
             if result.returncode == 0:
-                success_count += 1
-            else:
-                failed.append((fp, result.stderr.strip() or _("执行失败: ") + trash_cmd))
-        except Exception as e:
-            failed.append((fp, str(e)))
+                trashed = True
+                break
+            last_err = (result.stderr or '').strip() or (_("执行失败: ") + cmd_name)
+        if trashed:
+            success_count += 1
+        else:
+            failed.append((fp, last_err or _("失败")))
     return success_count, failed

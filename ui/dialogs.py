@@ -38,6 +38,26 @@ MAP_SELECTOR_URL_BACKUP = "https://maps.apple.com"
 _COORD_SYSTEMS = ('wgs84', 'gcj02', 'bd09')
 
 
+def _open_url_with_fallback(urls, parent=None):
+    """依次尝试打开候选 URL；全部失败时提示用户
+
+    webbrowser.open 打不开时返回 False 而非抛异常，必须检查返回值，
+    否则首条 URL 打不开时不会尝试备选地址，用户也看不到任何反馈。
+    """
+    for url in urls:
+        try:
+            if webbrowser.open(url):
+                return True
+        except Exception:
+            log_exc()
+    try:
+        messagebox.showwarning(
+            _("警告"), _("无法打开地图链接，请检查默认浏览器设置"), parent=parent)
+    except Exception:
+        log_exc()
+    return False
+
+
 def _format_batch_failure_text(errors, limit=5):
     """组合批量写入失败的可读原因（最多展示 limit 条，其余仅写日志）。"""
     items = list(errors or [])
@@ -1655,11 +1675,10 @@ class EditCoordinatesDialog:
         _open_map_selector_async(self.app, self._open_selected_map)
 
     def _open_selected_map(self, primary_reachable):
-        try:
-            url = MAP_SELECTOR_URL if primary_reachable else MAP_SELECTOR_URL_BACKUP
-            webbrowser.open(url)
-        except Exception:
-            log_exc()
+        urls = [MAP_SELECTOR_URL, MAP_SELECTOR_URL_BACKUP]
+        if not primary_reachable:
+            urls.reverse()
+        _open_url_with_fallback(urls, parent=self.window)
 
 
 class EditShootingDateDialog:
@@ -2412,11 +2431,10 @@ class BatchLocationEditDialog:
         _open_map_selector_async(self.app, self._open_selected_map)
 
     def _open_selected_map(self, primary_reachable):
-        try:
-            url = MAP_SELECTOR_URL if primary_reachable else MAP_SELECTOR_URL_BACKUP
-            webbrowser.open(url)
-        except Exception:
-            log_exc()
+        urls = [MAP_SELECTOR_URL, MAP_SELECTOR_URL_BACKUP]
+        if not primary_reachable:
+            urls.reverse()
+        _open_url_with_fallback(urls, parent=self.window)
 
     def _get_coord_system(self):
         idx = self.coord_system_combo.current()

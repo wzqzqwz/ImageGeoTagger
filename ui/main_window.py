@@ -201,16 +201,21 @@ class MainWindow:
         h = 600
         sw = self.root.winfo_screenwidth()
         sh = self.root.winfo_screenheight()
-        try:
-            import ctypes
-            SM_CYCAPTION = 4
-            SM_CXFRAME = 32
-            SM_CYFRAME = 33
-            user32 = ctypes.windll.user32
-            title_h = user32.GetSystemMetrics(SM_CYCAPTION)
-            border_w = user32.GetSystemMetrics(SM_CXFRAME)
-            border_h = user32.GetSystemMetrics(SM_CYFRAME)
-        except Exception:
+        if platform.system() == "Windows":
+            try:
+                import ctypes
+                SM_CYCAPTION = 4
+                SM_CXFRAME = 32
+                SM_CYFRAME = 33
+                user32 = ctypes.windll.user32
+                title_h = user32.GetSystemMetrics(SM_CYCAPTION)
+                border_w = user32.GetSystemMetrics(SM_CXFRAME)
+                border_h = user32.GetSystemMetrics(SM_CYFRAME)
+            except Exception:
+                title_h, border_w, border_h = 31, 8, 8
+        else:
+            # 非 Windows 无 windll：直接使用默认标题栏/边框估值，
+            # 避免依赖 AttributeError 走异常分支
             title_h, border_w, border_h = 31, 8, 8
         total_w = w + 2 * border_w
         total_h = h + title_h + border_h

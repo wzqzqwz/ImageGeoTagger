@@ -14,7 +14,7 @@ icon_dir = os.path.join(app_dir, 'icons')
 exiftool_dir = os.path.join(app_dir, 'exiftool')
 
 # 从 __init__.py 动态读取版本号，避免发版时遗漏同步 spec 里的版本号
-_app_version = '3.1.44'
+_app_version = '3.1.46'
 try:
     _init_path = os.path.join(app_dir, '__init__.py')
     with open(_init_path, 'r', encoding='utf-8') as _f:
@@ -69,6 +69,19 @@ if not exiftool_datas and os.environ.get('IGT_ALLOW_NO_EXIFTOOL') != '1':
         '放入 ExifTool；如确需构建不含 ExifTool 的版本，请设置环境变量 '
         'IGT_ALLOW_NO_EXIFTOOL=1。')
 
+# macOS 专属的 PyObjC 模块只在 macOS 构建时声明为 hidden imports：
+# 其它平台找不到这些模块会在构建日志里产生 ERROR（PyInstaller 不中止构建，
+# 但容易被误判为构建失败）
+_hiddenimports = [
+    'tkinterdnd2',
+    'exifread',
+    'piexif',
+    'PIL',
+    'PIL._tkinter_finder',
+]
+if _system == 'Darwin':
+    _hiddenimports += ['objc', 'Foundation', 'AppKit']
+
 a = Analysis(
     [entry_point],
     pathex=[app_dir],
@@ -79,16 +92,7 @@ a = Analysis(
         (os.path.join(app_dir, 'icon.ico'), '.'),
         (os.path.join(app_dir, 'icons', 'icon.png'), '.'),
     ] + exiftool_datas,
-    hiddenimports=[
-        'tkinterdnd2',
-        'exifread',
-        'piexif',
-        'PIL',
-        'PIL._tkinter_finder',
-        'objc',
-        'Foundation',
-        'AppKit',
-    ],
+    hiddenimports=_hiddenimports,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

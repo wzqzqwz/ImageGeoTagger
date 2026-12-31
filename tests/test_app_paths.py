@@ -35,9 +35,23 @@ def test_default_falls_back_to_home_when_program_dir_not_writable(
     prog = tmp_path / 'prog'
     prog.mkdir()
     monkeypatch.setattr(app_paths, 'program_dir', lambda: str(prog))
-    monkeypatch.setattr(app_paths.os, 'access', lambda p, m: False)
+    # 可写判定已改为真实写探针（Windows 上 os.access 不校验 ACL）：
+    # 模拟程序目录不可写（探针失败）
+    monkeypatch.setattr(app_paths, '_dir_writable', lambda d: False)
     expected = os.path.join(os.path.expanduser('~'), '.imagegeotagger')
     assert app_paths.app_data_dir() == expected
+
+
+def test_default_uses_program_dir_when_writable_probe_succeeds(
+        monkeypatch, tmp_path):
+    monkeypatch.delenv('IMAGE_TAGGER_DATA_DIR', raising=False)
+    prog = tmp_path / 'prog'
+    prog.mkdir()
+    monkeypatch.setattr(app_paths, 'program_dir', lambda: str(prog))
+    # 即使 os.access 说不可写（Windows 语义相反），只要真实写探针成功就用程序目录
+    monkeypatch.setattr(app_paths.os, 'access', lambda p, m: False)
+    assert app_paths.app_data_dir() == os.path.join(
+        str(prog), '.imagegeotagger')
 
 
 def test_create_failure_does_not_raise(monkeypatch, tmp_path):

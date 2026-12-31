@@ -77,9 +77,17 @@ def main():
         _apply_macos_system_dialog_language()
 
         # 创建支持拖拽的 Tk 根窗口（先隐藏避免闪现）
+        root = None
         if _HAS_DND:
-            root = TkinterDnD.Tk()
-        else:
+            try:
+                root = TkinterDnD.Tk()
+            except Exception:
+                # tkinterdnd2 原生库（tkdnd）在 Tk() 创建期才加载，异常架构或
+                # 打包漏带 tkdnd 时会抛 RuntimeError：降级为普通 Tk（仅无拖放），
+                # 而不是让整个应用启动失败
+                log_exc('tkinterdnd2 原生库加载失败，回退普通 Tk（无拖放）')
+                root = None
+        if root is None:
             root = tk.Tk()
         root.withdraw()
 

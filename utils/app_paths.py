@@ -15,6 +15,7 @@ ImageGeoTagger.app 时就是 .app 所在目录，用户能直接看到；该目�
 import os
 import platform
 import sys
+import tempfile
 
 DATA_DIR_ENV = 'IMAGE_TAGGER_DATA_DIR'
 
@@ -32,6 +33,33 @@ def _home_data_dir():
     return os.path.join(os.path.expanduser('~'), '.imagegeotagger')
 
 
+def _dir_writable(d):
+    """目录（或其父目录可创建该目录）是否可写：真实写探针。
+
+    不能用 os.access(d, os.W_OK) 判断：Windows 上该调用只检查只读属性、
+    不校验 ACL/UAC，对目录几乎恒返回 True（如 Program Files 下的安装目录
+    普通用户不可写却判为可写），导致程序数据目录不回退 ~/.imagegeotagger。
+    这里实际在目标目录（不存在时在其父目录）创建并删除一个探针文件，
+    不留下任何文件，也不提前创建目标目录本身。
+    """
+    try:
+        if os.path.isdir(d):
+            probe_dir = d
+        else:
+            if os.path.exists(d):
+                # 同名普通文件/损坏的符号链接：无法作为目录使用
+                return False
+            probe_dir = os.path.dirname(d)
+            if not probe_dir or not os.path.isdir(probe_dir):
+                return False
+        fd, probe = tempfile.mkstemp(prefix='.igt_probe_', dir=probe_dir)
+        os.close(fd)
+        os.remove(probe)
+        return True
+    except OSError:
+        return False
+
+
 def _default_data_dir():
     """默认数据目录：优先程序所在目录/.imagegeotagger，程序目录不可写时
     回退 ~/.imagegeotagger（保持只读安装场景下日志/偏好仍可用）。"""
@@ -44,12 +72,7 @@ def _default_data_dir():
         return fallback
     candidate = os.path.join(prog, '.imagegeotagger')
     try:
-        if os.path.isdir(candidate):
-            return candidate if os.access(candidate, os.W_OK) else fallback
-        if os.path.exists(candidate):
-            # 同名普通文件/损坏的符号链接：无法作为目录使用，直接回退
-            return fallback
-        if os.path.isdir(prog) and os.access(prog, os.W_OK):
+        if _dir_writable(candidate):
             return candidate
     except Exception:
         return fallback

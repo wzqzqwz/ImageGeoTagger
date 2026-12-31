@@ -12,6 +12,8 @@ import os
 import threading
 import time
 
+import pytest
+
 import ui.date_tab as dt
 import utils.cleanup_utils as cu
 import utils.exif_utils as eu
@@ -179,6 +181,8 @@ def test_batch_rename_moves_existing_sidecar(tmp_path, monkeypatch):
 # R31-3 不支持硬链接的目录只探测一次 os.link
 # ---------------------------------------------------------------------------
 
+@pytest.mark.skipif(os.name == 'nt',
+                    reason='Windows 走 os.rename 分支，不经过 os.link')
 def test_hardlink_unsupported_probed_once_per_dir(tmp_path, monkeypatch):
     calls = []
 

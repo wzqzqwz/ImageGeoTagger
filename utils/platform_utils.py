@@ -14,6 +14,76 @@ from utils.i18n import _
 from utils.logging_utils import log_exc, log_warning
 
 
+_BARE_ESCAPABLE = set(' \t\r\n{}"\\')
+
+
+def _split_tkdnd_tokens(raw):
+    """按 Tcl 列表 / tkdnd 规则把拖放数据切分为原始条目列表
+
+    逐字符词法扫描，支持同一字符串中混合出现多种形式：
+      - `{...}`：花括号包裹条目（可含空格、反斜杠、`%`，支持嵌套花括号）；
+      - `"..."`：双引号包裹条目（支持 `\\"`、`\\\\` 转义）；
+      - 裸条目：以空白分隔，支持 `\\ ` 转义空白；
+        其它反斜杠（如 Windows 路径 `C:\\Users\\a`）按字面保留，
+        避免把路径分隔符当转义符吞掉。
+    """
+    tokens = []
+    n = len(raw)
+    i = 0
+    while i < n:
+        while i < n and raw[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        ch = raw[i]
+        if ch == '{':
+            i += 1
+            depth = 1
+            buf = []
+            while i < n:
+                c = raw[i]
+                if c == '{':
+                    depth += 1
+                    buf.append(c)
+                elif c == '}':
+                    depth -= 1
+                    if depth == 0:
+                        i += 1
+                        break
+                    buf.append(c)
+                else:
+                    buf.append(c)
+                i += 1
+            tokens.append(''.join(buf))
+        elif ch == '"':
+            i += 1
+            buf = []
+            while i < n:
+                c = raw[i]
+                if c == '\\' and i + 1 < n and raw[i + 1] in '"\\':
+                    buf.append(raw[i + 1])
+                    i += 2
+                    continue
+                if c == '"':
+                    i += 1
+                    break
+                buf.append(c)
+                i += 1
+            tokens.append(''.join(buf))
+        else:
+            buf = []
+            while i < n and not raw[i].isspace():
+                c = raw[i]
+                if c == '\\' and i + 1 < n and raw[i + 1] in _BARE_ESCAPABLE:
+                    buf.append(raw[i + 1])
+                    i += 2
+                    continue
+                buf.append(c)
+                i += 1
+            tokens.append(''.join(buf))
+    return tokens
+
+
 def parse_dropped_paths(data):
     """把 Tk 拖放事件数据解析为本地路径列表
 
@@ -21,6 +91,8 @@ def parse_dropped_paths(data):
       - macOS/Windows 常见 `{/路径 含空格}` 或 `C:\\路径` 列表；
       - Linux/xdnd 可能是 `file:///路径%20带空格`（percent 编码）URI，
         或 `{file://localhost/...}` 形式；
+      - 同一字符串可能混合花括号、引号与裸路径（或空格分隔的多个 URI），
+        不能只提取花括号内条目，否则会丢失其余路径；
       - 普通路径含字面 `%` 字符时不能做 percent 解码。
 
     返回解码后的路径字符串列表（保持原顺序），调用方按需判断
@@ -35,11 +107,16 @@ def parse_dropped_paths(data):
     raw = (data or '').strip()
     if not raw:
         return []
-    candidates = re.findall(r'\{([^}]*)\}', raw)
-    if not candidates:
-        candidates = re.findall(r'"([^"]*)"', raw)
-    if not candidates:
-        candidates = [raw.strip().strip('"\'')]
+    lower_raw = raw.lower()
+    if '{' not in raw and '"' not in raw and 'file:' not in lower_raw:
+        # 无包裹符且不含 file: URI：整串视为一个本地路径（含空格/字面 % 原样保留），
+        # 仅当存在换行分隔的多行路径时按行拆分
+        if '\n' in raw:
+            candidates = [line for line in raw.splitlines() if line.strip()]
+        else:
+            candidates = [raw]
+    else:
+        candidates = _split_tkdnd_tokens(raw)
 
     paths = []
     for item in candidates:
@@ -131,6 +208,12 @@ def get_startupinfo():
     return None
 
 
+def _run_returncode(result):
+    """subprocess.run 结果的退出码；测试替身可能返回 None（按成功 0 处理）。"""
+    rc = getattr(result, 'returncode', 0)
+    return 0 if rc is None else rc
+
+
 def open_file_with_system(file_path):
     """使用系统默认程序打开文件
 
@@ -154,16 +237,24 @@ def open_file_with_system(file_path):
             raise Exception(_("无法打开文件") + f": {e}")
     elif system == "Darwin":
         try:
-            subprocess.run(["open", abs_path], check=False, timeout=5)
+            r = subprocess.run(["open", abs_path], check=False, timeout=5)
         except subprocess.TimeoutExpired:
             raise Exception(_("打开文件超时"))
+        # open 失败（无关联程序/文件不存在等）返回非 0：不检查会静默无反应
+        rc = _run_returncode(r)
+        if rc != 0:
+            raise Exception(_("无法打开文件") + f": open ({rc})")
     else:
         try:
-            subprocess.run(["xdg-open", abs_path], check=False, timeout=5)
+            r = subprocess.run(["xdg-open", abs_path], check=False, timeout=5)
         except subprocess.TimeoutExpired:
             raise Exception(_("打开文件超时"))
         except FileNotFoundError:
             raise Exception(_("当前系统不支持自动打开文件（未找到 xdg-open）"))
+        # xdg-open 找不到可用程序/无桌面会话时返回非 0：不检查会静默无反应
+        rc = _run_returncode(r)
+        if rc != 0:
+            raise Exception(_("无法打开文件") + f": xdg-open ({rc})")
 
 
 def show_file_in_explorer(file_path):
@@ -189,16 +280,29 @@ def show_file_in_explorer(file_path):
             # （生成 `explorer /select, "D:\...\Lrc Smart Previews.lrdata\..."`）。
             # 若合并成单个参数（'/select,' + 路径），explorer 会把含空格路径
             # 截断（只取到空格前一段），定位失败并回退到默认位置（文档）。
+            # explorer 成功时退出码也可能为 1，不检查退出码。
             subprocess.run(['explorer', '/select,', abs_path], check=False, timeout=5)
         elif system == "Darwin":
-            subprocess.run(['open', '-R', abs_path], check=False, timeout=5)
+            r = subprocess.run(['open', '-R', abs_path], check=False, timeout=5)
+            rc = _run_returncode(r)
+            if rc != 0:
+                log_warning(
+                    f"在文件管理器中显示失败（open 退出码 {rc}）: "
+                    f"{os.path.basename(abs_path)}")
+                return 'error'
         else:
             directory = os.path.dirname(abs_path)
             try:
-                subprocess.run(['xdg-open', directory], check=False, timeout=5)
+                r = subprocess.run(['xdg-open', directory], check=False, timeout=5)
             except FileNotFoundError:
                 log_warning("未找到文件管理器命令，无法显示文件位置: xdg-open")
                 return 'unavailable'
+            rc = _run_returncode(r)
+            if rc != 0:
+                log_warning(
+                    f"在文件管理器中显示失败（xdg-open 退出码 {rc}）: "
+                    f"{os.path.basename(abs_path)}")
+                return 'error'
     except subprocess.TimeoutExpired:
         # 慢速卷（如 SMB）上 open -R/explorer 可能超时：只记一行 WARNING，
         # 仅写文件名不写完整路径/堆栈，避免污染 ERROR 日志与泄露用户目录
