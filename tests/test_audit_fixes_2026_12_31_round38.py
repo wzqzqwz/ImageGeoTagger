@@ -121,6 +121,7 @@ def _make_tab(mode='change_date', files=None):
     tab._main_task_running = False
     tab.process_btn = _Btn()
     tab.rename_frame = _Frame()
+    tab._chk_skip_existing = _Btn()
     tab.rename_prefix = _Var('')
     tab.rename_suffix = _Var('')
     tab.skip_existing = _Var(False)

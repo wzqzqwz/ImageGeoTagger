@@ -614,11 +614,17 @@ class DateTab:
             if not busy:
                 self.process_btn.config(text=_("开始更改日期"))
             self.rename_frame.pack_forget()
+            # 「跳过已有拍摄日期的文件」只在更改拍摄日期模式生效（按文件名
+            # 覆盖已有 EXIF 日期前先跳过已有日期的文件）；重命名模式由
+            # rename_frame 里的「文件名有日期跳过」控制，此项无作用，隐藏
+            # 以免显示为可操作控件却对流程无影响
+            self._chk_skip_existing.pack(side=tk.LEFT)
             self.date_tree.heading('文件名日期', text=_('文件名日期'))
             self.date_tree.heading('新文件名', text=' ')
         else:
             if not busy:
                 self.process_btn.config(text=_("开始重命名"))
+            self._chk_skip_existing.pack_forget()
             self.rename_frame.pack(side=tk.LEFT, padx=(20, 0))
             self.date_tree.heading('文件名日期', text=' ')
             self.date_tree.heading('新文件名', text=_('新文件名'))
