@@ -413,7 +413,8 @@ class _StayOpenWorker:
     # ---------- 进程生命周期 ----------
     def _start(self):
         self.proc = subprocess.Popen(
-            [self.tool_path, '-stay_open', 'True', '-@', '-'],
+            exiftool_command(self.tool_path,
+                             ['-stay_open', 'True', '-@', '-']),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             bufsize=0, startupinfo=get_startupinfo())
         self._stderr_thread = threading.Thread(
@@ -1362,6 +1363,43 @@ def get_exiftool_path():
     return None
 
 
+def get_bundled_perl(exiftool_path=None):
+    """查找随 ExifTool 一起分发的内置 Perl 解释器
+
+    分发时可在 exiftool/ 下放置 perl/ 运行时（perl/bin/perl 与 perl/lib/...，
+    以 -Duserelocatableinc 构建，@INC 相对可执行文件定位）。存在时以
+    [内置 perl, exiftool 脚本] 启动，彻底摆脱对系统 perl 与脚本 shebang 的
+    依赖。Windows 的 exiftool.exe 自带 Perl，无需此路径。
+    """
+    if platform.system() == 'Windows':
+        return None
+    if exiftool_path is None:
+        exiftool_path = get_exiftool_path()
+    if not exiftool_path:
+        return None
+    try:
+        base = os.path.dirname(os.path.abspath(os.fspath(exiftool_path)))
+    except Exception:
+        return None
+    cand = os.path.join(base, 'perl', 'bin', 'perl')
+    if os.path.isfile(cand) and os.access(cand, os.X_OK):
+        return cand
+    return None
+
+
+def exiftool_command(exiftool_path, args=None):
+    """构造 ExifTool 调用命令列表（含可选内置 Perl 解释器前缀）
+
+    有内置 Perl 时返回 ``[perl, exiftool_path, *args]``，否则返回
+    ``[exiftool_path, *args]``（依赖 exiftool 脚本 shebang 或系统 exe）。
+    """
+    perl = get_bundled_perl(exiftool_path)
+    cmd = [perl, exiftool_path] if perl else [exiftool_path]
+    if args:
+        cmd.extend(args)
+    return cmd
+
+
 def check_exiftool():
     """检查 ExifTool 是否可用
 
@@ -1375,7 +1413,7 @@ def check_exiftool():
     si = get_startupinfo()
     if exiftool_path:
         try:
-            r = subprocess.run([exiftool_path, '-ver'],
+            r = subprocess.run(exiftool_command(exiftool_path, ['-ver']),
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                text=True, encoding='utf-8', timeout=5,
                                startupinfo=si, errors='replace')
@@ -1446,7 +1484,7 @@ def _run_exiftool_json(targets, timeout=30):
             pass
     try:
         with _exiftool_semaphore:
-            r = subprocess.run([tool_path, *args],
+            r = subprocess.run(exiftool_command(tool_path, args),
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                text=True, encoding='utf-8', timeout=timeout,
                                startupinfo=get_startupinfo(), errors='replace')
@@ -2567,7 +2605,7 @@ def _execute_exiftool(tool_path, args, file_path, overwrite_in_place=False):
     def run_independent():
         with _exiftool_semaphore:
             try:
-                r = subprocess.run([tool_path, *cmd_args],
+                r = subprocess.run(exiftool_command(tool_path, cmd_args),
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                    text=True, encoding='utf-8', timeout=timeout,
                                    startupinfo=get_startupinfo(),
@@ -2798,7 +2836,7 @@ def _run_exiftool_sidecar(args, src_file_path, sidecar_path):
     def run_independent():
         with _exiftool_semaphore:
             try:
-                r = subprocess.run([tool_path, *cmd_args],
+                r = subprocess.run(exiftool_command(tool_path, cmd_args),
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                    text=True, encoding='utf-8', timeout=60,
                                    startupinfo=get_startupinfo(),
@@ -2813,7 +2851,9 @@ def _run_exiftool_sidecar(args, src_file_path, sidecar_path):
         with _exiftool_semaphore:
             try:
                 r = subprocess.run(
-                    [tool_path, '-charset', 'filename=' + charset_name, *cmd_args],
+                    exiftool_command(
+                        tool_path,
+                        ['-charset', 'filename=' + charset_name, *cmd_args]),
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                     text=True, encoding='utf-8', timeout=60,
                     startupinfo=get_startupinfo(),

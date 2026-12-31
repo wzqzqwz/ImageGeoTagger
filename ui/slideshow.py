@@ -38,7 +38,7 @@ from config import (
     PIL_UNSUPPORTED_EXTENSIONS,
 )
 from ui import custom_msgbox as messagebox
-from utils.exif_utils import get_exiftool_cached
+from utils.exif_utils import get_exiftool_cached, exiftool_command
 from utils.i18n import _
 from utils.image_decoders import (
     decode_openexr, decode_radiance_hdr, decode_tiff_raw,
@@ -142,7 +142,7 @@ def _decode_via_exiftool_preview(path, max_width, max_height):
     for tag in _PREVIEW_TAG_ORDER:
         try:
             r = subprocess.run(
-                [tool, '-b', f'-{tag}', path],
+                exiftool_command(tool, ['-b', f'-{tag}', path]),
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 timeout=_EXIFTOOL_PREVIEW_TIMEOUT, startupinfo=si)
         except subprocess.TimeoutExpired:

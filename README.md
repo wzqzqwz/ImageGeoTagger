@@ -117,6 +117,9 @@ pyinstaller ImageGeoTagger.spec
 - 打包前必须把 `exiftool/` 目录替换为当前平台对应的 ExifTool（源码仓库不含该目录）：
   - Windows：`exiftool.exe`（连同 `exiftool_files/` 一并放入 `exiftool/`）
   - macOS/Linux：`exiftool` 脚本与 `lib/` 等 perl 库（macOS 可用 `brew install exiftool` 后复制，Linux 同理）
+- 内置 Perl 运行时（可选，推荐打包时放入，使产物完全摆脱对系统 perl 的依赖）：
+  - 在 `exiftool/perl/` 放入可重定位的 Perl（`perl/bin/perl` + `perl/lib/<版本>/...`），可运行 `bash scripts/build_bundled_perl.sh`（默认 Perl 5.44.0，macOS 最低系统 11）自动下载源码、以 `-Duserelocatableinc -Duseshrplib=false` 编译并复制到位
+  - 存在内置 Perl 时程序用 `[内置 perl, exiftool 脚本]` 启动 ExifTool（含 `-stay_open` 常驻进程池与幻灯片内嵌预览读取），不依赖系统 `/usr/bin/perl` 与脚本 shebang；未放置时自动回退系统 perl
 - `ImageGeoTagger.spec` 在未找到 `exiftool/` 时会中止构建并提示（避免静默产出缺少内置 ExifTool 的残缺包）；确需构建不带 ExifTool 的版本时可设置环境变量 `IGT_ALLOW_NO_EXIFTOOL=1`（不推荐：非 JPEG 图像/RAW/视频/音频功能将不可用）
 - spec 已按平台自动选择图标（Windows `.ico` / macOS `.icns` / Linux `.png`）与 UPX 压缩
 
