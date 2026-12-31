@@ -11,6 +11,8 @@
 - ``decode_ljpeg(data)``：Lossless JPEG (SOF3) 单/多分量解码（供 TIFF RAW 使用）。
 
 解码失败统一抛出异常，由调用方继续尝试其它解码引擎。
+所有解码器均按 ``_MAX_DECODE_PIXELS`` 校验声明尺寸、按 ``_MAX_DECOMPRESSED_BYTES``
+限制单块解压输出，并在分配整幅缓冲前校验偏移/数据完整性，不补零伪造像素。
 """
 
 import array
@@ -20,6 +22,41 @@ import sys
 import zlib
 
 from PIL import Image, ImageChops
+
+
+# ---------------------------------------------------------------------------
+# 解码资源上限（防止损坏/截断/构造文件按声明尺寸触发超大内存分配；
+# Pillow 的 MAX_IMAGE_PIXELS 不作用于本模块的纯 Python 解码器）
+# ---------------------------------------------------------------------------
+
+# 单张图像最大像素数（width * height）：约 1 亿像素，覆盖主流中画幅 RAW
+_MAX_DECODE_PIXELS = 100_000_000
+# 单个压缩块解压后的字节上限（防止 Deflate/ZIP 解压炸弹）
+_MAX_DECOMPRESSED_BYTES = 512 * 1024 * 1024
+
+
+def _check_pixel_limit(width, height, what='图像', samples=1):
+    """校验声明尺寸的样本数（width * height * samples）不超过统一预算。
+
+    ``samples`` 为每像素样本数（如 TIFF LinearRaw 的 SamplesPerPixel=3），
+    上限按样本数计（``_MAX_DECODE_PIXELS`` 即单幅最多 1 亿个 16 位样本，
+    array('H') 约 200MB），超限抛出 ValueError。
+    """
+    if width <= 0 or height <= 0:
+        raise ValueError(f'{what}尺寸非法')
+    try:
+        samples = max(1, int(samples))
+    except (TypeError, ValueError):
+        samples = 1
+    total = width * height * samples
+    if total > _MAX_DECODE_PIXELS:
+        if samples > 1:
+            raise ValueError(
+                f'{what}尺寸过大（{width}x{height}x{samples} 样本，'
+                f'上限 {_MAX_DECODE_PIXELS} 样本）')
+        raise ValueError(
+            f'{what}尺寸过大（{width}x{height} 像素，'
+            f'上限 {_MAX_DECODE_PIXELS} 像素）')
 
 
 # ---------------------------------------------------------------------------
@@ -75,12 +112,25 @@ def decode_radiance_hdr(data):
         width = int(parts[3])
     except ValueError:
         raise ValueError('HDR 分辨率非法')
-    if width <= 0 or height <= 0 or width > 65535 or height > 65535:
+    if width > 65535 or height > 65535:
         raise ValueError('HDR 尺寸非法')
+    _check_pixel_limit(width, height, 'HDR ')
 
-    out = bytearray(width * height * 3)
-    out_pos = 0
-    scan = bytearray(width * 4)
+    # 分配整幅输出缓冲前，先按每行最小可能字节数校验剩余数据量，
+    # 避免极小/截断文件按声明尺寸一次性分配数百 MB 内存
+    if 8 <= width <= 0x7fff:
+        # RLE 扫描线理论最小：4 字节行头 + 每通道每 128 像素 2 字节
+        rle_min_row = 4 + 8 * ((width + 127) // 128)
+        min_row = min(width * 4, rle_min_row)
+    else:
+        min_row = width * 4
+    if len(data) - pos < height * min_row:
+        raise ValueError('HDR 像素数据不完整')
+
+    # 按行解码并逐步 extend：只有已成功解析的扫描线才进入输出缓冲，
+    # 畸形/截断文件在首行失败时不会按声明尺寸预分配整幅内存
+    out = bytearray()
+    row_out = bytearray(width * 3)
     for _row in range(height):
         if pos + 4 > len(data):
             raise ValueError('HDR 像素数据不完整')
@@ -93,8 +143,8 @@ def decode_radiance_hdr(data):
             raw = data[pos:pos + need]
             pos += need
             for i in range(0, need, 4):
-                _emit_rgbe(raw, i, out, out_pos + i // 4 * 3)
-            out_pos += width * 3
+                _emit_rgbe(raw, i, row_out, i // 4 * 3)
+            out.extend(row_out)
             continue
         scan_width = (data[pos + 2] << 8) | data[pos + 3]
         if scan_width != width:
@@ -122,8 +172,8 @@ def decode_radiance_hdr(data):
             channels.append(buf)
         for x in range(width):
             _emit_rgbe4(channels[0][x], channels[1][x], channels[2][x],
-                        channels[3][x], out, out_pos)
-            out_pos += 3
+                        channels[3][x], row_out, x * 3)
+        out.extend(row_out)
     return Image.frombytes('RGB', (width, height), bytes(out))
 
 
@@ -217,10 +267,18 @@ def _exr_chunk_data(raw, compression, expected_len):
     if compression == 1:      # RLE
         return _exr_unpredict(_exr_rle_decompress(raw, expected_len))
     if compression == 2 or compression == 3:  # ZIPS / ZIP
+        if expected_len > _MAX_DECOMPRESSED_BYTES:
+            raise ValueError('EXR ZIP 解压数据过大')
         try:
-            decompressed = zlib.decompress(raw)
+            # 限制解压输出长度，避免小体积压缩流解压出数百 MB 数据
+            dobj = zlib.decompressobj()
+            decompressed = dobj.decompress(raw, expected_len + 1)
         except zlib.error as exc:
             raise ValueError(f'EXR ZIP 解压失败: {exc}')
+        if len(decompressed) > expected_len or dobj.unconsumed_tail:
+            raise ValueError('EXR ZIP 解压数据超出预期长度')
+        if len(decompressed) < expected_len:
+            raise ValueError('EXR ZIP 解压数据长度不足')
         return _exr_unpredict(decompressed)
     raise ValueError(f'不支持的 EXR 压缩方式: {compression}')
 
@@ -228,8 +286,8 @@ def _exr_chunk_data(raw, compression, expected_len):
 def decode_openexr(data):
     """解码 OpenEXR（单部分扫描线）为 RGB PIL.Image。
 
-    支持 compression = NONE(0) / ZIPS(2) / ZIP(3)；像素类型 HALF / FLOAT / UINT。
-    RLE / PIZ / PXR24 / B44 / DWAA / DWAB、分块与多部分 EXR 不做支持（由其它引擎兜底）。
+    支持 compression = NONE(0) / RLE(1) / ZIPS(2) / ZIP(3)；像素类型 HALF / FLOAT / UINT。
+    PIZ / PXR24 / B44 / DWAA / DWAB、分块与多部分 EXR 不做支持（由其它引擎兜底）。
     """
     if len(data) < 16 or data[:4] != b'\x76\x2f\x31\x01':
         raise ValueError('不是 OpenEXR 文件')
@@ -288,8 +346,9 @@ def decode_openexr(data):
     xmin, ymin, xmax, ymax = struct.unpack_from('<iiii', attrs['dataWindow'][1], 0)
     width = xmax - xmin + 1
     height = ymax - ymin + 1
-    if width <= 0 or height <= 0 or width > 65535 or height > 65535:
+    if width > 65535 or height > 65535:
         raise ValueError('EXR 尺寸非法')
+    _check_pixel_limit(width, height, 'EXR ')
     compression = attrs.get('compression', ('', b'\x00'))[1][0] if attrs.get('compression') else 0
     if compression == 0 or compression == 1:
         lines_per_chunk = 1
@@ -324,6 +383,36 @@ def decode_openexr(data):
     if table_end > len(data):
         raise ValueError('EXR 扫描线偏移表不完整')
     offsets = struct.unpack_from('<%dQ' % n_chunks, data, pos)
+
+    # 先校验全部扫描线块头（偏移、长度、y 坐标、未压缩块尺寸），
+    # 再分配整幅输出缓冲，避免极小/畸形文件按声明尺寸分配巨量内存
+    for off in offsets:
+        if off + 8 > len(data):
+            raise ValueError('EXR 块偏移非法')
+        y_coord, packed_size = struct.unpack_from('<ii', data, off)
+        if packed_size < 0 or off + 8 + packed_size > len(data):
+            raise ValueError('EXR 块长度非法')
+        y_start = y_coord - ymin
+        if y_start < 0 or y_start >= height:
+            raise ValueError('EXR 扫描线坐标越界')
+        lines_here = min(lines_per_chunk, height - y_start)
+        expected = lines_here * row_bytes
+        if compression == 0 and packed_size != expected:
+            raise ValueError('EXR 未压缩块长度非法')
+        if compression != 0 and packed_size == 0:
+            raise ValueError('EXR 压缩块为空')
+
+    # 分配整幅输出缓冲前先实际解压首个扫描线块并校验其解压长度，
+    # 避免压缩流无效/长度不足的畸形文件仍触发 width*height*3 的大块分配
+    if offsets and compression != 0:
+        off0 = offsets[0]
+        y0, size0 = struct.unpack_from('<ii', data, off0)
+        y_start0 = y0 - ymin
+        lines0 = min(lines_per_chunk, height - y_start0)
+        exp0 = lines0 * row_bytes
+        buf0 = _exr_chunk_data(data[off0 + 8:off0 + 8 + size0], compression, exp0)
+        if len(buf0) < exp0:
+            raise ValueError('EXR 解压数据长度不足')
 
     out = bytearray(width * height * 3)
     for off in offsets:
@@ -549,10 +638,13 @@ def _ljpeg_decode(data):
     scan_comps, predictor, se, pt = scan
     if precision < 2 or precision > 16:
         raise ValueError(f'不支持的 JPEG 精度: {precision}')
-    if width <= 0 or height <= 0 or width > 65535 or height > 65535:
+    if width > 65535 or height > 65535:
         raise ValueError('JPEG 尺寸非法')
+    _check_pixel_limit(width, height, 'JPEG ')
     if len(comps) == 0:
         raise ValueError('JPEG 无分量')
+    if len(comps) > 4:
+        raise ValueError(f'不支持的 JPEG 分量数: {len(comps)}')
     if predictor < 1 or predictor > 7:
         raise ValueError(f'不支持的预测器: {predictor}')
     # 无损 JPEG 不支持分量采样，要求全部为 1x1
@@ -570,10 +662,14 @@ def _ljpeg_decode(data):
     if len(scan_idx) != len(comps):
         raise ValueError('暂不支持非交错/多扫描无损 JPEG')
 
-    planes = [array.array('H', [0]) * (width * height) for _ in comps]
+    npix = width * height
+    # 每个像素每个分量至少消耗 1 bit 霍夫曼码：熵编码数据明显不足时直接拒绝，
+    # 避免按声明尺寸分配 planes 后再解码
+    if (len(data) - entropy_start) * 8 < npix * len(scan_idx):
+        raise ValueError('JPEG 熵编码数据不完整')
+    planes = [array.array('H', [0]) * npix for _ in comps]
     first_pred = 1 << (precision - pt - 1)
     reader = _LjpegBitReader(data, entropy_start)
-    npix = width * height
 
     def decode_diff(lut_sym, lut_len):
         code = reader.peek(16)
@@ -726,7 +822,8 @@ def _collect_tiff_ifds(data, endian, offset, out, seen, depth=0):
         offset = next_off
 
 
-def _packbits_decode(data):
+def _packbits_decode(data, max_len=None):
+    """PackBits 解压；``max_len`` 给定时输出超过该长度立即报错。"""
     out = bytearray()
     i = 0
     n = len(data)
@@ -734,12 +831,20 @@ def _packbits_decode(data):
         c = data[i]
         i += 1
         if c < 128:
-            out.extend(data[i:i + c + 1])
-            i += c + 1
+            run = c + 1
+            if i + run > n:
+                raise ValueError('TIFF PackBits 数据不完整')
+            if max_len is not None and len(out) + run > max_len:
+                raise ValueError('TIFF PackBits 解压数据过大')
+            out.extend(data[i:i + run])
+            i += run
         elif c > 128:
             if i >= n:
-                break
-            out.extend(bytes([data[i]]) * (257 - c))
+                raise ValueError('TIFF PackBits 数据不完整')
+            run = 257 - c
+            if max_len is not None and len(out) + run > max_len:
+                raise ValueError('TIFF PackBits 解压数据过大')
+            out.extend(bytes([data[i]]) * run)
             i += 1
     return bytes(out)
 
@@ -935,8 +1040,12 @@ def decode_tiff_raw(data):
     tags = best
     width = int(_tiff_values(data, endian, tags, 256)[0])
     height = int(_tiff_values(data, endian, tags, 257)[0])
+    if width <= 0 or height <= 0:
+        raise ValueError('TIFF 尺寸非法')
     bps_list = _tiff_values(data, endian, tags, 258, [8]) or [8]
     bits = int(bps_list[0])
+    if bits <= 0 or bits > 32:
+        raise ValueError(f'不支持的 TIFF 位深: {bits}')
     spp = int(_tiff_values(data, endian, tags, 277, [1])[0])
     photo = int(_tiff_values(data, endian, tags, 262, [0])[0])
     compression = int(_tiff_values(data, endian, tags, 259, [1])[0])
@@ -970,18 +1079,35 @@ def decode_tiff_raw(data):
         raise ValueError(f'不支持的 TIFF RAW 压缩方式: {compression}')
     if spp not in (1, 3):
         raise ValueError(f'不支持的 SamplesPerPixel: {spp}')
+    # 像素预算计入 SamplesPerPixel：整幅 samples 缓冲为 width*height*spp 个
+    # 16 位样本（spp=3 时是像素数的 3 倍），必须在分配前按样本数校上限
+    _check_pixel_limit(width, height, 'TIFF ', samples=spp)
 
     strips_off = _tiff_values(data, endian, tags, 273)
     strips_cnt = _tiff_values(data, endian, tags, 279)
     tiles_off = _tiff_values(data, endian, tags, 324)
     tiles_cnt = _tiff_values(data, endian, tags, 325)
     rows_per_strip = int(_tiff_values(data, endian, tags, 278, [height])[0] or height)
+    if rows_per_strip <= 0:
+        rows_per_strip = height
     tile_w = _tiff_values(data, endian, tags, 322, [0])[0]
     tile_h = _tiff_values(data, endian, tags, 323, [0])[0]
     is_tiled = bool(tiles_off and tiles_cnt)
+    tw_eff = int(tile_w or width) or width
+    th_eff = int(tile_h or height) or height
+    if tw_eff <= 0:
+        tw_eff = width
+    if th_eff <= 0:
+        th_eff = height
+    if is_tiled and tw_eff * th_eff > _MAX_DECODE_PIXELS:
+        raise ValueError(f'TIFF 分块尺寸过大（{tw_eff}x{th_eff}）')
+    bytes_per_sample = max(1, (bits + 7) // 8)
 
     def decode_chunk(raw_bytes, expected_samples):
-        """返回 (array('H') 样本, 样本精度)。"""
+        """返回 (array('H') 样本, 样本精度)。
+
+        数据不足或解压/输出超出预期时直接抛错，不再补零凑出整幅图像。
+        """
         if compression in (6, 7):  # Lossless JPEG（CR2 用 6，DNG 用 7）
             info = _ljpeg_decode(raw_bytes)
             planes = info['planes']
@@ -994,33 +1120,81 @@ def decode_tiff_raw(data):
                 for ci, p in enumerate(planes):
                     arr[ci::len(planes)] = p[:cnt]
             if len(arr) < expected_samples:
-                arr.extend(array.array('H', [0]) * (expected_samples - len(arr)))
+                raise ValueError('TIFF Lossless JPEG 像素数据不足')
             return arr[:expected_samples], prec
+        need = expected_samples * bytes_per_sample
         if compression == 1:
             buf = bytes(raw_bytes)
+            if len(buf) < need:
+                raise ValueError('TIFF 未压缩像素数据不足')
         elif compression in (8, 32946):
-            buf = zlib.decompress(raw_bytes)
+            if need > _MAX_DECOMPRESSED_BYTES:
+                raise ValueError('TIFF Deflate 解压数据过大')
+            try:
+                dobj = zlib.decompressobj()
+                buf = dobj.decompress(raw_bytes, need + 1)
+            except zlib.error as exc:
+                raise ValueError(f'TIFF Deflate 解压失败: {exc}')
+            if len(buf) > need or dobj.unconsumed_tail:
+                raise ValueError('TIFF Deflate 解压数据过大')
+            if len(buf) < need:
+                raise ValueError('TIFF Deflate 像素数据不足')
         elif compression == 32773:
-            buf = _packbits_decode(raw_bytes)
+            buf = _packbits_decode(raw_bytes, max_len=need)
+            if len(buf) < need:
+                raise ValueError('TIFF PackBits 像素数据不足')
         else:
             raise ValueError(f'不支持的 TIFF RAW 压缩方式: {compression}')
         arr = _u16_samples(buf, bits, endian)
         if predictor == 2:
             _undo_horizontal_predictor(arr, spp, bits)
         if len(arr) < expected_samples:
-            arr.extend(array.array('H', [0]) * (expected_samples - len(arr)))
+            raise ValueError('TIFF 像素数据不足')
         return arr[:expected_samples], bits
 
-    samples = array.array('H', [0]) * (width * height * spp)
+    # 分配整幅样本缓冲前先校验全部条带/分块的偏移与长度（所有压缩方式），
+    # 未压缩格式另校验数据量足够；畸形/越界文件在分配前即拒绝
+    if is_tiled:
+        for ti, off in enumerate(tiles_off):
+            if ti >= len(tiles_cnt):
+                break
+            cnt = int(tiles_cnt[ti])
+            if off < 0 or cnt < 0 or off + cnt > len(data):
+                raise ValueError('TIFF 分块数据越界')
+            if compression == 1:
+                need_tile = tw_eff * th_eff * spp * bytes_per_sample
+                if cnt < need_tile:
+                    raise ValueError('TIFF 未压缩像素数据不足')
+    elif strips_off:
+        for si, off in enumerate(strips_off):
+            if si >= len(strips_cnt):
+                break
+            y0 = si * rows_per_strip
+            if y0 >= height:
+                break
+            rows_here = min(rows_per_strip, height - y0)
+            cnt = int(strips_cnt[si])
+            if off < 0 or cnt < 0 or off + cnt > len(data):
+                raise ValueError('TIFF 条带数据越界')
+            if compression == 1:
+                need_strip = rows_here * width * spp * bytes_per_sample
+                if cnt < need_strip:
+                    raise ValueError('TIFF 未压缩像素数据不足')
+
+    # 整幅样本缓冲延迟到首个条带/分块成功解码后才分配：
+    # Deflate/PackBits/Lossless JPEG 等压缩数据无效时不会先分配数百 MB
+    samples = None
     precision_used = bits
     if is_tiled:
-        tw = int(tile_w or width)
-        th = int(tile_h or height)
+        tw = tw_eff
+        th = th_eff
         across = (width + tw - 1) // tw
         for ti, off in enumerate(tiles_off):
             if ti >= len(tiles_cnt):
                 break
             top, prec = decode_chunk(data[off:off + tiles_cnt[ti]], tw * th * spp)
+            if samples is None:
+                samples = array.array('H', [0]) * (width * height * spp)
             precision_used = prec
             tx = (ti % across) * tw
             ty = (ti // across) * th
@@ -1044,10 +1218,14 @@ def decode_tiff_raw(data):
             rows_here = min(rows_per_strip, height - y0)
             count = rows_here * width * spp
             top, prec = decode_chunk(data[off:off + strips_cnt[si]], count)
+            if samples is None:
+                samples = array.array('H', [0]) * (width * height * spp)
             precision_used = prec
             dst = y0 * width * spp
             samples[dst:dst + count] = top[:count]
     else:
+        raise ValueError('TIFF RAW 缺少像素数据（无条带/分块）')
+    if samples is None:
         raise ValueError('TIFF RAW 缺少像素数据（无条带/分块）')
 
     if spp == 1:

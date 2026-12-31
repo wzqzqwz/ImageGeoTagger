@@ -2,7 +2,7 @@
 # 把已构建并签名的 dist/ImageGeoTagger.app 打包成 macOS 安装包（.pkg）。
 #
 # 安装包内置完整的 ImageGeoTagger.app（已含 Python 运行时、Tcl/Tk、Pillow、
-# tkinterdnd2、ExifTool 13.33 与内置 Perl 5.44.0 运行时），安装到
+# tkinterdnd2、ExifTool 与内置 Perl 运行时），安装到
 # /Applications/ImageGeoTagger.app，目标电脑无需另外安装任何程序/插件。
 #
 # 用法：bash scripts/build_macos_pkg.sh
@@ -19,21 +19,80 @@ if [ -z "$VERSION" ]; then
     exit 1
 fi
 if [ ! -d "$APP" ]; then
-    echo "未找到 $APP，请先运行 PyInstaller 构建并签名" >&2
+    echo "未找到 ${APP}，请先运行 PyInstaller 构建并签名" >&2
     exit 1
+fi
+
+echo "[1/4] 校验应用包版本、签名与架构..."
+PLIST="$APP/Contents/Info.plist"
+if [ ! -f "$PLIST" ]; then
+    echo "未找到 ${PLIST}，应用包不完整" >&2
+    exit 1
+fi
+PLIST_VERSION="$(/usr/libexec/PlistBuddy \
+    -c 'Print :CFBundleShortVersionString' "$PLIST" 2>/dev/null || true)"
+if [ "$PLIST_VERSION" != "$VERSION" ]; then
+    echo "版本不一致：__init__.py 为 ${VERSION}，Info.plist 为 ${PLIST_VERSION:-<空>}；请重新执行 PyInstaller 构建" >&2
+    exit 1
+fi
+if ! codesign --verify --deep --strict "$APP" >/dev/null 2>&1; then
+    echo "签名校验失败：${APP} 未签名或签名无效，请先执行 codesign --force --deep --sign - \"${APP}\"" >&2
+    exit 1
+fi
+ARCHS_RAW="$(lipo -archs "$APP/Contents/MacOS/ImageGeoTagger" 2>/dev/null || true)"
+if [ -z "$ARCHS_RAW" ]; then
+    echo "无法读取应用可执行文件架构：$APP/Contents/MacOS/ImageGeoTagger" >&2
+    exit 1
+fi
+HOST_ARCHS="$(printf '%s' "$ARCHS_RAW" | tr ' ' ',')"
+APP_BIN="$APP/Contents/MacOS/ImageGeoTagger"
+MIN_OS="$(/usr/libexec/PlistBuddy \
+    -c 'Print :LSMinimumSystemVersion' "$PLIST" 2>/dev/null || true)"
+if [ -z "$MIN_OS" ]; then
+    MIN_OS="11.0"
+fi
+
+# 应用构建完成后再更新 exiftool/ 会让安装包文案与实际内置版本脱节，直接拒绝
+for SRC_FILE in "$PROJECT_ROOT/exiftool/exiftool" "$PROJECT_ROOT/exiftool/perl/bin/perl"; do
+    if [ -f "$SRC_FILE" ] && [ "$SRC_FILE" -nt "$APP_BIN" ]; then
+        echo "内置组件新于应用可执行文件：${SRC_FILE}；请重新执行 PyInstaller 构建后再打包" >&2
+        exit 1
+    fi
+done
+
+# 内置组件版本从实际文件动态读取，避免脚本/欢迎页文案写死版本号
+EXIFTOOL_VER=""
+PERL_VER=""
+if [ -x "$PROJECT_ROOT/exiftool/perl/bin/perl" ] && [ -f "$PROJECT_ROOT/exiftool/exiftool" ]; then
+    EXIFTOOL_VER="$("$PROJECT_ROOT/exiftool/perl/bin/perl" "$PROJECT_ROOT/exiftool/exiftool" -ver 2>/dev/null | head -1 || true)"
+    PERL_VER="$("$PROJECT_ROOT/exiftool/perl/bin/perl" -e 'print $^V' 2>/dev/null | sed 's/^v//' || true)"
+elif [ -f "$PROJECT_ROOT/exiftool/exiftool" ] && command -v perl >/dev/null 2>&1; then
+    EXIFTOOL_VER="$(perl "$PROJECT_ROOT/exiftool/exiftool" -ver 2>/dev/null | head -1 || true)"
+fi
+BUILTIN_PARTS="Python 运行时、Tcl/Tk、Pillow、tkinterdnd2 与 ExifTool"
+if [ -n "$EXIFTOOL_VER" ]; then
+    BUILTIN_PARTS="$BUILTIN_PARTS $EXIFTOOL_VER"
+fi
+if [ -n "$PERL_VER" ]; then
+    BUILTIN_PARTS="${BUILTIN_PARTS}（含内置 Perl ${PERL_VER} 运行时）"
+fi
+if [ "$HOST_ARCHS" = "arm64" ]; then
+    REQUIRE_TEXT="Apple 芯片（arm64）Mac，macOS ${MIN_OS} 及以上"
+else
+    REQUIRE_TEXT="支持架构 ${HOST_ARCHS}，macOS ${MIN_OS} 及以上"
 fi
 
 WORK_DIR="$(mktemp -d /tmp/igt-pkg-build.XXXXXX)"
 cleanup() { rm -rf "$WORK_DIR"; }
 trap cleanup EXIT
 
-echo "[1/3] 准备载荷目录..."
+echo "[2/4] 准备载荷目录..."
 mkdir -p "$WORK_DIR/root"
 # ditto 保留符号链接/权限/xattr 与既有签名
 ditto "$APP" "$WORK_DIR/root/ImageGeoTagger.app"
 find "$WORK_DIR/root" -name '.DS_Store' -delete
 
-echo "[2/3] 生成组件包（安装到 /Applications）..."
+echo "[3/4] 生成组件包（安装到 /Applications）..."
 pkgbuild --root "$WORK_DIR/root" \
     --identifier com.imagegeotagger.app \
     --version "$VERSION" \
@@ -41,7 +100,7 @@ pkgbuild --root "$WORK_DIR/root" \
     --ownership recommended \
     "$WORK_DIR/ImageGeoTagger_component.pkg"
 
-echo "[3/3] 生成带中文欢迎页/完成页的安装包..."
+echo "[4/4] 生成带中文欢迎页/完成页的安装包..."
 mkdir -p "$WORK_DIR/resources"
 cat > "$WORK_DIR/resources/welcome.html" <<EOF
 <!DOCTYPE html>
@@ -49,9 +108,8 @@ cat > "$WORK_DIR/resources/welcome.html" <<EOF
 <body style="font-family: -apple-system, 'PingFang SC', sans-serif; font-size: 13px;">
 <h3>安装 ImageGeoTagger ${VERSION}</h3>
 <p>本安装包会把 <b>ImageGeoTagger.app</b> 安装到「应用程序（/Applications）」文件夹。</p>
-<p>应用已内置 Python 运行时、Tcl/Tk、Pillow、tkinterdnd2、ExifTool 13.33 与
-内置 Perl 5.44.0 运行时，<b>无需另外安装 Python、ExifTool 或 Perl</b>。</p>
-<p>要求：Apple 芯片（arm64）Mac，macOS 11 及以上。</p>
+<p>应用已内置 ${BUILTIN_PARTS}，<b>无需另外安装 Python、ExifTool 或 Perl</b>。</p>
+<p>要求：${REQUIRE_TEXT}。</p>
 <p>说明：本安装包未做 Apple 公证。若首次打开被系统拦截，请右键应用图标选择
 「打开」→「打开」，或到「系统设置 → 隐私与安全性」中点击「仍要打开」。</p>
 </body></html>
@@ -70,7 +128,7 @@ cat > "$WORK_DIR/distribution.xml" <<EOF
 <?xml version="1.0" encoding="utf-8"?>
 <installer-gui-script minSpecVersion="2">
     <title>ImageGeoTagger ${VERSION}</title>
-    <options customize="never" require-scripts="false" hostArchitectures="arm64"/>
+    <options customize="never" require-scripts="false" hostArchitectures="${HOST_ARCHS}"/>
     <domains enable_localSystem="true"/>
     <welcome file="welcome.html" mime-type="text/html"/>
     <conclusion file="conclusion.html" mime-type="text/html"/>

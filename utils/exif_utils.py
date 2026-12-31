@@ -1363,14 +1363,18 @@ def get_exiftool_path():
     return None
 
 
-def get_bundled_perl(exiftool_path=None):
-    """查找随 ExifTool 一起分发的内置 Perl 解释器
+# 内置 Perl 可运行性探测缓存：perl 可执行路径 -> True(可用) / False(已判定失败)
+_bundled_perl_state = {}
+# 瞬时失败（探测超时/启动期 OSError 等）的冷却截止时间：perl 路径 -> monotonic 秒。
+# 冷却期结束且 check_exiftool() 复测成功前，仍回退为直接运行 exiftool，
+# 避免一次偶发慢启动把内置 Perl 永久禁用，也避免在未复测时贸然使用。
+_bundled_perl_retry_at = {}
+# 内置 Perl 瞬时失败后的重试冷却时间（秒）
+_BUNDLED_PERL_RETRY_SECONDS = 30.0
 
-    分发时可在 exiftool/ 下放置 perl/ 运行时（perl/bin/perl 与 perl/lib/...，
-    以 -Duserelocatableinc 构建，@INC 相对可执行文件定位）。存在时以
-    [内置 perl, exiftool 脚本] 启动，彻底摆脱对系统 perl 与脚本 shebang 的
-    依赖。Windows 的 exiftool.exe 自带 Perl，无需此路径。
-    """
+
+def _bundled_perl_candidate(exiftool_path=None):
+    """返回内置 Perl 可执行文件路径（不检查失败/冷却状态）；不存在返回 None。"""
     if platform.system() == 'Windows':
         return None
     if exiftool_path is None:
@@ -1387,10 +1391,45 @@ def get_bundled_perl(exiftool_path=None):
     return None
 
 
+def get_bundled_perl(exiftool_path=None):
+    """查找随 ExifTool 一起分发的内置 Perl 解释器
+
+    分发时可在 exiftool/ 下放置 perl/ 运行时（perl/bin/perl 与 perl/lib/...，
+    以 -Duserelocatableinc 构建，@INC 相对可执行文件定位）。存在时以
+    [内置 perl, exiftool 脚本] 启动，彻底摆脱对系统 perl 与脚本 shebang 的
+    依赖。Windows 的 exiftool.exe 自带 Perl，无需此路径。
+
+    check_exiftool() 已判定某个内置 perl 确定性无法运行时缓存该状态，
+    本函数对该 perl 返回 None；曾瞬时失败（超时/OSError）的 perl 在冷却
+    期内或复测成功前也返回 None，使 exiftool_command() 回退为直接运行
+    exiftool，同时保留 check_exiftool() 冷却后重试第一级的机会。
+    """
+    cand = _bundled_perl_candidate(exiftool_path)
+    if not cand:
+        return None
+    if _bundled_perl_state.get(cand) is False:
+        return None
+    if cand in _bundled_perl_retry_at:
+        # 瞬时失败过：冷却期结束后仍需 check_exiftool() 复测成功才恢复使用
+        return None
+    return cand
+
+
+def _bundled_perl_retry_ready():
+    """是否存在冷却已到期、可由 check_exiftool() 重新探测的内置 Perl。"""
+    if not _bundled_perl_retry_at:
+        return False
+    now = time.monotonic()
+    for deadline in list(_bundled_perl_retry_at.values()):
+        if now >= deadline:
+            return True
+    return False
+
+
 def exiftool_command(exiftool_path, args=None):
     """构造 ExifTool 调用命令列表（含可选内置 Perl 解释器前缀）
 
-    有内置 Perl 时返回 ``[perl, exiftool_path, *args]``，否则返回
+    有内置 Perl 且探测未失败时返回 ``[perl, exiftool_path, *args]``，否则返回
     ``[exiftool_path, *args]``（依赖 exiftool 脚本 shebang 或系统 exe）。
     """
     perl = get_bundled_perl(exiftool_path)
@@ -1400,11 +1439,51 @@ def exiftool_command(exiftool_path, args=None):
     return cmd
 
 
+def _run_exiftool_probe(cmd, si):
+    """运行一次 ``-ver`` 探测命令（超时 5 秒、UTF-8 输出）。"""
+    return subprocess.run(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, encoding='utf-8', timeout=5,
+        startupinfo=si, errors='replace')
+
+
+def _mark_bundled_perl_failed(perl_path, reason, transient=False):
+    """缓存内置 Perl 运行失败状态并记录 warning。
+
+    ``transient=True`` 表示瞬时失败（探测超时、启动期 OSError 等）：只写入
+    冷却截止时间，冷却结束后 check_exiftool() 会重试第一级；``transient=False``
+    （进程返回非 0 等确定性失败）才永久标记为不可用。
+    """
+    if transient:
+        already = perl_path in _bundled_perl_retry_at
+        _bundled_perl_retry_at[perl_path] = (
+            time.monotonic() + _BUNDLED_PERL_RETRY_SECONDS)
+        if not already:
+            log_warning(
+                f"内置 Perl 暂时无法运行（{reason}），"
+                f"{int(_BUNDLED_PERL_RETRY_SECONDS)} 秒后重试；"
+                f"期间回退为直接运行 ExifTool: {perl_path}")
+        return
+    _bundled_perl_retry_at.pop(perl_path, None)
+    if _bundled_perl_state.get(perl_path) is False:
+        return
+    _bundled_perl_state[perl_path] = False
+    log_warning(
+        f"内置 Perl 无法运行（{reason}），回退为直接运行 ExifTool: "
+        f"{perl_path}")
+
+
 def check_exiftool():
     """检查 ExifTool 是否可用
 
-    先检查配置路径中的 ExifTool，再尝试直接在命令行中调用。
-    通过运行 'exiftool -ver' 验证是否可用。
+    按三级顺序探测：
+      1. 内置 Perl + exiftool 脚本（若放置了可重定位 Perl）；
+      2. 直接运行 exiftool 脚本/app（依赖脚本 shebang 与系统 perl）；
+      3. PATH 中的 exiftool 命令。
+    第一级确定性失败（返回非 0）时永久缓存失败状态（记一次 warning），
+    瞬时失败（TimeoutExpired / OSError）只进入冷却期、到期后再次重试；
+    两种情况都立即回退到第二/三级。PATH 中也找不到 exiftool 时静默返回
+    不可用，不再记录无意义的 ERROR 堆栈。
 
     Returns:
         tuple: (是否可用, 工具路径或可执行文件名)
@@ -1412,31 +1491,68 @@ def check_exiftool():
     exiftool_path = get_exiftool_path()
     si = get_startupinfo()
     if exiftool_path:
+        cand = _bundled_perl_candidate(exiftool_path)
+        # 仅当 perl 未被判定确定性失败，且不处于瞬时失败冷却期内才探测
+        can_probe = bool(cand) and _bundled_perl_state.get(cand) is not False
+        if can_probe:
+            retry_at = _bundled_perl_retry_at.get(cand)
+            if retry_at is not None and time.monotonic() < retry_at:
+                can_probe = False
+        if can_probe:
+            try:
+                r = _run_exiftool_probe([cand, exiftool_path, '-ver'], si)
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                _mark_bundled_perl_failed(
+                    cand, f'{type(exc).__name__}: {exc}', transient=True)
+            except Exception as exc:
+                _mark_bundled_perl_failed(
+                    cand, f'{type(exc).__name__}: {exc}')
+            else:
+                if getattr(r, 'returncode', None) == 0:
+                    _bundled_perl_state[cand] = True
+                    _bundled_perl_retry_at.pop(cand, None)
+                    return True, exiftool_path
+                err = getattr(r, 'stderr', '') or ''
+                _mark_bundled_perl_failed(
+                    cand, f'返回码 {getattr(r, "returncode", "?")}: '
+                          f'{str(err).strip()[:120]}')
+        # 第二级：直接运行 exiftool 脚本/app（shebang + 系统 perl）。
+        # 第一级成功时已提前返回，能走到这里说明内置 perl 缺失/失败/冷却中
         try:
-            r = subprocess.run(exiftool_command(exiftool_path, ['-ver']),
-                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                               text=True, encoding='utf-8', timeout=5,
-                               startupinfo=si, errors='replace')
-            if r.returncode == 0:
-                return True, exiftool_path
+            r = _run_exiftool_probe([exiftool_path, '-ver'], si)
+        except (FileNotFoundError, subprocess.TimeoutExpired,
+                OSError) as exc:
+            log_warning(
+                '直接运行 ExifTool 不可用（'
+                f'{type(exc).__name__}: {exc}）')
         except Exception:
             log_exc()
+        else:
+            if getattr(r, 'returncode', None) == 0:
+                return True, exiftool_path
+    # 第三级：PATH 中的 exiftool
     try:
-        r = subprocess.run(['exiftool', '-ver'],
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                           text=True, encoding='utf-8', timeout=5,
-                           startupinfo=si, errors='replace')
-        if r.returncode == 0:
-            return True, 'exiftool'
+        r = _run_exiftool_probe(['exiftool', '-ver'], si)
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        pass
     except Exception:
         log_exc()
+    else:
+        if getattr(r, 'returncode', None) == 0:
+            return True, 'exiftool'
     return False, None
 
 
 def get_exiftool_cached():
-    """获取 ExifTool 路径（带缓存，避免每个文件重复探测子进程）"""
+    """获取 ExifTool 路径（带缓存，避免每个文件重复探测子进程）
+
+    若上次判定不可用只是因为内置 Perl 处于瞬时失败冷却期，则冷却到期后
+    允许重新探测一次，避免一次偶发超时让本会话永久失去 ExifTool。
+    """
     with _exiftool_cache_lock:
-        if _exiftool_cache['available'] is None:
+        if (_exiftool_cache['available'] is None
+                or (_exiftool_cache['available'] is False
+                    and _bundled_perl_retry_ready())):
             _exiftool_cache['available'], _exiftool_cache['path'] = check_exiftool()
         return _exiftool_cache['available'], _exiftool_cache['path']
 

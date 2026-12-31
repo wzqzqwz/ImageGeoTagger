@@ -507,14 +507,20 @@ def test_process_single_file_rename_invalid_name_reports_failed(monkeypatch):
 def test_readme_platform_requirements_updated():
     text = open(os.path.join(ROOT, 'README.md'), encoding='utf-8').read()
     assert 'Windows 8+' in text
+    # 源码运行最低版本与官方 arm64 发布产物最低版本分别声明
     assert 'macOS 10.15+' in text
+    assert 'macOS 11' in text
     assert 'Windows 7+' not in text
 
 
 def test_spec_ls_minimum_system_version_matches_toolchain():
     text = open(os.path.join(ROOT, 'ImageGeoTagger.spec'),
                 encoding='utf-8').read()
-    assert "'LSMinimumSystemVersion': '10.15'" in text
+    # R58-3 起按是否内置 Perl 动态取 11.0/10.15（官方产物内置 Perl → 11.0），
+    # 并可用 IGT_LS_MINIMUM_SYSTEM_VERSION 覆盖
+    assert "'LSMinimumSystemVersion': _ls_min_system" in text
+    assert "'11.0' if _has_bundled_perl else '10.15'" in text
+    assert 'IGT_LS_MINIMUM_SYSTEM_VERSION' in text
 
 
 # ---------------------------------------------------------------------------

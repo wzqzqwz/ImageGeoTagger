@@ -19,6 +19,8 @@
 
 图像解码放在后台线程执行，避免大图/RAW 文件阻塞主界面；
 解码结果经队列回到主线程后再创建 PhotoImage（Tk 图像对象只能在主线程创建）。
+同一时刻只运行一个后台解码任务（快速切图时只保留最新待加载项，旧任务结束后再启动），
+超过 LOAD_TIMEOUT_MS 仍未返回则放弃该任务并按不可显示继续播放。
 """
 
 import io
@@ -29,6 +31,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 import tkinter as tk
 
 from PIL import Image, ImageOps, ImageTk
@@ -54,6 +57,15 @@ UNAVAILABLE_ADVANCE_MS = 1000
 _RESIZE_DEBOUNCE_MS = 250
 # 主线程轮询后台解码结果的间隔（毫秒）
 _POLL_MS = 60
+# 单张图像后台解码的总时间预算（秒）：回退链各阶段（sips/ExifTool 预览/
+# ImageMagick/ffmpeg）共享此截止时间，阶段内的子进程超时按剩余预算收缩，
+# 避免总耗时无界叠加。预算略高于各阶段超时之和（30+2*20+30+30=130s）并
+# 为内置解码/Pillow 留出余量。
+DECODE_TOTAL_BUDGET_S = 150.0
+# 单张图像后台解码的最长等待时间（毫秒）：必须大于 DECODE_TOTAL_BUDGET_S，
+# 只在整条回退链超预算（如无超时参数的纯 Python/C 解码卡死）时兜底跳过，
+# 避免慢但最终可由后续引擎成功显示的 RAW 被提前判为不可显示。
+LOAD_TIMEOUT_MS = 180000
 # 底部提示浮层自动隐藏延时（毫秒）：启动或鼠标移动/按键后短暂显示再隐藏
 HINT_VISIBLE_MS = 3000
 
@@ -81,6 +93,46 @@ _EXTERNAL_DECODE_TIMEOUT = 30
 _EXIFTOOL_PREVIEW_TIMEOUT = 20
 # macOS 系统图像转换工具
 _SIPS_BIN = '/usr/bin/sips'
+
+
+# 当前线程的解码截止时间（monotonic 秒）：由 load_slideshow_image(budget_s=...)
+# 设置，回退链各阶段据此收缩子进程超时；None 表示不限时（保持旧行为）
+_DECODE_DEADLINE = threading.local()
+
+
+def _set_decode_budget(budget_s):
+    """设置当前线程的解码预算并返回旧值（供 finally 恢复）。"""
+    old = getattr(_DECODE_DEADLINE, 'at', None)
+    if budget_s is None:
+        _DECODE_DEADLINE.at = None
+    else:
+        _DECODE_DEADLINE.at = time.monotonic() + float(budget_s)
+    return old
+
+
+def _restore_decode_budget(old):
+    _DECODE_DEADLINE.at = old
+
+
+def _stage_timeout(default_s):
+    """返回阶段子进程超时：有总预算时取 min(默认超时, 剩余预算)。
+
+    预算已耗尽时抛出 TimeoutError，由回退链按该引擎失败继续/结束。
+    """
+    deadline = getattr(_DECODE_DEADLINE, 'at', None)
+    if deadline is None:
+        return default_s
+    remaining = deadline - time.monotonic()
+    if remaining <= 0.05:
+        raise TimeoutError('按顺序播放解码总预算已用完')
+    return min(default_s, remaining)
+
+
+def _ensure_time_budget():
+    """无子进程超时的解码阶段（Pillow/内置解码）进入前检查剩余总预算。"""
+    deadline = getattr(_DECODE_DEADLINE, 'at', None)
+    if deadline is not None and deadline - time.monotonic() <= 0.05:
+        raise TimeoutError('按顺序播放解码总预算已用完')
 
 
 def _resampling_lanczos():
@@ -144,7 +196,7 @@ def _decode_via_exiftool_preview(path, max_width, max_height):
             r = subprocess.run(
                 exiftool_command(tool, ['-b', f'-{tag}', path]),
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                timeout=_EXIFTOOL_PREVIEW_TIMEOUT, startupinfo=si)
+                timeout=_stage_timeout(_EXIFTOOL_PREVIEW_TIMEOUT), startupinfo=si)
         except subprocess.TimeoutExpired:
             raise
         except Exception as exc:
@@ -183,7 +235,7 @@ def _decode_via_sips(path, max_width, max_height):
         r = subprocess.run(
             [sips, '-s', 'format', 'jpeg', path, '--out', out],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            timeout=_EXTERNAL_DECODE_TIMEOUT,
+            timeout=_stage_timeout(_EXTERNAL_DECODE_TIMEOUT),
             startupinfo=get_startupinfo())
         if not os.path.isfile(out):
             err = getattr(r, 'stderr', b'') or b''
@@ -200,6 +252,7 @@ def _decode_builtin_image(path):
     按文件头魔数分发：OpenEXR / Radiance HDR / TIFF 容器 RAW（DNG、CR2、
     未压缩 NEF/ARW 等）。不支持的格式抛出异常，由上层继续尝试其它引擎。
     """
+    _ensure_time_budget()
     ext = os.path.splitext(str(path or ''))[1].lower()
     try:
         size = os.path.getsize(path)
@@ -244,7 +297,7 @@ def _decode_via_imagemagick(path, max_width, max_height):
          f'{max(int(max_width), 1)}x{max(int(max_height), 1)}>',
          '-quality', '92', 'jpg:-'],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        timeout=_EXTERNAL_DECODE_TIMEOUT,
+        timeout=_stage_timeout(_EXTERNAL_DECODE_TIMEOUT),
         startupinfo=get_startupinfo())
     data = getattr(r, 'stdout', b'') or b''
     if len(data) < 16:
@@ -264,7 +317,7 @@ def _decode_via_ffmpeg(path, max_width, max_height):
          '-vf', f'scale={w}:{h}:force_original_aspect_ratio=decrease',
          '-f', 'image2pipe', '-vcodec', 'png', '-'],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        timeout=_EXTERNAL_DECODE_TIMEOUT,
+        timeout=_stage_timeout(_EXTERNAL_DECODE_TIMEOUT),
         startupinfo=get_startupinfo())
     data = getattr(r, 'stdout', b'') or b''
     if len(data) < 16:
@@ -272,7 +325,7 @@ def _decode_via_ffmpeg(path, max_width, max_height):
     return _open_image_bytes(data, max_width, max_height)
 
 
-def load_slideshow_image(path, max_width, max_height):
+def load_slideshow_image(path, max_width, max_height, budget_s=None):
     """解码图像并按显示区等比缩放（放大或缩小铺满显示区），返回 RGB 模式的 PIL.Image。
 
     多级解码：Pillow 直接解码失败后，依次尝试：
@@ -291,10 +344,21 @@ def load_slideshow_image(path, max_width, max_height):
     max_height = max(int(max_height), 1)
     ext = os.path.splitext(str(path or ''))[1].lower()
     is_raw = ext in _RAW_SOURCE_EXTENSIONS
+    old_budget = _set_decode_budget(budget_s)
+    try:
+        return _load_slideshow_image_inner(
+            path, max_width, max_height, ext, is_raw)
+    finally:
+        _restore_decode_budget(old_budget)
+
+
+def _load_slideshow_image_inner(path, max_width, max_height, ext, is_raw):
+    """load_slideshow_image 的实现体（调用方已设置线程解码预算）。"""
     first_error = None
     pillow_img = None
     pillow_is_full = True
     try:
+        _ensure_time_budget()
         pillow_img = _decode_with_pillow(path, max_width, max_height)
         if is_raw and pillow_img is not None:
             # 看原始尺寸（缩放前）：原图本身不小于显示区才算真正的大图
@@ -413,6 +477,13 @@ class SlideshowWindow:
         self._loaded_size = None
         self._photo = None
         self._load_queue = queue.Queue()
+        # 单飞解码状态：同一时刻只运行一个后台解码线程
+        self._active_token = None
+        self._active_started = None
+        self._pending_index = None
+        # 已超时放弃、但线程可能仍在运行（无法强制终止）的 token 集合，
+        # 迟到结果到达时据此静默丢弃并移出集合
+        self._abandoned_tokens = set()
 
         self.window = tk.Toplevel(parent)
         self._base_title = title or _("按顺序播放")
@@ -545,12 +616,26 @@ class SlideshowWindow:
         w, h = self._display_size()
         self._loaded_size = (w, h)
         if is_external_media(path):
-            # 无法在程序内显示：短暂提示后快速切到下一项
+            # 无法在程序内显示：短暂提示后快速切到下一项；
+            # 尚未开始的待加载项一并取消
+            self._pending_index = None
             self._set_display_text(
                 _("无法在程序内显示该文件，请按回车使用系统默认程序打开"))
             self._schedule_next(UNAVAILABLE_ADVANCE_MS)
             return
         self._set_display_text(_("正在加载..."))
+        # 单飞：已有解码在后台运行时只记录最新待加载索引，等旧任务结束
+        # （或看门狗超时放弃）后再启动最新一项，避免连续切图堆积线程/子进程
+        if getattr(self, '_active_token', None) is not None:
+            self._pending_index = idx
+            return
+        self._pending_index = None
+        self._start_load(token, path, w, h)
+
+    def _start_load(self, token, path, w, h):
+        """启动一个后台解码线程（单飞）；记录开始时间供看门狗判断超时。"""
+        self._active_token = token
+        self._active_started = time.monotonic()
         thread = threading.Thread(
             target=self._load_worker, args=(token, path, w, h), daemon=True)
         reg = getattr(self.app, 'register_thread', None)
@@ -561,9 +646,28 @@ class SlideshowWindow:
                 log_exc()
         thread.start()
 
+    def _start_pending_if_idle(self):
+        """当前没有解码线程运行时，启动最新待加载索引对应的解码任务。"""
+        if self._closed:
+            return
+        if getattr(self, '_active_token', None) is not None:
+            return
+        idx = getattr(self, '_pending_index', None)
+        if idx is None:
+            return
+        self._pending_index = None
+        if not (0 <= idx < self.total):
+            return
+        path = self.paths[idx]
+        if is_external_media(path):
+            return
+        w, h = self._loaded_size or self._display_size()
+        self._start_load(self._load_token, path, w, h)
+
     def _load_worker(self, token, path, w, h):
         try:
-            img = load_slideshow_image(path, w, h)
+            img = load_slideshow_image(
+                path, w, h, budget_s=DECODE_TOTAL_BUDGET_S)
             err = None
         except Exception as exc:
             img = None
@@ -573,12 +677,63 @@ class SlideshowWindow:
         except Exception:
             log_exc()
 
+    def _get_abandoned_tokens(self):
+        abandoned = getattr(self, '_abandoned_tokens', None)
+        if abandoned is None:
+            abandoned = set()
+            self._abandoned_tokens = abandoned
+        return abandoned
+
+    def _mark_token_abandoned(self, token):
+        """记录被超时放弃的 token（迟到结果将被丢弃），线程结束后自然收敛。"""
+        abandoned = self._get_abandoned_tokens()
+        if token is not None:
+            abandoned.add(token)
+
+    def _check_load_timeout(self):
+        """解码看门狗：超过 LOAD_TIMEOUT_MS 仍未返回则放弃该任务并继续播放。"""
+        active = getattr(self, '_active_token', None)
+        started = getattr(self, '_active_started', None)
+        if active is None or started is None:
+            return
+        if time.monotonic() - started <= LOAD_TIMEOUT_MS / 1000.0:
+            return
+        self._active_token = None
+        self._active_started = None
+        self._mark_token_abandoned(active)
+        if getattr(self, '_pending_index', None) is not None:
+            # 旧任务卡住但用户已切到新文件：放弃旧任务，立即启动最新一项
+            log_warning(
+                f"按顺序播放解码超时（超过 {LOAD_TIMEOUT_MS // 1000} 秒），"
+                f"放弃已过期的解码任务")
+            self._start_pending_if_idle()
+            return
+        if active != self._load_token:
+            # 当前显示的已不是该任务对应的文件（例如外部媒体）：仅放弃旧任务
+            return
+        # 当前文件解码卡死：让 token 失效（迟到结果被丢弃），按不可显示继续
+        self._load_token += 1
+        log_warning(
+            f"按顺序播放解码超时（超过 {LOAD_TIMEOUT_MS // 1000} 秒），"
+            f"跳过当前文件")
+        self._set_display_text(
+            _("无法在程序内显示该文件，请按回车使用系统默认程序打开"))
+        self._schedule_next(UNAVAILABLE_ADVANCE_MS)
+
     def _poll_loaded(self):
         if self._closed:
             return
         try:
+            abandoned = self._get_abandoned_tokens()
             while True:
                 token, path, img, err = self._load_queue.get_nowait()
+                if token in abandoned:
+                    # 已超时放弃的任务迟到返回：静默丢弃并移出集合
+                    abandoned.discard(token)
+                    continue
+                if getattr(self, '_active_token', None) == token:
+                    self._active_token = None
+                    self._active_started = None
                 if self._closed or token != self._load_token:
                     continue
                 if img is None:
@@ -589,6 +744,8 @@ class SlideshowWindow:
             pass
         except Exception:
             log_exc()
+        self._start_pending_if_idle()
+        self._check_load_timeout()
         try:
             self.window.after(_POLL_MS, self._poll_loaded)
         except Exception:
@@ -781,6 +938,10 @@ class SlideshowWindow:
         if self._closed:
             return
         self._closed = True
+        self._active_token = None
+        self._active_started = None
+        self._pending_index = None
+        self._abandoned_tokens = set()
         self._cancel_timer()
         self._cancel_hint_timer()
         if self._resize_job is not None:

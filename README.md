@@ -12,9 +12,13 @@
 
 ## 系统要求
 
-- Windows 8+（推荐 Windows 10/11）/ macOS 10.15+ / Linux (X11 桌面环境)
-  （打包工具链 PyInstaller 6.x 官方仅支持 Windows 8+ / macOS 10.15+，旧系统请直接运行源码）
-- Python 3.9+
+- Windows 8+（推荐 Windows 10/11）
+- Linux（X11 桌面环境）
+- macOS：
+  - **源码运行**：macOS 10.15+（若需 ExifTool 支持 RAW/视频/音频/非 JPEG 图像，需系统已安装 Perl，或按下方说明放置内置 Perl 运行时）
+  - **官方发布产物**（`ImageGeoTagger_v<版本>_macOS.pkg` / `ImageGeoTagger_v<版本>_macOS.zip`）：Apple 芯片（arm64）Mac，macOS 11 及以上（内置 Perl 二进制最低要求 macOS 11；官方产物为 arm64，Intel Mac 无法运行，请从源码运行或自行在 Intel Mac 上打包）
+  （打包工具链 PyInstaller 6.x 官方支持 Windows 8+ / macOS 10.15+；spec 的 `LSMinimumSystemVersion` 默认按是否放置内置 Perl 取 11.0 / 10.15，可用环境变量 `IGT_LS_MINIMUM_SYSTEM_VERSION` 显式覆盖。官方 arm64 发布产物内置 Perl，最低系统为 11.0）
+- Python 3.9+（源码运行）
 - ExifTool（可选但推荐：RAW、视频、音频以及非 JPEG 图像（PNG/TIFF/WebP/HEIC 等）的元数据读写依赖它；JPEG 的读写不依赖 ExifTool）
 
 ## 下载安装（macOS 安装包）
@@ -23,7 +27,7 @@
 `ImageGeoTagger.app` 安装到「应用程序（/Applications）」文件夹。
 
 - 应用为单文件自包含打包，已内置 Python 运行时、Tcl/Tk、Pillow、tkinterdnd2、
-  ExifTool 13.33 与内置 Perl 5.44.0 运行时，目标电脑**无需另外安装 Python、ExifTool 或 Perl**
+  ExifTool 13.33 与内置 Perl 5.44.0 运行时（以发布包实际内置版本为准），目标电脑**无需另外安装 Python、ExifTool 或 Perl**
 - 要求：Apple 芯片（arm64）Mac，macOS 11 及以上
 - 安装包与应用均未做 Apple 公证：若首次打开被系统拦截，请右键选择「打开」→「打开」，
   或到「系统设置 → 隐私与安全性」点击「仍要打开」
@@ -93,6 +97,8 @@ __main__.py               # 入口
 main.py                   # 主启动
 config.py                 # 配置常量
 models/                   # 数据模型
+  gps_data.py
+  media_file.py
 services/                 # 核心业务逻辑
   date_processor.py
   geo_processor.py
@@ -103,16 +109,28 @@ ui/                       # 图形界面
   date_tab.py
   geo_tab.py
   dialogs.py
+  native_dialog.py
   custom_msgbox.py
   results_window.py
   slideshow.py
+  tk_safe.py
 utils/                    # 工具函数
   exif_utils.py
+  image_decoders.py       # 自研纯 Python 解码器（HDR/EXR/TIFF RAW/LJPEG）
   platform_utils.py
+  app_paths.py
+  cleanup_utils.py
+  coord_utils.py
+  datetime_utils.py
+  io_pool.py
+  logging_utils.py
   i18n.py
   media_utils.py
   gpx_utils.py
   recycle_bin.py
+scripts/                  # 构建脚本（仅 macOS 打包相关）
+  build_macos_pkg.sh      # 生成 macOS .pkg 安装包（pkgbuild + productbuild）
+  build_bundled_perl.sh   # 下载并编译可重定位内置 Perl 运行时到 exiftool/perl/
 locales/                  # 多语言文件
 icons/                    # 图标
 ImageGeoTagger.spec       # PyInstaller 打包配置
@@ -131,8 +149,9 @@ pyinstaller ImageGeoTagger.spec
   - Windows：`exiftool.exe`（连同 `exiftool_files/` 一并放入 `exiftool/`）
   - macOS/Linux：`exiftool` 脚本与 `lib/` 等 perl 库（macOS 可用 `brew install exiftool` 后复制，Linux 同理）
 - 内置 Perl 运行时（可选，推荐打包时放入，使产物完全摆脱对系统 perl 的依赖）：
-  - 在 `exiftool/perl/` 放入可重定位的 Perl（`perl/bin/perl` + `perl/lib/<版本>/...`），可运行 `bash scripts/build_bundled_perl.sh`（默认 Perl 5.44.0，macOS 最低系统 11）自动下载源码、以 `-Duserelocatableinc -Duseshrplib=false` 编译并复制到位
-  - 存在内置 Perl 时程序用 `[内置 perl, exiftool 脚本]` 启动 ExifTool（含 `-stay_open` 常驻进程池与幻灯片内嵌预览读取），不依赖系统 `/usr/bin/perl` 与脚本 shebang；未放置时自动回退系统 perl
+  - 在 `exiftool/perl/` 放入可重定位的 Perl（`perl/bin/perl` + `perl/lib/<版本>/...`），可运行 `bash scripts/build_bundled_perl.sh`（仅支持 macOS，默认 Perl 5.44.0，最低系统 11）自动下载源码、以 `-Duserelocatableinc -Duseshrplib=false` 编译并复制到位；可设置环境变量 `PERL_SHA256=<sha256>` 强制校验源码包，脚本会先在临时目录自检再原子替换 `exiftool/perl/`（失败保留原目录）
+  - 存在内置 Perl 时程序用 `[内置 perl, exiftool 脚本]` 启动 ExifTool（含 `-stay_open` 常驻进程池与幻灯片内嵌预览读取），不依赖系统 `/usr/bin/perl` 与脚本 shebang；未放置或内置 Perl 运行失败时自动回退直接运行 exiftool 脚本（shebang/系统 perl）或 PATH 中的 exiftool
+- macOS 安装包：构建并签名 `dist/ImageGeoTagger.app` 后运行 `bash scripts/build_macos_pkg.sh`，生成 `dist/ImageGeoTagger_v<版本>_macOS.pkg`。脚本会校验 `Info.plist` 版本与 `__init__.py` 一致、执行 `codesign --verify --deep --strict`、拒绝 `exiftool/` 在 `.app` 构建之后又被更新的过期组合、按 `lipo -archs` 推导 `hostArchitectures`、从 `Info.plist` 读取 `LSMinimumSystemVersion` 生成欢迎页最低系统要求，并从实际文件动态读取内置 ExifTool/Perl 版本；官方 macOS 发布产物为 arm64、最低系统 macOS 11.0（`LSMinimumSystemVersion` = 11.0）
 - `ImageGeoTagger.spec` 在未找到 `exiftool/` 时会中止构建并提示（避免静默产出缺少内置 ExifTool 的残缺包）；确需构建不带 ExifTool 的版本时可设置环境变量 `IGT_ALLOW_NO_EXIFTOOL=1`（不推荐：非 JPEG 图像/RAW/视频/音频功能将不可用）
 - spec 已按平台自动选择图标（Windows `.ico` / macOS `.icns` / Linux `.png`）与 UPX 压缩
 

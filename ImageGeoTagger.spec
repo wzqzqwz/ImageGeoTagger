@@ -14,7 +14,7 @@ icon_dir = os.path.join(app_dir, 'icons')
 exiftool_dir = os.path.join(app_dir, 'exiftool')
 
 # 从 __init__.py 动态读取版本号，避免发版时遗漏同步 spec 里的版本号
-_app_version = '3.1.61'
+_app_version = '3.1.62'
 try:
     _init_path = os.path.join(app_dir, '__init__.py')
     with open(_init_path, 'r', encoding='utf-8') as _f:
@@ -43,6 +43,15 @@ else:
             _icon_path = cand
             break
 _upx = shutil.which('upx') is not None
+
+# macOS 最低系统版本：官方发布产物为 arm64 且内置 Perl（minos 11.0），默认 11.0；
+# 自行在旧系统/Intel Mac 上打包且未放入内置 Perl 时默认 10.15（PyInstaller 6 下限），
+# 也可用环境变量 IGT_LS_MINIMUM_SYSTEM_VERSION 显式覆盖（如 10.15 / 11.0）
+_ls_min_system = os.environ.get('IGT_LS_MINIMUM_SYSTEM_VERSION', '').strip()
+if not _ls_min_system:
+    _has_bundled_perl = os.path.isfile(
+        os.path.join(exiftool_dir, 'perl', 'bin', 'perl'))
+    _ls_min_system = '11.0' if _has_bundled_perl else '10.15'
 
 # exiftool 数据（脚本 + perl 库）
 exiftool_datas = []
@@ -142,7 +151,7 @@ if _system == 'Darwin':
             'CFBundleLocalizations': ['zh_CN', 'en', 'fr', 'ru', 'es', 'ar'],
             'CFBundleDevelopmentRegion': 'zh_CN',
             'LSApplicationCategoryType': 'public.app-category.photography',
-            'LSMinimumSystemVersion': '10.15',
+            'LSMinimumSystemVersion': _ls_min_system,
             'NSHighResolutionCapable': True,
         },
     )
