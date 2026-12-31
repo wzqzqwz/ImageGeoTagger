@@ -17,6 +17,19 @@
 - Python 3.9+
 - ExifTool（可选但推荐：RAW、视频、音频以及非 JPEG 图像（PNG/TIFF/WebP/HEIC 等）的元数据读写依赖它；JPEG 的读写不依赖 ExifTool）
 
+## 下载安装（macOS 安装包）
+
+在 GitHub Releases 下载 `ImageGeoTagger_v<版本>_macOS.pkg` 双击安装即可，安装包会把
+`ImageGeoTagger.app` 安装到「应用程序（/Applications）」文件夹。
+
+- 应用为单文件自包含打包，已内置 Python 运行时、Tcl/Tk、Pillow、tkinterdnd2、
+  ExifTool 13.33 与内置 Perl 5.44.0 运行时，目标电脑**无需另外安装 Python、ExifTool 或 Perl**
+- 要求：Apple 芯片（arm64）Mac，macOS 11 及以上
+- 安装包与应用均未做 Apple 公证：若首次打开被系统拦截，请右键选择「打开」→「打开」，
+  或到「系统设置 → 隐私与安全性」点击「仍要打开」
+- 也提供 `ImageGeoTagger_v<版本>_macOS.zip` 绿色版（解压后直接双击 `.app`，效果相同）
+- 重新生成安装包：构建并签名 `dist/ImageGeoTagger.app` 后运行 `bash scripts/build_macos_pkg.sh`
+
 ## 快速开始
 
 ```bash
