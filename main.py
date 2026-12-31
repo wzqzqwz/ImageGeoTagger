@@ -8,6 +8,7 @@ import tkinter as tk
 from ui import custom_msgbox as messagebox
 import os
 import platform
+import traceback
 
 # 拖拽支持库，允许用户拖拽文件夹到窗口中
 try:
@@ -62,6 +63,22 @@ def _apply_macos_system_dialog_language():
         log_exc()
 
 
+def _tk_callback_exception(exc, val, tb):
+    """Tk 回调未捕获异常写入应用日志
+
+    Tk 默认把回调异常 print 到 stderr；打包版隐藏控制台（console=False）时
+    sys.stderr 为 None，异常会被完全吞掉，用户点击后无反应且日志无记录。
+    统一转写进 imagegeotagger.log 便于排查（同时保留 stderr 输出）。
+    """
+    try:
+        from utils.logging_utils import get_logger
+        get_logger().error(
+            'Tk 回调异常 | %s',
+            ''.join(traceback.format_exception(exc, val, tb)).rstrip())
+    except Exception:
+        pass
+
+
 def main():
     """应用程序主入口函数"""
     # 隐藏 Windows 控制台窗口（对于打包后的 exe 程序）
@@ -90,6 +107,8 @@ def main():
         if root is None:
             root = tk.Tk()
         root.withdraw()
+        # 接管 Tk 回调异常（须在创建任何界面/回调之前设置）
+        root.report_callback_exception = _tk_callback_exception
 
         # 尝试设置窗口图标
         # 先尝试 .ico 格式（Windows 原生），再尝试 .png 格式

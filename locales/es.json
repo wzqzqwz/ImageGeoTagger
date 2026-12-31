@@ -585,5 +585,11 @@
   "原文件尚待自动恢复，已跳过": "Archivos originales pendientes de restauración automática; omitidos",
   "选中的文件中有 ": "De los archivos seleccionados, ",
   " 个上次写入失败、原文件尚待自动恢复，已跳过": " no se pudieron escribir la última vez y sus originales están pendientes de restauración automática; omitidos",
-  "类型": "Tipo"
+  "类型": "Tipo",
+  "按顺序播放": "Reproducir en orden",
+  "正在加载...": "Cargando...",
+  "已暂停": "En pausa",
+  "←/→ 切换  空格 暂停/继续  回车 用系统程序打开  Esc 退出": "←/→ Cambiar  Espacio Pausa/Reanudar  Intro Abrir con la aplicación del sistema  Esc Salir",
+  "无法在程序内显示该文件，请按回车使用系统默认程序打开": "No se puede mostrar este archivo en la aplicación. Pulse Intro para abrirlo con la aplicación predeterminada del sistema",
+  "复制到剪贴板失败": "Error al copiar al portapapeles"
 }

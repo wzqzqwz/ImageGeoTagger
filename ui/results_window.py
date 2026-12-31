@@ -18,6 +18,7 @@ from services.export_service import (
     generate_statistics
 )
 from ui.tk_safe import pulse_progress, safe_after
+from ui.slideshow import SlideshowWindow
 from utils.i18n import _
 from utils.logging_utils import log_exc, log_warning
 from utils.exif_utils import format_write_error, has_pending_restore
@@ -392,7 +393,11 @@ class ResultsWindow:
                     # 旧 iid 可能指向另一个文件，删除/编辑会误伤
                     sel_objs = [fi]
                     menu.add_command(label=_("打开"),
-                                     command=lambda: open_file_with_system(fi.path))
+                                     command=lambda p=fi.path: self._open_file_with_system(p))
+                    menu.add_command(
+                        label=_("按顺序播放"),
+                        command=lambda fi=fi: self._play_in_order(
+                            filtered_data, fi))
                     if fi.latitude is not None and fi.longitude is not None:
                         menu.add_command(
                             label=_("在地图中显示位置"),
@@ -428,6 +433,11 @@ class ResultsWindow:
                 sel_objs = self._resolve_items(tree, sel, filtered_data)
                 if not sel_objs:
                     return
+                menu.add_command(
+                    label=_("按顺序播放"),
+                    command=lambda objs=sel_objs: self._play_selected_in_order(
+                        filtered_data, objs))
+                menu.add_separator()
                 menu.add_command(label=_("从序列中删除"),
                                  command=lambda objs=sel_objs: self._remove_items(tree, objs, filtered_data))
                 menu.add_command(label=_("从磁盘中删除"),
@@ -678,6 +688,32 @@ class ResultsWindow:
         finally:
             self.app.release_processing()
 
+    def _play_in_order(self, items, current=None):
+        """从右键选中的文件开始，按结果列表当前显示顺序打开播放窗口。"""
+        entries = []
+        for item in items or ():
+            path = getattr(item, 'path', None)
+            if path:
+                entries.append((str(path), item is current))
+        if not entries:
+            return
+        start = 0
+        for i, (_path, is_current) in enumerate(entries):
+            if is_current:
+                start = i
+                break
+        SlideshowWindow(self.window, [p for p, _c in entries], start,
+                        app=self.app)
+
+    def _play_selected_in_order(self, items, selected):
+        """多选播放：按列表当前显示顺序排列选中的文件（多选顺序可能与点击顺序无关）。"""
+        selected_ids = {id(obj) for obj in (selected or ())}
+        ordered = [obj for obj in (items or ()) if id(obj) in selected_ids]
+        if not ordered:
+            ordered = list(selected or ())
+        if ordered:
+            self._play_in_order(ordered)
+
     def _open_edit_with_map(self, fi, tree, item_id):
         edit = EditCoordinatesDialog(self.app, fi, tree, item_id, self.window, self)
         edit._map_selector()
@@ -687,6 +723,18 @@ class ResultsWindow:
         if show_file_in_explorer(file_path) == 'timeout':
             messagebox.showwarning(
                 _("警告"), _("打开文件超时"), parent=self.window)
+
+    def _open_file_with_system(self, file_path):
+        """右键「打开」：系统打开失败（无关联程序/无桌面会话等）时提示并记日志
+
+        open_file_with_system 失败会抛异常；Tk 回调异常默认只打到 stderr，
+        打包版 console=False 下 stderr 为 None 会被静默吞掉，用户点了没反应。
+        """
+        try:
+            open_file_with_system(file_path)
+        except Exception as e:
+            log_exc()
+            messagebox.showerror(_("错误"), str(e), parent=self.window)
 
     def refresh(self):
         if not self._window_alive():
@@ -979,8 +1027,16 @@ class ResultsWindow:
         # 带 lat/lon 标签输出，避免经度 ≤ 90 时无标签「经度, 纬度」被解析器
         # 按「纬度, 经度」解读造成经纬互换
         text = format_gps_for_clipboard(lat, lon, alt)
-        self.app.root.clipboard_clear()
-        self.app.root.clipboard_append(text)
+        try:
+            self.app.root.clipboard_clear()
+            self.app.root.clipboard_append(text)
+        except tk.TclError:
+            # 窗口销毁竞态 / 无可用剪贴板（如 Linux 无 X 会话）：
+            # 不把异常打穿 Tk 回调（打包版 stderr=None 会静默丢失）
+            log_exc()
+            messagebox.showerror(_("错误"), _("复制到剪贴板失败"),
+                                 parent=self.window)
+            return
         messagebox.showinfo(_("已复制"), _("坐标已复制到剪贴板:\n") + text,
                             parent=self.window)
 

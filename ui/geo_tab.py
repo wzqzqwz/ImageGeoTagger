@@ -23,6 +23,7 @@ from utils.cleanup_utils import schedule_folder_cleanup
 from utils.platform_utils import _thread_is_alive, parse_dropped_paths
 from utils.exif_utils import set_raw_write_sidecar, format_write_error
 from utils.app_paths import app_data_dir
+from ui.tk_safe import register_drop_target
 try:
     from tkinterdnd2 import DND_FILES
 except ImportError:
@@ -213,9 +214,8 @@ class GeoTab:
         self.geo_selected_directory = tk.StringVar()
         self.geo_folder_entry = tk.Entry(folder_frame, textvariable=self.geo_selected_directory)
         self.geo_folder_entry.grid(row=0, column=1, sticky=(tk.W, tk.E), padx=(0, 10))
-        if DND_FILES is not None:
-            self.geo_folder_entry.drop_target_register(DND_FILES)
-            self.geo_folder_entry.dnd_bind('<<Drop>>', self._on_folder_drop)
+        register_drop_target(self.geo_folder_entry, DND_FILES,
+                             self._on_folder_drop)
         self._btn_browse = ttk.Button(folder_frame, text=_("浏览..."),
                    command=self.browse_folder)
         self._btn_browse.grid(row=0, column=2)

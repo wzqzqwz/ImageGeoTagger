@@ -5,6 +5,7 @@ from tkinter import ttk, filedialog
 from ui import custom_msgbox as messagebox
 import os
 import platform
+import re
 import threading
 import time
 import functools
@@ -28,11 +29,12 @@ from utils.io_pool import io_pool, IoPoolShutdownError
 from ui.dialogs import (
     EditShootingDateDialog, CompletionDialog
 )
+from ui.slideshow import SlideshowWindow
 from utils.platform_utils import (
     open_file_with_system, show_file_in_explorer, parse_dropped_paths
 )
 from utils.recycle_bin import send_to_recycle_bin
-from ui.tk_safe import safe_after
+from ui.tk_safe import safe_after, register_drop_target
 from utils.i18n import _, get_language
 from utils.logging_utils import log_exc, log_warning
 from utils.cleanup_utils import schedule_folder_cleanup, is_protected_backup_path
@@ -159,6 +161,38 @@ def _move_raw_sidecar_after_rename(src, dst):
             f"sidecar 随本体重命名移动失败: {src_xmp} -> {dst_xmp} - "
             f"{type(e).__name__}: {e}")
         return format_write_error(e, src_xmp)
+
+
+def _validate_new_filename(name, system=None):
+    """按当前平台规则校验新文件名：合法返回 ''，否则返回提示文案
+
+    单文件手动重命名与批量按日期重命名共用同一套规则：
+      - 任意平台：不能包含路径分隔符（Windows 同时含 '/' 与 '\\'）
+      - Windows：不能含 <>:"|?* 等非法字符，不能以空格/点结尾，不能使用
+        CON/PRN/AUX/NUL/COM1-9/LPT1-9 保留设备名（含带扩展名形式如 CON.jpg）
+      - macOS：不能包含 ':'
+      - Linux/其它：仅不能包含 '/'
+    """
+    if not name:
+        return _("文件名包含非法字符")
+    if name != os.path.basename(name):
+        return _("文件名不能包含路径分隔符")
+    if system is None:
+        system = platform.system()
+    if system == 'Windows':
+        if not re.match(r'^[^<>:"/\\|?*]+$', name):
+            return _("文件名包含非法字符")
+        if name.endswith((' ', '.')) or re.match(
+                r'^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\..*)?$',
+                name, re.IGNORECASE):
+            return _("文件名包含非法字符")
+    elif system == 'Darwin':
+        if ':' in name or '/' in name:
+            return _("文件名包含非法字符")
+    else:
+        if '/' in name:
+            return _("文件名包含非法字符")
+    return ''
 
 
 # 内部 Treeview 列标识符（作为列 ID 使用，用户可见表头经 _() 翻译）
@@ -385,11 +419,9 @@ class DateTab:
         self.folder_entry = tk.Entry(entry_frame, textvariable=self.selected_directory,
                   width=40, font=('', 10))
         self.folder_entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
-        if DND_FILES is not None:
-            entry_frame.drop_target_register(DND_FILES)
-            entry_frame.dnd_bind('<<Drop>>', self._on_folder_drop)
-            self.folder_entry.drop_target_register(DND_FILES)
-            self.folder_entry.dnd_bind('<<Drop>>', self._on_folder_drop)
+        register_drop_target(entry_frame, DND_FILES, self._on_folder_drop)
+        register_drop_target(self.folder_entry, DND_FILES,
+                             self._on_folder_drop)
         self._btn_browse = ttk.Button(entry_frame, text=_("浏览..."),
                    command=self.browse_folder)
         self._btn_browse.pack(side=tk.RIGHT, padx=(5, 0))
@@ -818,7 +850,10 @@ class DateTab:
             file_info = selected_fis[0] if selected_fis else None
             if file_path:
                 menu.add_command(label=_("打开"),
-                                 command=lambda p=file_path: open_file_with_system(p))
+                                 command=lambda p=file_path: self._open_file_with_system(p))
+                menu.add_command(
+                    label=_("按顺序播放"),
+                    command=lambda p=file_path: self._play_in_order(p))
                 if file_info is not None:
                     menu.add_command(
                         label=_("重命名文件"),
@@ -841,6 +876,11 @@ class DateTab:
                     command=lambda p=selected_paths: self._delete_items(
                         sel, selected_paths=p))
         else:
+            menu.add_command(
+                label=_("按顺序播放"),
+                command=lambda p=selected_paths: self._play_in_order(
+                    selected_paths=p))
+            menu.add_separator()
             menu.add_command(label=_("从序列中删除"),
                              command=lambda p=selected_paths: self._remove_items(
                                  sel, selected_paths=p))
@@ -899,11 +939,53 @@ class DateTab:
         self._append_log(_("已从序列中删除 ") + str(count) + _(" 个文件\n"))
         self._pulse_progress()
 
+    def _play_in_order(self, current_path=None, selected_paths=None):
+        """从右键选中的文件开始，按「文件预览」当前显示顺序打开播放窗口。
+
+        selected_paths 不为 None 时（多选右键）：只播放选中的文件，
+        顺序仍按预览树当前显示顺序，从第一个选中文件开始。
+        """
+        paths = []
+        try:
+            children = self.date_tree.get_children()
+        except Exception:
+            children = ()
+        for iid in children:
+            try:
+                values = self.date_tree.item(iid, 'values')
+            except Exception:
+                continue
+            path = _row_path(values)
+            if path:
+                paths.append(str(path))
+        if selected_paths is not None:
+            chosen = set(str(p) for p in selected_paths if p)
+            paths = [p for p in paths if p in chosen]
+        if not paths:
+            return
+        if selected_paths is None and current_path in paths:
+            start = paths.index(current_path)
+        else:
+            start = 0
+        SlideshowWindow(self.app.root, paths, start, app=self.app)
+
     def _show_file_in_explorer(self, file_path):
         """右键「显示文件位置」：慢速卷超时时给出非阻塞提示（日志已降级为 WARNING）"""
         if show_file_in_explorer(file_path) == 'timeout':
             messagebox.showwarning(
                 _("警告"), _("打开文件超时"), parent=self.app.root)
+
+    def _open_file_with_system(self, file_path):
+        """右键「打开」：系统打开失败（无关联程序/无桌面会话等）时提示并记日志
+
+        open_file_with_system 失败会抛异常；Tk 回调异常默认只打到 stderr，
+        打包版 console=False 下 stderr 为 None 会被静默吞掉，用户点了没反应。
+        """
+        try:
+            open_file_with_system(file_path)
+        except Exception as e:
+            log_exc()
+            messagebox.showerror(_("错误"), str(e), parent=self.app.root)
 
     def _delete_items(self, selected_items, selected_paths=None):
         if getattr(self, '_processing', False):
@@ -1074,31 +1156,10 @@ class DateTab:
         if not new_name or new_name == current:
             return
 
-        if new_name != os.path.basename(new_name):
-            messagebox.showerror(_("错误"), _("文件名不能包含路径分隔符"))
+        name_err = _validate_new_filename(new_name)
+        if name_err:
+            messagebox.showerror(_("错误"), name_err)
             return
-
-        import re
-        system = platform.system()
-        if system == 'Windows':
-            if not re.match(r'^[^<>:"/\\|?*]+$', new_name):
-                messagebox.showerror(_("错误"), _("文件名包含非法字符"))
-                return
-            # Windows 额外限制：结尾空格/点会被资源管理器静默截断，保留设备名
-            # （CON/PRN/AUX/NUL/COM1-9/LPT1-9，含带扩展名形式如 CON.jpg）无法创建
-            if new_name.endswith((' ', '.')) or re.match(
-                    r'^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\..*)?$',
-                    new_name, re.IGNORECASE):
-                messagebox.showerror(_("错误"), _("文件名包含非法字符"))
-                return
-        elif system == 'Darwin':
-            if ':' in new_name or '/' in new_name:
-                messagebox.showerror(_("错误"), _("文件名包含非法字符"))
-                return
-        else:
-            if '/' in new_name:
-                messagebox.showerror(_("错误"), _("文件名包含非法字符"))
-                return
 
         new_path = os.path.join(os.path.dirname(str(file_path)), new_name)
 
@@ -1889,7 +1950,10 @@ class DateTab:
         if suffix is None:
             suffix = self.rename_suffix.get()
         base_new_name = f"{prefix}{date_str}{suffix}{ext}"
-        if base_new_name != os.path.basename(base_new_name):
+        # 与单文件手动重命名共用同一套平台命名校验：Windows 非法字符 /
+        # 结尾空格点 / 保留设备名等直接判为不可用，不再等到 rename 失败
+        # 才报通用系统错误
+        if _validate_new_filename(base_new_name):
             return None
 
         if base_new_name == orig_name:
@@ -2296,6 +2360,17 @@ class DateTab:
             if new_name is None:
                 if fi.get('manual_rename'):
                     return {'_new_filename_display': _('已手动重命名')}
+                # 前缀/后缀拼出的目标名不符合当前平台命名规则（如 Windows
+                # 非法字符/保留设备名）：明确报错，不再误报为「与原文件名相同」
+                p = prefix_val if prefix_val is not None else self.rename_prefix.get()
+                s = suffix_val if suffix_val is not None else self.rename_suffix.get()
+                gen_name = (f"{p}{existing.strftime('%Y-%m-%d_%H-%M-%S')}"
+                            f"{s}{os.path.splitext(fp)[1]}")
+                name_err = _validate_new_filename(gen_name)
+                if name_err:
+                    return {'status': FileStatus.FAILED,
+                            'status_detail': name_err,
+                            '_new_filename_display': name_err}
                 return {'status': FileStatus.NO_RENAME_NEEDED,
                         '_new_filename_display': _('与原文件名相同')}
             elif new_name:

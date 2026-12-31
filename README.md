@@ -4,15 +4,16 @@
 
 ## 功能
 
-- **日期处理** - 批量修改/清除照片、视频、音频文件的拍摄日期（EXIF/QuickTime/XMP）；支持从文件名解析日期并自动重命名；文件预览支持按列排序，并新增「类型」列显示文件后缀名、「文件大小」列显示文件大小（B/KB/MB/GB/TB，可按大小数值排序）
-- **GPS 处理（地理位置处理页）** - 仅处理图像文件（JPG/PNG/TIFF/WebP/HEIC/GIF/RAW 等），不扫描也不处理音频、视频文件；为无 GPS 信息的图像批量添加位置信息，支持 GPX 轨迹匹配、手动输入坐标、地图选择
+- **日期处理** - 批量修改/清除照片、视频、音频文件的拍摄日期（EXIF/QuickTime/XMP）；支持从文件名解析日期并自动重命名；文件预览支持按列排序，并新增「类型」列显示文件后缀名、「文件大小」列显示文件大小（B/KB/MB/GB/TB，可按大小数值排序）；右键菜单支持「按顺序播放」（单选从当前文件起、多选按列表顺序播放全部选中文件，←/→ 切换、空格暂停/继续、回车用系统程序打开当前文件、Esc 退出）；播放窗口支持 JPEG/PNG/TIFF/BMP/GIF/WebP/TGA 等常见图像，以及 RAW/HEIC/HEIF/AVIF/HDR/EXR 等格式（RAW 源文件即使被 Pillow 当 TIFF 打开解出 IFD0 小缩略图也不会误用小图，会继续走完整解码链取最大结果）：内置自研纯 Python 解码器（Radiance HDR、OpenEXR 的 NONE/RLE/ZIPS/ZIP 压缩、TIFF 容器 RAW——DNG/CR2/未压缩 NEF、ARW 等，Bayer 去马赛克 / LinearRaw，无压缩 / Lossless JPEG / Deflate / PackBits，无内嵌预览图也能真正解码），并依次以 macOS 系统 sips、ExifTool 内嵌预览图（同时读取 PreviewImage 与 JpgFromRaw，取像素面积最大的全尺寸预览，避免只显示小缩略图）、ImageMagick、ffmpeg（若已安装）兜底；播放窗口以普通窗口打开（不自动全屏占满屏幕，可手动最大化），图像按宽高比等比放大或缩小铺满显示区（小图也会放大显示，不再只缩不放），文件计数与文件名移至窗口标题栏，显示区占满整个窗口内容区、图像水平垂直居中显示，底部快捷键提示以浮层叠加显示（不占用显示区空间，启动或鼠标移动/按键后短暂显示约 3 秒自动隐藏）；视频、音频仍提示后用系统程序打开
+- **GPS 处理（地理位置处理页）** - 仅处理图像文件（JPG/PNG/TIFF/WebP/HEIC/GIF/RAW 等），不扫描也不处理音频、视频文件；为无 GPS 信息的图像批量添加位置信息，支持 GPX 轨迹匹配、手动输入坐标、地图选择；「处理结果详情」列表右键菜单同样支持「按顺序播放」（单选/多选均可）
 - **文件扫描** - 递归扫描文件夹，自动识别支持的媒体格式
 - **拖放支持** - 直接将文件夹拖入路径输入框
 - **导出** - 导出处理结果为 CSV/TXT/GPX/JSON 格式
 
 ## 系统要求
 
-- Windows 7+ / macOS 10.12+ / Linux (X11 桌面环境)
+- Windows 8+（推荐 Windows 10/11）/ macOS 10.15+ / Linux (X11 桌面环境)
+  （打包工具链 PyInstaller 6.x 官方仅支持 Windows 8+ / macOS 10.15+，旧系统请直接运行源码）
 - Python 3.9+
 - ExifTool（可选但推荐：RAW、视频、音频以及非 JPEG 图像（PNG/TIFF/WebP/HEIC 等）的元数据读写依赖它；JPEG 的读写不依赖 ExifTool）
 
@@ -91,6 +92,7 @@ ui/                       # 图形界面
   dialogs.py
   custom_msgbox.py
   results_window.py
+  slideshow.py
 utils/                    # 工具函数
   exif_utils.py
   platform_utils.py

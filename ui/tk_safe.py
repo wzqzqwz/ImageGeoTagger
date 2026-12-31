@@ -8,7 +8,7 @@
 
 import tkinter as tk
 
-from utils.logging_utils import log_exc
+from utils.logging_utils import log_exc, log_warning
 
 
 def safe_after(widget, delay, callback):
@@ -36,6 +36,29 @@ def safe_after(widget, delay, callback):
         return widget.after(delay, _guarded)
     except tk.TclError:
         return None
+
+
+def register_drop_target(widget, dnd_types, callback):
+    """注册 tkdnd 拖放目标（根窗口已加载 tkdnd 扩展时才生效）
+
+    tkinterdnd2 在 import 时给 tk 控件打了 drop_target_register / dnd_bind
+    补丁，但普通 ``tk.Tk()`` 根窗口（main.py 中 tkinterdnd2 原生库加载失败
+    后的回退路径）并未加载 tkdnd 扩展，调用会抛
+    ``TclError: invalid command name "tkdnd::drop_target"`` 导致启动失败。
+    这里统一兜底：dnd_types 为 None 或注册失败时只记日志并返回 False，
+    视为无拖放支持，不让界面构造中断。
+    """
+    if dnd_types is None:
+        return False
+    try:
+        widget.drop_target_register(dnd_types)
+        widget.dnd_bind('<<Drop>>', callback)
+        return True
+    except Exception as exc:
+        log_warning(
+            '拖放注册失败，已跳过拖放支持（根窗口可能未加载 tkdnd）: '
+            f'{type(exc).__name__}: {exc}')
+        return False
 
 
 def pulse_progress(window, bar, label, done_text):
