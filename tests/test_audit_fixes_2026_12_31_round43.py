@@ -356,7 +356,7 @@ def test_results_window_play_in_order_uses_display_order_and_start(monkeypatch):
     captured = []
 
     class _FakeSlideshow:
-        def __init__(self, parent, paths, start_index=0, app=None):
+        def __init__(self, parent, paths, start_index=0, app=None, on_change=None):
             captured.append((parent, list(paths), start_index, app))
 
     monkeypatch.setattr(rw, 'SlideshowWindow', _FakeSlideshow)
@@ -386,7 +386,7 @@ def test_results_window_play_in_order_current_missing_falls_back_to_first(monkey
     captured = []
     monkeypatch.setattr(
         rw, 'SlideshowWindow',
-        lambda parent, paths, start_index=0, app=None: captured.append(
+        lambda parent, paths, start_index=0, app=None, on_change=None: captured.append(
             (paths, start_index)))
     obj = rw.ResultsWindow.__new__(rw.ResultsWindow)
     obj.window = None
@@ -437,7 +437,7 @@ def test_date_tab_context_menu_play_in_order(monkeypatch):
     captured = []
 
     class _FakeSlideshow:
-        def __init__(self, parent, paths, start_index=0, app=None):
+        def __init__(self, parent, paths, start_index=0, app=None, on_change=None):
             captured.append((parent, list(paths), start_index, app))
 
     class _FakeMenu:

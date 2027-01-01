@@ -67,7 +67,7 @@ def _setup_date_tab(monkeypatch, paths, selected_ids, captured):
     _FakeMenu.instances = []
 
     class _FakeSlideshow:
-        def __init__(self, parent, paths, start_index=0, app=None):
+        def __init__(self, parent, paths, start_index=0, app=None, on_change=None):
             captured.append((parent, list(paths), start_index, app))
 
     monkeypatch.setattr(dt.tk, 'Menu', _FakeMenu)
@@ -143,7 +143,7 @@ def test_results_window_play_selected_in_order_uses_display_order(monkeypatch):
     captured = []
 
     class _FakeSlideshow:
-        def __init__(self, parent, paths, start_index=0, app=None):
+        def __init__(self, parent, paths, start_index=0, app=None, on_change=None):
             captured.append((parent, list(paths), start_index, app))
 
     monkeypatch.setattr(rw, 'SlideshowWindow', _FakeSlideshow)
@@ -162,7 +162,7 @@ def test_results_window_play_selected_in_order_falls_back_when_not_in_list(monke
     captured = []
     monkeypatch.setattr(
         rw, 'SlideshowWindow',
-        lambda parent, paths, start_index=0, app=None: captured.append(paths))
+        lambda parent, paths, start_index=0, app=None, on_change=None: captured.append(paths))
     obj = rw.ResultsWindow.__new__(rw.ResultsWindow)
     obj.window = None
     obj.app = None

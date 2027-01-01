@@ -1477,6 +1477,7 @@ def get_exiftool_path():
     Returns:
         str or None: ExifTool 的完整路径，未找到返回 None
     """
+    import sys
     system = platform.system()
 
     if system == "Windows":
@@ -1491,10 +1492,16 @@ def get_exiftool_path():
         sysdirs += UNIX_EXIFTOOL_PATHS
 
     app_dir = get_app_dir()
-    project_root = os.path.dirname(app_dir)
-    bundled_dir = os.path.join(app_dir, 'exiftool')
-    bundled_dir_root = os.path.join(project_root, 'exiftool')
-    sysdirs = [bundled_dir, bundled_dir_root, app_dir, project_root] + sysdirs
+    if getattr(sys, 'frozen', False):
+        # PyInstaller 冻结布局：onefile 的 app_dir 为 _MEIPASS 临时解包目录，
+        # 其父目录并非程序目录（Linux 上常为 /tmp 或用户临时目录）——不能把
+        # 父目录及其 exiftool 子目录当作内置工具位置搜索，避免误用无关文件。
+        sysdirs = [os.path.join(app_dir, 'exiftool'), app_dir] + sysdirs
+    else:
+        project_root = os.path.dirname(app_dir)
+        bundled_dir = os.path.join(app_dir, 'exiftool')
+        bundled_dir_root = os.path.join(project_root, 'exiftool')
+        sysdirs = [bundled_dir, bundled_dir_root, app_dir, project_root] + sysdirs
 
     for path in sysdirs:
         for n in names:

@@ -475,7 +475,8 @@ def is_external_media(path):
 class SlideshowWindow:
     """按顺序播放窗口（非模态）。"""
 
-    def __init__(self, parent, paths, start_index=0, title=None, app=None):
+    def __init__(self, parent, paths, start_index=0, title=None, app=None,
+                 on_change=None):
         paths = [str(p) for p in (paths or []) if p]
         if not paths:
             raise ValueError('SlideshowWindow requires at least one path')
@@ -488,6 +489,9 @@ class SlideshowWindow:
             start_index = 0
         self.index = max(0, min(start_index, self.total - 1))
         self.app = app
+        # 切换文件时的外部通知回调 on_change(index, path)：
+        # 供「处理结果详情」/「日期处理」预览列表同步选中当前播放项
+        self._on_change = on_change
         self.playing = True
         self._closed = False
         self._job = None
@@ -650,6 +654,7 @@ class SlideshowWindow:
             self.window.title(f'{base} - {info}' if base else info)
         except Exception:
             pass
+        self._notify_index_change(idx, path)
         w, h = self._display_size()
         self._loaded_size = (w, h)
         # 预读取结果/在途任务只对当前要显示的项有意义：索引、路径或显示区
@@ -699,6 +704,24 @@ class SlideshowWindow:
             return
         self._pending_index = None
         self._start_load(token, path, w, h)
+
+    def _notify_index_change(self, idx, path):
+        """通知外部当前播放项变化；回调异常只记日志，不影响播放。
+
+        同一项重复显示（如窗口缩放触发的重新加载）不重复通知，
+        避免把结果列表/预览中用户手动选中的其它项拉回当前播放项。
+        """
+        key = (idx, path)
+        if getattr(self, '_notified_change', None) == key:
+            return
+        self._notified_change = key
+        cb = getattr(self, '_on_change', None)
+        if cb is None:
+            return
+        try:
+            cb(idx, path)
+        except Exception:
+            log_exc()
 
     def _start_load(self, token, path, w, h):
         """启动一个后台解码线程（单飞）；记录开始时间供看门狗判断超时。"""

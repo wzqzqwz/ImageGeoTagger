@@ -698,6 +698,46 @@ class ResultsWindow:
         finally:
             self.app.release_processing()
 
+    def _on_slideshow_change(self, _index, path):
+        """按顺序播放切换文件时，在结果列表对应行同步选中并滚动可见。"""
+        path = str(path or '')
+        if not path:
+            return
+        trees = getattr(self, '_tab_trees', None)
+        if not isinstance(trees, dict):
+            return
+        for tab_type in ('with_location', 'without_location'):
+            tree = trees.get(tab_type)
+            if tree is None:
+                continue
+            exists = getattr(tree, 'winfo_exists', None)
+            if callable(exists):
+                try:
+                    if not exists():
+                        continue
+                except Exception:
+                    continue
+            row_objects = getattr(tree, '_row_objects', None) or ()
+            try:
+                children = tree.get_children()
+            except Exception:
+                continue
+            target = None
+            for i, obj in enumerate(row_objects):
+                if str(getattr(obj, 'path', '')) == path:
+                    if i < len(children):
+                        target = children[i]
+                    break
+            if target is None:
+                continue
+            try:
+                tree.selection_set(target)
+                tree.see(target)
+                tree.focus(target)
+            except Exception:
+                log_exc()
+            return
+
     def _play_in_order(self, items, current=None):
         """从右键选中的文件开始，按结果列表当前显示顺序打开播放窗口。"""
         entries = []
@@ -713,7 +753,7 @@ class ResultsWindow:
                 start = i
                 break
         SlideshowWindow(self.window, [p for p, _c in entries], start,
-                        app=self.app)
+                        app=self.app, on_change=self._on_slideshow_change)
 
     def _play_selected_in_order(self, items, selected):
         """多选播放：按列表当前显示顺序排列选中的文件（多选顺序可能与点击顺序无关）。"""

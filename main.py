@@ -121,10 +121,64 @@ def _macos_source_exec_argv(wrapper_python, script, argv):
     return [wrapper_python] + flags + [script] + list(argv[1:])
 
 
+def _pid_is_alive_windows(pid):
+    """Windows 进程存活检测：调用 WinAPI 查询，绝不使用 os.kill。
+
+    Windows 的 os.kill(pid, 0) 等价于 TerminateProcess（会结束目标进程），
+    不能用于探活。这里用 OpenProcess + WaitForSingleObject 判断进程是否仍
+    在运行；打不开句柄且错误为 ERROR_ACCESS_DENIED 时按存活处理（与 POSIX
+    PermissionError 语义一致），其余异常保守返回 False。
+    """
+    try:
+        import ctypes
+        from ctypes import wintypes
+        kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    except Exception:
+        return False
+    try:
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        SYNCHRONIZE = 0x00100000
+        WAIT_TIMEOUT = 0x00000102
+        STILL_ACTIVE = 259
+        ERROR_ACCESS_DENIED = 5
+        kernel32.OpenProcess.argtypes = [
+            wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.WaitForSingleObject.argtypes = [
+            wintypes.HANDLE, wintypes.DWORD]
+        kernel32.WaitForSingleObject.restype = wintypes.DWORD
+        kernel32.GetExitCodeProcess.argtypes = [
+            wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        handle = kernel32.OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, False, int(pid))
+        if not handle:
+            return ctypes.get_last_error() == ERROR_ACCESS_DENIED
+        try:
+            res = kernel32.WaitForSingleObject(handle, 0)
+            if res == WAIT_TIMEOUT:
+                return True
+            if res == 0:
+                return False
+            code = wintypes.DWORD(0)
+            if kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return code.value == STILL_ACTIVE
+            return True
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        return False
+
+
 def _pid_is_alive(pid):
     """判断本机进程是否存在（PermissionError 视为存在：进程在但无权发信号）"""
     if not isinstance(pid, int) or pid <= 0:
         return False
+    if os.name == 'nt':
+        return _pid_is_alive_windows(pid)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:

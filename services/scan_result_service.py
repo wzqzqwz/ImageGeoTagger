@@ -34,6 +34,7 @@ GPX 轨迹点）保存为扫描结果文件（扩展名 .igtscan，JSON 内容�
 
 import json
 import math
+import ntpath
 import os
 import re
 import tempfile
@@ -571,6 +572,61 @@ def _listing_has(listing_cache, directory, filename):
     return False, None
 
 
+_WIN_STYLE_PATH_RE = re.compile(r'^(?:[A-Za-z]:[\\/]|\\\\)')
+
+
+def _is_windows_style_path(path):
+    """判断路径字符串是否为 Windows 风格（盘符绝对路径或 UNC 共享路径）。
+
+    Windows 导出的 .igtscan 记录形如 ``D:\\Photos\\a.jpg`` 或
+    ``\\\\nas\\share\\Photos\\a.jpg``（也兼容正斜杠写法 ``D:/Photos/a.jpg``）。
+    """
+    return isinstance(path, str) and bool(_WIN_STYLE_PATH_RE.match(path))
+
+
+def _windows_rel_parts(path, src):
+    """把 Windows 风格记录相对 Windows 风格 source_folder 求相对路径段。
+
+    供 POSIX 宿主导入 Windows 导出的 .igtscan 使用：宿主 os.path 既不能把
+    ``D:\\...`` 判为绝对路径，``relpath`` 语义也不同，这里统一用 ntpath 计算。
+    记录不在 source_folder 下（跨盘符/盘符与 UNC 互跨）时返回 None。
+    """
+    try:
+        rel = ntpath.relpath(ntpath.normpath(path), ntpath.normpath(src))
+    except ValueError:
+        # 跨挂载点（不同盘符、盘符与 UNC 互跨等）：不属于该来源目录，安全跳过
+        return None
+    if not rel or rel == '.' or ntpath.isabs(rel):
+        return None
+    if rel == '..' or rel.startswith('..\\'):
+        return None
+    parts = [seg for seg in re.split(r'[\\/]+', rel) if seg and seg != '.']
+    if not parts or any(seg == '..' for seg in parts):
+        return None
+    return parts
+
+
+def _resolve_foreign_path(root, parts, listing_cache):
+    """把 Windows 风格相对路径段逐段在宿主候选目录中匹配（忽略大小写）。
+
+    每一级目录与最终文件名都通过目录级 ``os.listdir`` 缓存查找，返回各段
+    均取自目录列举真实名称的宿主路径（Linux 区分大小写文件系统也能正确
+    命中 Windows 导出记录）；任一段不存在返回 None。
+    """
+    if not parts:
+        return None
+    current = root
+    for seg in parts[:-1]:
+        ok, actual = _listing_has(listing_cache, current, seg)
+        if not ok:
+            return None
+        current = os.path.join(current, actual)
+    ok, actual = _listing_has(listing_cache, current, parts[-1])
+    if not ok:
+        return None
+    return os.path.join(current, actual)
+
+
 def relocate_scan_result_paths(paths, source_folder, filepath):
     """当 ``source_folder`` 原目录已不存在时，尝试把记录路径重定位到 ``.igtscan`` 旁的新目录。
 
@@ -579,6 +635,10 @@ def relocate_scan_result_paths(paths, source_folder, filepath):
     重定位只做目录级 ``os.listdir``（按目录缓存），不做逐文件 ``stat``，保持
     大规模目录快速导入。仅当记录原路径位于 ``source_folder`` 下、且候选新目录中
     确实存在同名文件条目时才改写该条路径，绝不拼出指向不存在文件的臆测路径。
+
+    跨系统导入（如 POSIX 宿主导入 Windows 导出的 .igtscan）：Windows 风格
+    记录与 source_folder 按 ntpath 求相对段，再按宿主路径逐段拼到候选目录，
+    目录匹配/大小写回填逻辑与同系统一致。
 
     Returns:
         (new_paths, info)：``new_paths`` 与输入 ``paths`` 等长同序；
@@ -593,10 +653,25 @@ def relocate_scan_result_paths(paths, source_folder, filepath):
     if not src or not paths or os.path.isdir(src):
         return paths, info
 
+    # 宿主为 Windows 时 os.sep 为反斜杠（测试替身同样以 sep='\\' 模拟 Windows）
+    win_host = (os.sep == '\\')
+    # POSIX 宿主导入 Windows 导出结果：记录与 source 均为 Windows 风格路径
+    foreign_mode = (not win_host) and _is_windows_style_path(src)
+
     # 找出位于原扫描文件夹下且为绝对路径的记录索引与相对路径
     rel_map = {}
+    foreign_rel_map = {}
     for i, p in enumerate(paths):
-        if not isinstance(p, str) or not p or not os.path.isabs(p):
+        if not isinstance(p, str) or not p:
+            continue
+        if foreign_mode:
+            if not _is_windows_style_path(p):
+                continue
+            parts = _windows_rel_parts(p, src)
+            if parts:
+                foreign_rel_map[i] = parts
+            continue
+        if not os.path.isabs(p):
             continue
         try:
             rel = os.path.relpath(p, src)
@@ -609,10 +684,17 @@ def relocate_scan_result_paths(paths, source_folder, filepath):
         if rel != '..' and not rel.startswith('..' + os.sep) and not os.path.isabs(rel):
             rel_map[i] = rel
 
+    if foreign_mode:
+        # Windows 导出包的 source_folder 末级目录名（如 D:\Photos → Photos）
+        # 是候选新目录名，须用 ntpath 解析（宿主 posixpath 不识别反斜杠）
+        src_base = ntpath.basename(ntpath.normpath(src))
+    else:
+        src_base = os.path.basename(os.path.normpath(src))
+
     scan_dir = os.path.dirname(os.path.abspath(filepath))
     candidates = []
     for root in (scan_dir,
-                 os.path.join(scan_dir, os.path.basename(os.path.normpath(src)))):
+                 os.path.join(scan_dir, src_base)):
         if root and root not in candidates:
             candidates.append(root)
 
@@ -631,6 +713,10 @@ def relocate_scan_result_paths(paths, source_folder, filepath):
             if ok:
                 # 采用目录 listdir 返回的真实文件名，保持大小写精确
                 cur_map[i] = os.path.join(nd, actual)
+        for i, parts in foreign_rel_map.items():
+            np = _resolve_foreign_path(root, parts, listing_cache)
+            if np:
+                cur_map[i] = np
         if len(cur_map) > best_hits:
             best_hits = len(cur_map)
             best_root = root
@@ -645,7 +731,8 @@ def relocate_scan_result_paths(paths, source_folder, filepath):
         paths = out
 
     # 仍未重定位、仍指向已不存在的 source_folder 下的记录数
-    info['stale_count'] = sum(1 for i in rel_map if i not in best_map)
+    tracked = set(rel_map) | set(foreign_rel_map)
+    info['stale_count'] = sum(1 for i in tracked if i not in best_map)
     if info['rebased_count'] or info['stale_count']:
         try:
             log_warning(

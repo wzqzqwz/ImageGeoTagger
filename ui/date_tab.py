@@ -534,6 +534,9 @@ class DateTab:
         self.date_tree = ttk.Treeview(self._preview_frame, columns=columns,
                                        show='headings', height=8,
                                        selectmode='extended')
+        # 预览树 path→iid 索引：按顺序播放切换时 O(1) 定位行，避免每次
+        # 对整棵 Treeview 逐行读取 values 做全表扫描（大列表时明显卡顿）
+        self._date_row_index = {}
 
         for cid in _DATE_COL_IDS:
             self.date_tree.heading(cid, text=_(cid),
@@ -978,6 +981,67 @@ class DateTab:
         self._append_log(_("已从序列中删除 ") + str(count) + _(" 个文件\n"))
         self._pulse_progress()
 
+    def _locate_date_row(self, tree, path):
+        """返回预览树中隐藏路径列等于 ``path`` 的行 iid（未找到返回 None）。
+
+        优先查 ``_date_row_index``（path→iid，按命中行校验后直接返回）；
+        索引缺失/过期（iid 不存在或行内路径已变化，如测试替身直接改树）时
+        回退一次整表扫描并修复索引。
+        """
+        index = getattr(self, '_date_row_index', None)
+        if not isinstance(index, dict):
+            index = {}
+            try:
+                self._date_row_index = index
+            except Exception:
+                pass
+        iid = index.get(path)
+        if iid is not None:
+            try:
+                if tree.exists(iid) and str(_row_path(tree.item(iid, 'values')) or '') == path:
+                    return iid
+            except Exception:
+                pass
+            index.pop(path, None)
+        try:
+            children = tree.get_children()
+        except Exception:
+            return None
+        for child in children:
+            try:
+                values = tree.item(child, 'values')
+            except Exception:
+                continue
+            if str(_row_path(values) or '') == path:
+                index[path] = child
+                return child
+        return None
+
+    def _on_slideshow_change(self, _index, path):
+        """按顺序播放切换文件时，在「文件预览」树中选中对应行并滚动可见。"""
+        path = str(path or '')
+        if not path:
+            return
+        tree = getattr(self, 'date_tree', None)
+        if tree is None:
+            return
+        exists = getattr(tree, 'winfo_exists', None)
+        if callable(exists):
+            try:
+                if not exists():
+                    return
+            except Exception:
+                return
+        target = self._locate_date_row(tree, path)
+        if target is None:
+            return
+        try:
+            tree.selection_set(target)
+            tree.see(target)
+            tree.focus(target)
+        except Exception:
+            log_exc()
+
     def _play_in_order(self, current_path=None, selected_paths=None):
         """从右键选中的文件开始，按「文件预览」当前显示顺序打开播放窗口。
 
@@ -1006,7 +1070,8 @@ class DateTab:
             start = paths.index(current_path)
         else:
             start = 0
-        SlideshowWindow(self.app.root, paths, start, app=self.app)
+        SlideshowWindow(self.app.root, paths, start, app=self.app,
+                        on_change=self._on_slideshow_change)
 
     def _show_file_in_explorer(self, file_path):
         """右键「显示文件位置」：慢速卷超时时给出非阻塞提示（日志已降级为 WARNING）"""
@@ -1138,11 +1203,15 @@ class DateTab:
 
             for item_id in list(self.date_tree.get_children()):
                 values = self.date_tree.item(item_id, 'values')
-                if _row_path(values) in removed_paths:
+                removed_path = _row_path(values)
+                if removed_path in removed_paths:
                     try:
                         self.date_tree.delete(item_id)
                     except Exception:
                         log_exc()
+                    row_index = getattr(self, '_date_row_index', None)
+                    if isinstance(row_index, dict):
+                        row_index.pop(str(removed_path), None)
 
             self._update_preview()
             self.status_var.set(_("已将 ") + str(success) + _(" 个文件移至回收站"))
@@ -2213,6 +2282,7 @@ class DateTab:
             else:
                 sorted_files = sorted(self.files_to_process, key=key)
 
+        row_index = {}
         for i, fi in enumerate(sorted_files, start=1):
             filename = fi.get('filename', '')
             orig_date = fi.get('original_date') or _('无')
@@ -2242,6 +2312,8 @@ class DateTab:
                     str(i), filename, orig_date, new_date, '', display_status,
                     file_type, file_size, str(fi.get('path', ''))))
             fi['_tree_id'] = item_id
+            row_index[str(fi.get('path', ''))] = item_id
+        self._date_row_index = row_index
 
     def _update_preview_row(self, fi):
         item_id = fi.get('_tree_id')
@@ -2268,6 +2340,10 @@ class DateTab:
         values = list(self.date_tree.item(item_id, 'values'))
         values[0] = seq
         self.date_tree.item(item_id, values=tuple(values))
+        # 行内容（含隐藏路径列）已刷新：同步索引，路径变化时旧键在查找校验时淘汰
+        row_index = getattr(self, '_date_row_index', None)
+        if isinstance(row_index, dict):
+            row_index[file_path] = item_id
 
     def _refresh_new_filenames(self):
         if self.operation_mode.get() != "rename_file":
@@ -2511,6 +2587,7 @@ class DateTab:
             yview_frac = 0.0
         self.date_tree.delete(*items)
         new_ids = {}
+        new_row_index = {}
         for i, item in enumerate(items):
             values = list(values_map.get(item) or [])
             if len(values) < _ROW_VALUE_COUNT:
@@ -2519,8 +2596,10 @@ class DateTab:
                 values[0] = i + 1
             new_id = self.date_tree.insert('', tk.END, values=tuple(values))
             new_ids[item] = new_id
+            new_row_index[str(values[_ROW_PATH_INDEX])] = new_id
             if values[_ROW_PATH_INDEX] in selected_paths:
                 self.date_tree.selection_add(new_id)
+        self._date_row_index = new_row_index
         for old_id, new_id in new_ids.items():
             fi = tid_map.get(old_id)
             if fi is not None:
