@@ -102,11 +102,24 @@ def sha256_file(path):
     return h.hexdigest()
 
 
+def _ensure_utf8_console():
+    """Windows CI runner 管道重定向时 stdout 默认 cp1252，打印中文会抛 UnicodeEncodeError。"""
+    for name in ('stdout', 'stderr'):
+        stream = getattr(sys, name, None)
+        if stream is not None and hasattr(stream, 'reconfigure'):
+            try:
+                stream.reconfigure(encoding='utf-8', errors='replace')
+            except Exception:
+                pass
+
+
 def clean_env(strip_proxy=False, extra=None):
     env = dict(os.environ)
     if strip_proxy:
         for k in _PROXY_KEYS:
             env.pop(k, None)
+    # 子进程（PyInstaller / 冒烟脚本）同样使用 UTF-8 stdout/stderr，避免 Windows cp1252 崩溃
+    env.setdefault('PYTHONIOENCODING', 'utf-8')
     if extra:
         env.update(extra)
     return env
@@ -559,6 +572,7 @@ def main(argv=None):
                         help='打包后调用 gh 上传到 Release（--clobber 仅覆盖同名附件）')
     parser.add_argument('--release-tag', default=None, help='Release tag 名（默认 v<版本号>）')
     args = parser.parse_args(argv)
+    _ensure_utf8_console()
 
     root = ROOT
     target = host_platform() if args.platform == 'auto' else args.platform

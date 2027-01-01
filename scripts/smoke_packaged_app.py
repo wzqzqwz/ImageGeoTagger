@@ -39,6 +39,14 @@ def _terminate_tree(proc):
 
 
 def main():
+    # Windows runner 管道默认 cp1252，错误日志含非 cp1252 字符时避免二次 UnicodeEncodeError
+    for _name in ('stdout', 'stderr'):
+        _s = getattr(sys, _name, None)
+        if _s is not None and hasattr(_s, 'reconfigure'):
+            try:
+                _s.reconfigure(encoding='utf-8', errors='replace')
+            except Exception:
+                pass
     if len(sys.argv) < 2:
         raise SystemExit('usage: smoke_packaged_app.py <path-to-executable>')
     exe = os.path.abspath(sys.argv[1])

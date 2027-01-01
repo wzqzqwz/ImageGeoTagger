@@ -263,6 +263,18 @@ def test_src_archive_includes_new_script_and_summary_prefix(mod, tmp_path):
     assert '发版摘要_2027-01-01_test.md' in names
 
 
+def test_utf8_console_survives_cp1252_pipe(mod, monkeypatch):
+    import io
+    raw_out = io.BytesIO()
+    fake_stdout = io.TextIOWrapper(raw_out, encoding='cp1252')
+    monkeypatch.setattr(mod.sys, 'stdout', fake_stdout)
+    mod._ensure_utf8_console()
+    print('通过 choco 安装 ExifTool')  # 修复前在 cp1252 下抛 UnicodeEncodeError
+    fake_stdout.flush()
+    assert '通过 choco'.encode('utf-8') in raw_out.getvalue()
+    assert mod.clean_env()['PYTHONIOENCODING'] == 'utf-8'
+
+
 def test_clean_env_strips_proxy_and_readme_documents_script(mod, monkeypatch):
     for k in mod._PROXY_KEYS:
         monkeypatch.setenv(k, 'http://127.0.0.1:7890')
