@@ -138,6 +138,9 @@ class TestAskPathNonMacOS:
         calls = []
         monkeypatch.setattr(fd, 'askdirectory',
                             lambda **kw: calls.append(kw) or 'D:/chosen')
+        # 非 macOS 混合选择先弹三态询问：此处选「选择文件夹」分支（选文件分支见 round77 测试）
+        monkeypatch.setattr(nd.custom_msgbox, 'askthree_labels',
+                            lambda *a, **kw: 'no', raising=False)
         assert nd.ask_path(parent='root', initialdir='D:/photos', title='选择文件夹或扫描结果文件',
                            file_extensions=['.igtscan']) == 'D:/chosen'
         assert calls == [{'parent': 'root', 'initialdir': 'D:/photos',

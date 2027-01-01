@@ -1,7 +1,10 @@
 """macOS 原生文件/文件夹选择与保存对话框
 
 - ask_path / askdirectory：macOS 直接调用 NSOpenPanel（支持选择文件夹或
-  指定后缀文件，如 .igtscan）；其它平台回退 tkinter.filedialog.askdirectory。
+  指定后缀文件，如 .igtscan）；其它平台因 Tk 不支持文件夹与文件混选，
+  在传入 ``file_extensions`` 时先以三态对话框询问「扫描结果文件 / 选择文件夹 /
+  取消」，再分别走 ``askopenfilename`` 或 ``askdirectory``；未传后缀时直接
+  回退 ``askdirectory``。
 - asksavefilename：macOS 使用 Tk 自带 tk_getSaveFile 弹出原生 NSSavePanel
   （在 C 层 Tcl 调用栈内运行，避免 Python 层直接 runModal 展开菜单时的 GIL
   崩溃），并通过临时 NSBundle 本地化「Format:」标签、-typevariable 同步后缀；
@@ -11,6 +14,8 @@
 import os
 import sys
 
+from ui import custom_msgbox
+
 
 def _tk_fallback(parent=None, initialdir=None, title=None):
     from tkinter import filedialog
@@ -18,14 +23,37 @@ def _tk_fallback(parent=None, initialdir=None, title=None):
 
 
 def ask_path(parent=None, initialdir=None, title=None, file_extensions=None):
-    """弹出系统原生选择窗口，可同时选择文件夹或指定后缀的文件。
+    """弹出系统选择窗口，支持选择文件夹或指定后缀的扫描结果文件。
 
     返回选中路径，取消返回空字符串。``file_extensions`` 为空/None 时仅允许
-    选择文件夹；非 macOS 平台 tkinter 不支持文件夹与文件混合选择，回退为
-    仅选择文件夹。
+    选择文件夹；非 macOS 平台 tkinter 不支持文件夹与文件混合选择，先弹三态
+    对话框让用户明确选择文件或目录（取消则不弹后续对话框）。
     """
     if sys.platform != 'darwin':
-        return _tk_fallback(parent=parent, initialdir=initialdir, title=title)
+        exts = [str(e).strip().lstrip('.').lower()
+                for e in (file_extensions or ()) if str(e).strip()]
+        if not exts:
+            return _tk_fallback(parent=parent, initialdir=initialdir, title=title)
+        from tkinter import filedialog
+        from utils.i18n import _
+        title_text = title or _("选择文件夹或扫描结果文件")
+        try:
+            choice = custom_msgbox.askthree_labels(
+                title=title_text, message=title_text,
+                yes_label=_("扫描结果"), no_label=_("选择文件夹"),
+                cancel_label=_("取消"), parent=parent)
+        except Exception:
+            # 询问对话框异常时保守回退原目录选择路径，不阻断主功能
+            choice = 'no'
+        if choice == 'yes':
+            pattern = ' '.join(f'*.{e}' for e in exts)
+            picked = filedialog.askopenfilename(
+                parent=parent, initialdir=initialdir, title=title,
+                filetypes=[(_("扫描结果"), pattern), (_("所有文件"), '*.*')])
+            return picked if isinstance(picked, str) else ''
+        if choice == 'no':
+            return _tk_fallback(parent=parent, initialdir=initialdir, title=title)
+        return ''
 
     try:
         from AppKit import NSOpenPanel, NSURL

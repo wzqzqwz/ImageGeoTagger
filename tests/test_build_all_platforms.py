@@ -45,9 +45,18 @@ def _fake_artifact_payloads():
         data = b'elf-binary-' * 20
         ti.size = len(data)
         tf.addfile(ti, io.BytesIO(data))
+    import plistlib
+    mzip = io.BytesIO()
+    with zipfile.ZipFile(mzip, 'w') as zf:
+        zf.writestr('ImageGeoTagger.app/Contents/Info.plist', plistlib.dumps({
+            'CFBundleExecutable': 'ImageGeoTagger',
+            'LSMinimumSystemVersion': '11.0',
+        }))
+        zf.writestr('ImageGeoTagger.app/Contents/MacOS/ImageGeoTagger',
+                    b'mach-o ' + b'exiftool/perl/bin/perl')
     return {
         'ImageGeoTagger_v{ver}_macOS.pkg': b'xar!' + b'0' * 200,
-        'ImageGeoTagger_v{ver}_macOS.zip': _zip('ImageGeoTagger.app/Contents/MacOS/ImageGeoTagger'),
+        'ImageGeoTagger_v{ver}_macOS.zip': mzip.getvalue(),
         'ImageGeoTagger_v{ver}_win64.zip': _zip('ImageGeoTagger.exe'),
         'ImageGeoTagger_v{ver}_linux-x86_64.deb': b'!<arch>\n' + b'0' * 200,
         'ImageGeoTagger_v{ver}_linux-x86_64.tar.gz': bio.getvalue(),
@@ -146,6 +155,9 @@ def test_all_happy_path_with_stale_run_trap_and_upload(mod, tmp_path, monkeypatc
          {'databaseId': 999, 'headSha': SHA, 'status': 'completed', 'conclusion': 'success'}],
     ])
     fake.patch_subprocess(monkeypatch, mod)
+    # .pkg 为假字节不展开校验（真实 _verify_macos_pkg_bundled_perl 由 round75 测试覆盖）；
+    # .macOS.zip 已构造含 Info.plist 与内置 Perl 标记，走真实 zip 门禁。
+    monkeypatch.setattr(mod, '_verify_macos_pkg_bundled_perl', lambda p: None)
     out_dir = tmp_path / 'collected'
     outs = mod.run_all_platforms(
         root, out_dir=str(out_dir), upload=True, poll_interval=0, sleep_fn=_no_sleep, gh='/fake/gh')
@@ -262,6 +274,52 @@ def test_find_perl_image_dir_homebrew_cellar(mod, tmp_path, monkeypatch):
     assert dst_ex.read_text(encoding='utf-8').startswith('#!/usr/bin/env perl')
     assert (root / 'exiftool' / 'lib' / 'Image' / 'ExifTool.pm').is_file()
     assert (root / 'exiftool' / 'lib' / 'File' / 'RandomAccess.pm').is_file()
+
+
+def test_all_upload_blocked_when_macos_zip_lacks_bundled_perl(mod, tmp_path, monkeypatch):
+    import io
+    import zipfile
+    root = _make_root(tmp_path)
+    fake = FakeGh()
+    fake.patch_subprocess(monkeypatch, mod)
+    monkeypatch.setattr(mod, '_verify_macos_pkg_bundled_perl', lambda p: None)
+
+    # 让 FakeGh 下载下来的 macOS.zip 不含内置 Perl（旧 CI 行为）
+    bad_zip_io = io.BytesIO()
+    with zipfile.ZipFile(bad_zip_io, 'w') as zf:
+        zf.writestr('ImageGeoTagger.app/Contents/Info.plist',
+                    b'<?xml version="1.0"?><plist><dict>'
+                    b'<key>CFBundleExecutable</key><string>ImageGeoTagger</string>'
+                    b'<key>LSMinimumSystemVersion</key><string>10.15</string>'
+                    b'</dict></plist>')
+        zf.writestr('ImageGeoTagger.app/Contents/MacOS/ImageGeoTagger', b'no perl marker')
+    orig_fake_call = fake.__call__
+
+    def wrapped_gh(cmd, **kw):
+        res = orig_fake_call(cmd, **kw)
+        if cmd[1:3] == ['run', 'download'] and res.returncode == 0:
+            # 覆盖刚写入的假 macOS.zip 为坏包
+            d = cmd[cmd.index('--dir') + 1]
+            for sub in os.listdir(d):
+                for fn in os.listdir(os.path.join(d, sub)):
+                    if fn.endswith('_macOS.zip'):
+                        with open(os.path.join(d, sub, fn), 'wb') as fh:
+                            fh.write(bad_zip_io.getvalue())
+        return res
+
+    monkeypatch.setattr(mod.subprocess, 'run', wrapped_gh)
+    with pytest.raises(Exception):
+        mod.run_all_platforms(
+            root, out_dir=str(tmp_path / 'out'), upload=True,
+            poll_interval=0, sleep_fn=_no_sleep, gh='/fake/gh')
+    assert fake.uploaded is None
+
+    # 显式允许无内置 Perl 开关时可上传
+    mod.run_all_platforms(
+        root, out_dir=str(tmp_path / 'out2'), upload=True,
+        poll_interval=0, sleep_fn=_no_sleep, gh='/fake/gh',
+        allow_system_perl_macos=True)
+    assert fake.uploaded is not None
 
 
 def test_cli_platform_all_routes_to_run_all(mod, monkeypatch):

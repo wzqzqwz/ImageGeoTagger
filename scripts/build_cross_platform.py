@@ -43,6 +43,7 @@ import base64
 import gzip
 import hashlib
 import importlib.util
+import plistlib
 import os
 import platform
 import re
@@ -350,6 +351,16 @@ def ensure_exiftool(root, target, prepare=False, install_deps=False):
         if not os.path.isfile(os.path.join(ex_dir, 'exiftool.exe')):
             raise RuntimeError('exiftool/exiftool.exe 不存在')
     else:
+        # macOS 官方包契约要求内置可重定位 Perl（脱离宿主 /usr/bin/perl 与 shebang）
+        if (target == 'darwin' and prepare
+                and not os.path.isfile(os.path.join(ex_dir, 'perl', 'bin', 'perl'))):
+            perl_env = dict(os.environ)
+            perl_env.setdefault(
+                'PERL_SHA256',
+                '3b855066b92491cb40e86affb1ca57d1a388aa43e51b91c7806a32c2f65f96c3')
+            subprocess.run(
+                ['bash', os.path.join(root, 'scripts', 'build_bundled_perl.sh')],
+                cwd=root, env=perl_env, check=True, stdin=subprocess.DEVNULL)
         if prepare or not os.path.isfile(os.path.join(ex_dir, 'exiftool')):
             prepare_exiftool_posix(root)
     if not os.path.isdir(ex_dir) or not os.listdir(ex_dir):
@@ -386,6 +397,8 @@ def run_pyinstaller(root, fresh_cache=True, clean_build=True):
 def run_smoke(root, exe_path):
     smoke = os.path.join(root, 'scripts', 'smoke_packaged_app.py')
     cmd = [sys.executable, smoke, exe_path]
+    if host_platform() == 'darwin':
+        cmd.append('--require-bundled-perl')
     if host_platform() == 'linux' and not os.environ.get('DISPLAY'):
         xvfb = shutil.which('xvfb-run')
         if xvfb:
@@ -593,9 +606,139 @@ def print_artifacts(paths):
     print('========================\n', flush=True)
 
 
-def upload_to_release(paths, tag, root, gh=None):
+_MACOS_PERL_BUNDLE_MARKER = b'exiftool/perl/bin/perl'
+
+
+def _check_macos_bundle_payload(plist_bytes, bin_bytes, label):
+    """校验单个 .app 的 Info.plist 最低系统 >=11 且二进制含内置 Perl 标记。"""
+    try:
+        info = plistlib.loads(plist_bytes)
+    except Exception as exc:
+        raise RuntimeError(f'macOS 发布门禁：{label} 的 Info.plist 无法解析: {exc}') from exc
+    minos = str(info.get('LSMinimumSystemVersion') or '').strip()
+    m = re.match(r'(\d+)', minos)
+    if not m or int(m.group(1)) < 11:
+        raise RuntimeError(
+            f'macOS 发布门禁：{label} LSMinimumSystemVersion={minos!r}（要求 >= 11.0，'
+            '内置 Perl 包标记；未内置 Perl 的 CI 旧包为 10.15）')
+    if _MACOS_PERL_BUNDLE_MARKER not in bin_bytes:
+        raise RuntimeError(
+            f'macOS 发布门禁：{label} 二进制不含内置 Perl 运行时（缺 '
+            f'{_MACOS_PERL_BUNDLE_MARKER.decode()}），拒绝把依赖系统 Perl 的包覆盖到官方 Release')
+
+
+def _verify_macos_zip_bundled_perl(zip_path):
+    label = os.path.basename(zip_path)
+    try:
+        with zipfile.ZipFile(zip_path) as zf:
+            names = set(zf.namelist())
+            candidates = sorted(n for n in names if n.endswith('.app/Contents/Info.plist'))
+            last_err = None
+            for plist_rel in candidates:
+                prefix = plist_rel[:-len('Info.plist')]
+                try:
+                    plist_bytes = zf.read(plist_rel)
+                    info = plistlib.loads(plist_bytes)
+                    exec_name = info.get('CFBundleExecutable') or 'ImageGeoTagger'
+                    bin_rel = prefix + 'MacOS/' + exec_name
+                    if bin_rel not in names:
+                        last_err = RuntimeError(f'缺少可执行文件条目 {bin_rel}')
+                        continue
+                    bin_bytes = zf.read(bin_rel)
+                    _check_macos_bundle_payload(plist_bytes, bin_bytes, label)
+                    return
+                except RuntimeError as exc:
+                    last_err = exc
+            raise last_err or RuntimeError(f'{label} 中未找到 ImageGeoTagger.app/Contents/Info.plist')
+    except zipfile.BadZipFile as exc:
+        raise RuntimeError(f'macOS 发布门禁：{label} 不是有效 zip: {exc}') from exc
+
+
+def _expand_macos_pkg(pkg_path, dest):
+    """pkgutil --expand-full 展开安装包到尚不存在的 dest 目录。"""
+    subprocess.run(['pkgutil', '--expand-full', pkg_path, dest],
+                   check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                   timeout=120)
+
+
+def _verify_macos_pkg_bundled_perl(pkg_path):
+    label = os.path.basename(pkg_path)
+    if not shutil.which('pkgutil'):
+        raise RuntimeError(f'macOS 发布门禁：当前环境无 pkgutil，无法直接校验 {label}')
+    with tempfile.TemporaryDirectory(prefix='igt-pkg-gate-') as td:
+        dest = os.path.join(td, 'expanded')
+        try:
+            _expand_macos_pkg(pkg_path, dest)
+        except Exception as exc:
+            raise RuntimeError(f'macOS 发布门禁：展开 {label} 失败: {exc}') from exc
+        for root, dirs, _files in os.walk(dest):
+            for d in list(dirs):
+                if d == 'ImageGeoTagger.app':
+                    app_dir = os.path.join(root, d)
+                    try:
+                        with open(os.path.join(app_dir, 'Contents', 'Info.plist'), 'rb') as f:
+                            plist_bytes = f.read()
+                        info = plistlib.loads(plist_bytes)
+                        exec_name = info.get('CFBundleExecutable') or 'ImageGeoTagger'
+                        with open(os.path.join(app_dir, 'Contents', 'MacOS', exec_name), 'rb') as f:
+                            bin_bytes = f.read()
+                    except OSError as exc:
+                        raise RuntimeError(f'macOS 发布门禁：读取 {label} 内 App 文件失败: {exc}') from exc
+                    _check_macos_bundle_payload(plist_bytes, bin_bytes, label)
+                    return
+        raise RuntimeError(f'macOS 发布门禁：{label} Payload 中未找到 ImageGeoTagger.app')
+
+
+def _macos_artifact_version(path):
+    m = re.search(r'_v([^_]+)_macOS\.(?:zip|pkg)$', os.path.basename(path))
+    return m.group(1) if m else None
+
+
+def _verify_macos_release_packages(files, allow_system_perl_macos=False):
+    """上传前门禁：确保将上传的 macOS zip/pkg 均内置 Perl 且最低系统 >=11。
+
+    本机（macOS 有 pkgutil）直接展开校验 .pkg；Linux/Windows CI 无 pkgutil 时，
+    允许凭同批已通过校验的同版本 _macOS.zip 配对证明，单独上传 .pkg 则拒绝。
+    """
+    if allow_system_perl_macos:
+        print('警告：--allow-system-perl-macos 已启用，跳过 macOS 内置 Perl 上传门禁', flush=True)
+        return
+    zips = [p for p in files if os.path.basename(p).endswith('_macOS.zip')]
+    pkgs = [p for p in files if os.path.basename(p).endswith('_macOS.pkg')]
+    if not zips and not pkgs:
+        return
+    verified_zip_versions = set()
+    for z in zips:
+        _verify_macos_zip_bundled_perl(z)
+        v = _macos_artifact_version(z)
+        if v:
+            verified_zip_versions.add(v)
+
+    for p in pkgs:
+        if sys.platform == 'darwin' and shutil.which('pkgutil'):
+            _verify_macos_pkg_bundled_perl(p)
+            continue
+        v = _macos_artifact_version(p)
+        if v and v in verified_zip_versions:
+            print(f'无 pkgutil：.pkg 凭同批已验证的同版本 _macOS.zip（v{v}）配对通过门禁: '
+                  f'{os.path.basename(p)}', flush=True)
+            continue
+        # 尝试同目录同版本 zip 兜底核验
+        sibling_zip = os.path.join(
+            os.path.dirname(p), f'ImageGeoTagger_v{v}_macOS.zip') if v else ''
+        if sibling_zip and os.path.isfile(sibling_zip):
+            _verify_macos_zip_bundled_perl(sibling_zip)
+            continue
+        raise RuntimeError(
+            f'macOS 发布门禁：无法在无 pkgutil 环境下核验 {os.path.basename(p)}，'
+            '且缺少同批已通过内置 Perl 校验的同版本 _macOS.zip，已拒绝上传')
+
+
+def upload_to_release(paths, tag, root, gh=None, allow_system_perl_macos=False):
     gh_bin = gh or _gh_bin()
     files = [p for p in paths if os.path.isfile(p)]
+    # 门禁必须在任何 gh release upload 调用之前完成，失败时不产生部分覆盖
+    _verify_macos_release_packages(files, allow_system_perl_macos=allow_system_perl_macos)
     print('上传附件到 Release（--clobber 仅覆盖同名附件）:', tag, flush=True)
     _gh(gh_bin, ['release', 'upload', tag, '--repo', 'wzqzqwz/ImageGeoTagger',
                  '--clobber'] + files, timeout=1800)
@@ -782,9 +925,10 @@ def collect_and_verify_artifacts(download_root, version, out_dir, overrides=None
     return outputs
 
 
-def run_all_platforms(root, out_dir=None, ref='master', timeout_minutes=30,
+def run_all_platforms(root, out_dir=None, ref='master', timeout_minutes=45,
                       prefer_local=False, upload=False, release_tag=None,
-                      poll_interval=10, sleep_fn=None, gh=None):
+                      poll_interval=10, sleep_fn=None, gh=None,
+                      allow_system_perl_macos=False):
     """触发 GitHub Actions 在 macOS/Windows/Linux 原生并行构建，下载 5 个安装包到 out_dir 并核验。
 
     prefer_local=True 时，额外在本机原生构建当前平台并覆盖对应的 2/1/2 个本地安装包
@@ -877,7 +1021,8 @@ def run_all_platforms(root, out_dir=None, ref='master', timeout_minutes=30,
 
     if upload:
         tag = release_tag or f'v{build_version}'
-        upload_to_release(outputs, tag, root, gh=gh)
+        upload_to_release(outputs, tag, root, gh=gh,
+                          allow_system_perl_macos=allow_system_perl_macos)
     return outputs
 
 
@@ -894,8 +1039,10 @@ def main(argv=None):
                         help='--all 模式收集安装包的输出目录（默认 <项目根>/dist）')
     parser.add_argument('--prefer-local', action='store_true',
                         help='配合 --all：额外在本机原生构建当前平台并覆盖对应本地安装包（如 macOS 本机保留内置 Perl 包）')
-    parser.add_argument('--timeout-minutes', type=float, default=30,
-                        help='--all 模式等待 GitHub Actions 的最长分钟数（默认 30）')
+    parser.add_argument('--timeout-minutes', type=float, default=45,
+                        help='--all 模式等待 GitHub Actions 的最长分钟数（默认 45，含 Perl 源码编译）')
+    parser.add_argument('--allow-system-perl-macos', action='store_true',
+                        help='显式允许上传未内置 Perl 的 macOS 包（不推荐，默认严格拦截以保护官方内置 Perl 承诺）')
     parser.add_argument('--prepare-exiftool', action='store_true',
                         help='exiftool/ 缺失或不完整时自动从 Chocolatey / 系统 ExifTool 准备')
     parser.add_argument('--install-deps', action='store_true',
@@ -918,7 +1065,8 @@ def main(argv=None):
                 root, out_dir=args.out_dir, ref=args.ref,
                 timeout_minutes=args.timeout_minutes,
                 prefer_local=args.prefer_local, upload=args.upload,
-                release_tag=args.release_tag)
+                release_tag=args.release_tag,
+                allow_system_perl_macos=args.allow_system_perl_macos)
         except subprocess.CalledProcessError as exc:
             raise SystemExit(f'命令执行失败（退出码 {exc.returncode}）: {exc.cmd}') from exc
         except Exception as exc:
@@ -942,7 +1090,8 @@ def main(argv=None):
         print_artifacts(artifacts)
         if args.upload:
             tag = args.release_tag or f"v{read_version(root)}"
-            upload_to_release(artifacts, tag, root)
+            upload_to_release(artifacts, tag, root,
+                              allow_system_perl_macos=args.allow_system_perl_macos)
     except subprocess.CalledProcessError as exc:
         raise SystemExit(f'命令执行失败（退出码 {exc.returncode}）: {exc.cmd}') from exc
     except Exception as exc:

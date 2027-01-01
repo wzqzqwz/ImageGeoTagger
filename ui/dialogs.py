@@ -1,5 +1,6 @@
 """编辑对话框集合"""
 
+import errno
 import os
 import re
 import threading
@@ -76,6 +77,140 @@ def _warn_batch_failures(parent, errors):
         messagebox.showwarning(_("部分失败"), text, parent=parent)
     except Exception:
         log_exc()
+
+
+_ERRNO_STR_RE = re.compile(r'^\[Errno\s+(-?\d+)\]\s*(.*)$', re.S)
+_WINERROR_STR_RE = re.compile(r'^\[WinError\s+(\d+)\]\s*(.*)$', re.S)
+# Windows SHFileOperationW（移至回收站）返回码 -> errno 映射：
+# 除 Win32 码外还可能返回 DE_* 常量（如 DE_ACCESSDENIEDSRC=0x78=120）。
+# 未识别返回码不直出数字，统一回退通用写入失败文案（原始码由调用方写日志）。
+_SHELL_CODE_TO_ERRNO = {
+    5: errno.EACCES,      # ERROR_ACCESS_DENIED
+    120: errno.EACCES,    # DE_ACCESSDENIEDSRC (0x78)
+    32: errno.EBUSY,      # ERROR_SHARING_VIOLATION
+    33: errno.EBUSY,      # ERROR_LOCK_VIOLATION
+    112: errno.ENOSPC,    # ERROR_DISK_FULL
+}
+_SHELL_CODE_PREFIXES = ('错误码:', '错误码：', 'Error code:', 'Code d\'erreur:')
+_PERMISSION_KEYWORDS = (
+    'permission denied', 'not authorized', 'access is denied',
+    'operation not permitted', 'nsfilewritenopermissionerror', '(-1743)',
+)
+# Windows 常见删除失败 WinError -> errno 映射（映射到 EBUSY 让分类文案显示“文件被占用”）
+_WINERROR_TO_ERRNO = {
+    5: errno.EACCES,      # ERROR_ACCESS_DENIED
+    2: errno.ENOENT,      # ERROR_FILE_NOT_FOUND
+    3: errno.ENOENT,      # ERROR_PATH_NOT_FOUND
+    267: errno.ENOENT,    # ERROR_DIRECTORY
+    32: errno.EBUSY,      # ERROR_SHARING_VIOLATION
+    33: errno.EBUSY,      # ERROR_LOCK_VIOLATION
+    112: errno.ENOSPC,    # ERROR_DISK_FULL
+    39: errno.ENOSPC,     # ERROR_HANDLE_DISK_FULL
+}
+
+
+def _os_error_with_errno(code, text):
+    """构造 errno 固定的 OSError（Windows 下避免 CPython 把首参当 winerror 重映射）。"""
+    if code in (errno.EACCES, errno.EPERM, errno.EROFS):
+        exc = PermissionError(code, text)
+    else:
+        exc = OSError(code, text)
+    exc.errno = code
+    return exc
+
+
+def _coerce_failure_error(err):
+    """把删除失败项还原为可分类的异常对象（recycle_bin 返回字符串以保持兼容）。
+
+    字符串带 ``[Errno N] ...`` 或 Windows 特有的 ``[WinError N] ...`` 前缀时还原为
+    带正确 ``errno`` 的 ``OSError`` 子类（PermissionError/FileNotFoundError 及
+    ENOSPC/EBUSY 普通 OSError），避免 ``Exception(str)`` 被 ``format_write_error``
+    误判为通用「写入失败」；其余字符串原样作为短消息传入。
+    """
+    if isinstance(err, BaseException):
+        return err
+    text = str(err if err is not None else '')
+    stripped = text.strip()
+    m = _ERRNO_STR_RE.match(stripped)
+    if m:
+        try:
+            code = int(m.group(1))
+            msg = m.group(2).strip()
+            if not msg and code > 0:
+                try:
+                    msg = os.strerror(code)
+                except ValueError:
+                    msg = ''
+            return _os_error_with_errno(code, msg or text)
+        except Exception:
+            pass
+    mw = _WINERROR_STR_RE.match(stripped)
+    if mw:
+        try:
+            wcode = int(mw.group(1))
+            mapped = _WINERROR_TO_ERRNO.get(wcode)
+            if mapped is not None:
+                msg = mw.group(2).strip()
+                return _os_error_with_errno(mapped, msg or text)
+        except Exception:
+            pass
+    # Windows 移至回收站（SHFileOperationW）产生的 '错误码: N' 等本地化前缀串：
+    # 已知码映射到权限/占用/空间不足，未识别码用 errno=0 的 OSError 走通用失败
+    # 文案（避免 _LOCALIZED_REASON_PREFIX_KEYS 把裸数字码当正常文案放行）。
+    low = stripped.lower()
+    for prefix in list(_SHELL_CODE_PREFIXES) + [_( '错误码: ').strip()]:
+        if not prefix:
+            continue
+        p = prefix.rstrip(':：').strip()
+        if low.startswith(p.lower()):
+            rest = stripped[len(p):].lstrip(':： ').strip()
+            if rest.isdigit():
+                code = int(rest)
+                mapped = _SHELL_CODE_TO_ERRNO.get(code)
+                if mapped is not None:
+                    return _os_error_with_errno(mapped, text)
+                return _os_error_with_errno(0, text)
+            break
+    # 通用权限/授权拒绝关键词兜底（osascript -1743、gio/trash-put 英文 stderr 等）：
+    # 映射为 PermissionError，由 format_write_error 直接给本地化权限文案，
+    # 不透出原始英文 stderr 或含路径的命令文本。
+    if any(kw in low for kw in _PERMISSION_KEYWORDS):
+        return _os_error_with_errno(errno.EACCES, text)
+    return Exception(text)
+
+
+def format_delete_failure_lines(failed, limit=3):
+    """把删除失败列表压缩为适合弹窗展示的有限行数。
+
+    - 失败数不超过 limit：逐条保留「文件名 - 可读原因」（与旧行为一致）；
+    - 失败数过多（如网络盘整批移入回收站失败）：按原因归并，只展示前
+      2 个不同原因的首个示例文件名，末尾提示「（其余失败详见日志）」，
+      避免几十上百条长原因把确认/警告弹窗撑到超出屏幕。归并最多扫描前
+      20 条并凑齐 2 组即停，不为数千条失败逐个计算原因拖慢弹窗打开。
+    完整失败明细仍写入日志，不丢失信息。
+    """
+    items = list(failed or [])
+    if not items:
+        return []
+
+    def _reason(path, err):
+        return format_write_error(_coerce_failure_error(err), str(path))
+
+    if len(items) <= limit:
+        return [os.path.basename(str(p)) + " - " + _reason(p, err)
+                for p, err in items]
+
+    groups = []
+    for p, err in items[:20]:
+        reason = _reason(p, err)
+        if all(existing != reason for existing, _name in groups):
+            groups.append((reason, os.path.basename(str(p))))
+            if len(groups) >= 2:
+                break
+    lines = [name + " - " + reason for reason, name in groups[:2]]
+    # 非中文译文的「（其余失败详见日志）」带前导空格用于行内拼接，独立成行须 strip
+    lines.append(_("（其余失败详见日志）").strip())
+    return lines
 
 
 def _widget_alive(widget):

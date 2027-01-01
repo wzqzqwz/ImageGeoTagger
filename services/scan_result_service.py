@@ -8,10 +8,14 @@ GPX 轨迹点）保存为扫描结果文件（扩展名 .igtscan，JSON 内容�
 日期页：使用独立的 ``imagegeotagger-date-scan-result`` 格式标识保存逐文件的
 ``original_date``（EXIF/元数据拍摄日期）、``new_date``（文件名解析日期）、
 文件大小、读取失败占位标记以及 ``manual_edit_date``/``manual_rename``/``status``；
-导入时不逐文件 stat/读 EXIF（仅后台按目录一次 listdir 构建完整名称索引），普通
-记录按当前操作模式重新计算状态，手动编辑/重命名记录保留手动标记与状态以免被
-自动覆盖。两类 .igtscan 通过 format 字段严格区分，互不混用，避免把仅含日期
-语义的文件误当 GPS 扫描结果导入。
+同时保存导出时的操作模式/跳过选项/重命名前后缀（``operation_mode``、
+``skip_files_with_date``、``skip_existing``、``rename_prefix``、``rename_suffix``，
+旧文件可缺省为 null），导入时据此恢复扫描时的界面设置并按该设置重算状态，
+避免用当前默认模式重算导致状态列/新文件名与导出结果不一致。导入时不逐文件
+stat/读 EXIF，也不枚举原扫描目录列目录，而是在内存按记录文件名构造 provisional
+临时预览索引（完整 sidecar/快照外冲突由 worker 实时检查与防覆盖兜底），手动编辑/
+重命名记录保留手动标记与状态以免被自动覆盖。两类 .igtscan 通过 format 字段严格区分，
+互不混用，避免把仅含日期语义的文件误当 GPS 扫描结果导入。
 
 格式（version 1）：
     {
@@ -36,7 +40,9 @@ import json
 import math
 import ntpath
 import os
+import posixpath
 import re
+import unicodedata
 import tempfile
 from datetime import datetime
 
@@ -441,16 +447,35 @@ def _serialize_date_row(row):
     }
 
 
-def export_date_scan_result(filepath, rows, source_folder=None):
+VALID_DATE_SCAN_MODES = ('change_date', 'rename_file')
+
+
+def export_date_scan_result(filepath, rows, source_folder=None,
+                            operation_mode=None, skip_files_with_date=None,
+                            skip_existing=None, rename_prefix=None,
+                            rename_suffix=None):
     """把日期页当前列表（含 original_date/new_date 缓存）写入 .igtscan 文件。
 
-    只序列化字典快照中的标量字段，不访问磁盘或重新读取 EXIF。
+    只序列化字典快照中的标量字段，不访问磁盘或重新读取 EXIF。可选的
+    ``operation_mode``/``skip_files_with_date``/``skip_existing``/
+    ``rename_prefix``/``rename_suffix`` 记录导出时的界面设置，导入时用于
+    恢复扫描时的模式与选项（未传入或类型不符时写为 null）。
     """
     data = {
         'format': DATE_SCAN_RESULT_FORMAT,
         'version': SCAN_RESULT_VERSION,
         'created_at': datetime.now().isoformat(timespec='seconds'),
         'source_folder': source_folder or '',
+        'operation_mode': (operation_mode
+                           if operation_mode in VALID_DATE_SCAN_MODES else None),
+        'skip_files_with_date': (skip_files_with_date
+                                 if isinstance(skip_files_with_date, bool) else None),
+        'skip_existing': (skip_existing
+                          if isinstance(skip_existing, bool) else None),
+        'rename_prefix': (rename_prefix
+                          if isinstance(rename_prefix, str) else None),
+        'rename_suffix': (rename_suffix
+                          if isinstance(rename_suffix, str) else None),
         'files': [_serialize_date_row(r) for r in (rows or [])],
     }
     _atomic_dump_json(filepath, data)
@@ -464,7 +489,9 @@ def load_date_scan_result(filepath):
             records: list[dict]，含 path/filename/original_date/new_date/
                 file_size/scan_error/status_detail/manual_edit_date/
                 manual_rename/status（status 为 FileStatus 枚举或 None）
-            meta: {'source_folder', 'created_at'}
+            meta: {'source_folder', 'created_at', 'operation_mode',
+                'skip_files_with_date', 'skip_existing', 'rename_prefix',
+                'rename_suffix'}（旧文件缺省的导出设置字段为 None）
 
     Raises:
         FileNotFoundError / OSError: 文件不可读
@@ -488,6 +515,22 @@ def load_date_scan_result(filepath):
     if version != SCAN_RESULT_VERSION:
         raise ScanResultError(
             _("扫描结果文件版本不受支持: ") + str(version))
+
+    op_mode = data.get('operation_mode')
+    if op_mode is not None and op_mode not in VALID_DATE_SCAN_MODES:
+        raise _invalid_format_error()
+    skip_swd = data.get('skip_files_with_date')
+    if skip_swd is not None and not isinstance(skip_swd, bool):
+        raise _invalid_format_error()
+    skip_ex = data.get('skip_existing')
+    if skip_ex is not None and not isinstance(skip_ex, bool):
+        raise _invalid_format_error()
+    rename_prefix = data.get('rename_prefix')
+    if rename_prefix is not None and not isinstance(rename_prefix, str):
+        raise _invalid_format_error()
+    rename_suffix = data.get('rename_suffix')
+    if rename_suffix is not None and not isinstance(rename_suffix, str):
+        raise _invalid_format_error()
 
     raw_items = data.get('files')
     if not isinstance(raw_items, list):
@@ -539,8 +582,149 @@ def load_date_scan_result(filepath):
             data.get('source_folder'), str) else '',
         'created_at': data.get('created_at') if isinstance(
             data.get('created_at'), str) else '',
+        'operation_mode': op_mode,
+        'skip_files_with_date': skip_swd,
+        'skip_existing': skip_ex,
+        'rename_prefix': rename_prefix,
+        'rename_suffix': rename_suffix,
     }
     return records, meta
+
+
+# 仅由「更改拍摄日期」模式/「重命名文件」模式产生的状态：用于旧版 .igtscan
+# （未保存导出设置字段）还原扫描时的模式与跳过选项。
+_CHANGE_DATE_ONLY_STATUSES = frozenset({
+    FileStatus.PENDING_DATE_CHANGE.value,
+    FileStatus.NO_DATE_NEEDED.value,
+    FileStatus.PARSE_FAILED.value,
+    FileStatus.DATE_CHANGED.value,
+    FileStatus.DRY_RUN_DATE_CHANGED.value,
+})
+_RENAME_ONLY_STATUSES = frozenset({
+    FileStatus.PENDING_RENAME.value,
+    FileStatus.RENAMED.value,
+    FileStatus.DRY_RUN.value,
+    FileStatus.NO_RENAME_NEEDED.value,
+    FileStatus.HAS_DATE_IN_FILENAME.value,
+    FileStatus.SAME_AS_ORIGINAL.value,
+    FileStatus.NO_DATE_TAKEN.value,
+})
+
+
+def _status_value(status):
+    if isinstance(status, FileStatus):
+        return status.value
+    return status if isinstance(status, str) else None
+
+
+_MANUAL_STATUS_VALUES = frozenset({
+    FileStatus.MANUALLY_RENAMED.value,
+    FileStatus.MANUALLY_EDITED.value,
+})
+
+
+def _infer_rows(records):
+    for rec in records or []:
+        if not isinstance(rec, dict):
+            continue
+        if rec.get('manual_edit_date') or rec.get('manual_rename'):
+            continue
+        if _status_value(rec.get('status')) in _MANUAL_STATUS_VALUES:
+            continue
+        if rec.get('scan_error'):
+            continue
+        yield rec
+
+
+def _has_valid_original_date(rec):
+    val = rec.get('original_date')
+    if not isinstance(val, str) or not val.strip():
+        return False
+    try:
+        dt = parse_any_datetime(val.strip())
+    except Exception:
+        return False
+    return dt is not None and dt != datetime.min
+
+
+def infer_date_scan_options(records):
+    """从旧版日期 .igtscan 的逐文件 status 推断导出时的模式与跳过选项。
+
+    旧格式未保存 ``operation_mode`` 等字段，但每条记录的 status 由导出时的
+    模式与选项产生：
+    - 只出现「更改拍摄日期」专属状态 → operation_mode='change_date'；
+    - 只出现「重命名」专属状态 → operation_mode='rename_file'；
+    - 两类混杂或都未出现 → 无法判定（None，由调用方沿用当前界面设置）。
+    纯 SKIPPED（无专属状态）特判：重命名扫描下「无 EXIF 日期」或「文件名有日期
+    且勾选跳过」会整批 SKIPPED，而更改日期扫描（_classify_change_date）不产生
+    SKIPPED。因此所有非手动、非读取失败的 SKIPPED 记录均无有效 original_date
+    或带 new_date 时判定为 rename_file；若全部 SKIPPED 都有 original_date 且
+    无 new_date（如处理阶段保护备份跳过），保守返回 None 不猜测模式。
+    重命名模式下，同时有拍摄日期与文件名日期的记录若全为 SKIPPED 说明当时
+    勾选了「文件名有日期跳过」(True)，否则为 False；更改日期模式下，有拍摄
+    日期的记录若全为 NO_DATE_NEEDED 说明当时勾选了「跳过已有拍摄日期的文件」
+    (True)，否则为 False。样本不足时对应字段为 None。
+    """
+    info = {
+        'operation_mode': None,
+        'skip_files_with_date': None,
+        'skip_existing': None,
+    }
+    change_hits = 0
+    rename_hits = 0
+    skipped_recs = []
+    for rec in _infer_rows(records):
+        st = _status_value(rec.get('status'))
+        if st in _CHANGE_DATE_ONLY_STATUSES:
+            change_hits += 1
+        elif st in _RENAME_ONLY_STATUSES:
+            rename_hits += 1
+        elif st == FileStatus.SKIPPED.value:
+            skipped_recs.append(rec)
+    if change_hits and not rename_hits:
+        mode = 'change_date'
+    elif rename_hits and not change_hits:
+        mode = 'rename_file'
+    elif not change_hits and not rename_hits and skipped_recs:
+        rename_like = any(
+            (not _has_valid_original_date(r)) or bool(r.get('new_date'))
+            for r in skipped_recs)
+        if not rename_like:
+            return info
+        mode = 'rename_file'
+    else:
+        return info
+    info['operation_mode'] = mode
+
+    if mode == 'rename_file':
+        statuses = []
+        for rec in _infer_rows(records):
+            if not rec.get('original_date') or not rec.get('new_date'):
+                continue
+            st = _status_value(rec.get('status'))
+            if st is not None:
+                statuses.append(st)
+        if statuses:
+            if all(st == FileStatus.SKIPPED.value for st in statuses):
+                info['skip_files_with_date'] = True
+            elif any(st in _RENAME_ONLY_STATUSES for st in statuses):
+                info['skip_files_with_date'] = False
+    else:
+        statuses = []
+        for rec in _infer_rows(records):
+            if not rec.get('original_date'):
+                continue
+            st = _status_value(rec.get('status'))
+            if st is not None:
+                statuses.append(st)
+        if statuses:
+            if all(st == FileStatus.NO_DATE_NEEDED.value for st in statuses):
+                info['skip_existing'] = True
+            elif any(st in _CHANGE_DATE_ONLY_STATUSES
+                     and st != FileStatus.NO_DATE_NEEDED.value
+                     for st in statuses):
+                info['skip_existing'] = False
+    return info
 
 
 def _listing_has(listing_cache, directory, filename):
@@ -557,16 +741,32 @@ def _listing_has(listing_cache, directory, filename):
         else:
             exact = {n: n for n in names}
             lower = {}
+            nfc_lower = {}
             for n in names:
                 lower.setdefault(n.lower(), n)
-            listing_cache[directory] = (exact, lower)
+                # Unicode NFC 归一化 + 小写键：跨来源（Windows/JSON 的 NFC 名
+                # 对 macOS APFS listdir 的 NFD 分解名）仍能匹配并回填真实名称
+                nfc_lower.setdefault(unicodedata.normalize('NFC', n).lower(), n)
+            listing_cache[directory] = (exact, lower, nfc_lower)
     entry = listing_cache.get(directory)
     if entry is None:
         return False, None
-    exact, lower = entry
+    if len(entry) == 3:
+        exact, lower, nfc_lower = entry
+    else:
+        # 兼容外部预填的二元组缓存
+        exact, lower = entry
+        nfc_lower = None
     if filename in exact:
         return True, exact[filename]
     hit = lower.get(filename.lower())
+    if hit is not None:
+        return True, hit
+    if nfc_lower is None:
+        nfc_lower = {}
+        for _n in exact.values():
+            nfc_lower.setdefault(unicodedata.normalize('NFC', _n).lower(), _n)
+    hit = nfc_lower.get(unicodedata.normalize('NFC', filename).lower())
     if hit is not None:
         return True, hit
     return False, None
@@ -601,6 +801,32 @@ def _windows_rel_parts(path, src):
     if rel == '..' or rel.startswith('..\\'):
         return None
     parts = [seg for seg in re.split(r'[\\/]+', rel) if seg and seg != '.']
+    if not parts or any(seg == '..' for seg in parts):
+        return None
+    return parts
+
+
+def _is_posix_style_path(path):
+    """是否为 POSIX 风格绝对路径（以单个 '/' 开头，排除 '//' 开头 UNC）"""
+    return isinstance(path, str) and path.startswith('/') and not path.startswith('//')
+
+
+def _posix_rel_parts(path, src):
+    """把 POSIX 风格记录相对 POSIX 风格 source_folder 求相对路径段。
+
+    供 Windows 宿主导入 macOS/Linux 导出的 .igtscan 使用：Windows Py3.13 的
+    ``ntpath.isabs('/Users/...')`` 为 False、``ntpath`` 分隔符与 POSIX 不同，
+    统一用 posixpath 求相对段，返回 None 表示不在 source_folder 下。
+    """
+    try:
+        rel = posixpath.relpath(posixpath.normpath(path), posixpath.normpath(src))
+    except ValueError:
+        return None
+    if not rel or rel == '.' or posixpath.isabs(rel):
+        return None
+    if rel == '..' or rel.startswith('../'):
+        return None
+    parts = [seg for seg in rel.split('/') if seg and seg != '.']
     if not parts or any(seg == '..' for seg in parts):
         return None
     return parts
@@ -657,6 +883,8 @@ def relocate_scan_result_paths(paths, source_folder, filepath):
     win_host = (os.sep == '\\')
     # POSIX 宿主导入 Windows 导出结果：记录与 source 均为 Windows 风格路径
     foreign_mode = (not win_host) and _is_windows_style_path(src)
+    # Windows 宿主导入 macOS/Linux 导出结果：source 为 POSIX 绝对路径
+    posix_cross_mode = win_host and _is_posix_style_path(src)
 
     # 找出位于原扫描文件夹下且为绝对路径的记录索引与相对路径
     rel_map = {}
@@ -668,6 +896,15 @@ def relocate_scan_result_paths(paths, source_folder, filepath):
             if not _is_windows_style_path(p):
                 continue
             parts = _windows_rel_parts(p, src)
+            if parts:
+                foreign_rel_map[i] = parts
+            continue
+        if posix_cross_mode:
+            # 不依赖 Windows ntpath.isabs（Python 3.13 下对 '/...' 返回 False），
+            # 纯 posixpath 求相对段；不在 src 下的记录（跨来源/其它根）不计 stale
+            if not _is_posix_style_path(p):
+                continue
+            parts = _posix_rel_parts(p, src)
             if parts:
                 foreign_rel_map[i] = parts
             continue
@@ -688,6 +925,8 @@ def relocate_scan_result_paths(paths, source_folder, filepath):
         # Windows 导出包的 source_folder 末级目录名（如 D:\Photos → Photos）
         # 是候选新目录名，须用 ntpath 解析（宿主 posixpath 不识别反斜杠）
         src_base = ntpath.basename(ntpath.normpath(src))
+    elif posix_cross_mode:
+        src_base = posixpath.basename(posixpath.normpath(src))
     else:
         src_base = os.path.basename(os.path.normpath(src))
 

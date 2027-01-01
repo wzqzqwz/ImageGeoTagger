@@ -272,22 +272,21 @@ class TestR65ExifToolPathSafety:
         from PIL import Image
         Image.new('RGB', (8, 8)).save(buf, format='JPEG')
         jpeg_bytes = buf.getvalue()
-        cmds = []
+        calls = []
 
-        def fake_run(cmd, **kw):
-            cmds.append(list(cmd))
+        def fake_binary_run(tool, args, timeout=60):
+            calls.append((tool, list(args)))
             return SimpleNamespace(returncode=0, stdout=jpeg_bytes, stderr=b'')
 
         monkeypatch.setattr(sw, 'get_exiftool_cached', lambda: (True, '/fake/exiftool'))
-        monkeypatch.setattr(sw, 'exiftool_command', lambda tool, a: [tool] + list(a))
-        monkeypatch.setattr(sw.subprocess, 'run', fake_run)
+        monkeypatch.setattr(sw, 'run_exiftool_binary', fake_binary_run)
         monkeypatch.setattr(sw, '_open_image_bytes', lambda data, w, h: 'IMG')
 
         ret = sw._decode_via_exiftool_preview('-dash.nef', 100, 100)
         assert ret == 'IMG'
-        assert cmds and all('--' not in c for c in cmds)
-        for c in cmds:
-            path_arg = c[c.index('-b') + 2]
+        assert calls and all('--' not in args for _, args in calls)
+        for _, args in calls:
+            path_arg = args[args.index('-b') + 2]
             assert path_arg == os.path.abspath('-dash.nef')
             assert not path_arg.startswith('-')
 

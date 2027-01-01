@@ -18,7 +18,7 @@ icon_dir = os.path.join(app_dir, 'icons')
 exiftool_dir = os.path.join(app_dir, 'exiftool')
 
 # 从 __init__.py 动态读取版本号，避免发版时遗漏同步 spec 里的版本号
-_app_version = '3.1.69'
+_app_version = '3.1.70'
 try:
     _init_path = os.path.join(app_dir, '__init__.py')
     with open(_init_path, 'r', encoding='utf-8') as _f:
@@ -46,7 +46,9 @@ else:
         if os.path.isfile(cand):
             _icon_path = cand
             break
-_upx = shutil.which('upx') is not None
+# 默认禁用 UPX：避免随构建机是否安装 UPX 产生不可复现产物，以及压缩内置
+# Perl/Mach-O 破坏签名或启动的风险；确需压缩时显式设 IGT_UPX=1 开启
+_upx = os.environ.get('IGT_UPX', '0').strip().lower() in ('1', 'true', 'yes')
 
 # macOS 最低系统版本：官方发布产物为 arm64 且内置 Perl（minos 11.0），默认 11.0；
 # 自行在旧系统/Intel Mac 上打包且未放入内置 Perl 时默认 10.15（PyInstaller 6 下限），

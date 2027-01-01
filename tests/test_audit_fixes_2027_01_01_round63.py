@@ -351,7 +351,7 @@ class TestR63DetectReadsHeadOnly:
 # ---------------------------------------------------------------------------
 
 class TestR63ImportCancelAndClosePrompt:
-    def test_listdir_loop_checks_closing_each_iteration(
+    def test_import_does_not_listdir_record_dirs(
             self, tmp_path, monkeypatch):
         dirs = []
         items = []
@@ -373,14 +373,38 @@ class TestR63ImportCancelAndClosePrompt:
             # 只对记录所在目录计数（不拦截沙箱内部其它路径 listdir）
             if str(path) in {str(d) for d in dirs}:
                 calls['n'] += 1
-                if calls['n'] == 1:
-                    tab.app._closing = True
             return real_listdir(path)
 
         monkeypatch.setattr(dt.os, 'listdir', wrapped_listdir)
         tab._import_scan_result_thread(str(out), 'change_date', True, True)
-        assert calls['n'] == 1, '关窗后目录 listdir 循环应立即协作退出，不再继续扫剩余目录'
+        # 导入速度修复：不再对记录所在目录逐个 listdir（SMB 上会耗时数分钟），
+        # 目录索引完全由记录文件名在内存构造，导入结果立即应用
+        assert calls['n'] == 0
+        assert len(tab.files_to_process) == 5
+
+    def test_import_aborts_without_apply_when_closing_after_load(
+            self, tmp_path, monkeypatch):
+        items = []
+        for i in range(5):
+            items.append({'path': str(tmp_path / f'd{i}' / 'a.jpg'),
+                          'filename': 'a.jpg',
+                          'original_date': None, 'new_date': None})
+        out = tmp_path / 'many_dirs.igtscan'
+        srs.export_date_scan_result(str(out), items, source_folder=str(tmp_path))
+
+        tab = _make_date_tab(tmp_path)
+        real_load = dt.load_date_scan_result
+
+        def load_then_close(path):
+            res = real_load(path)
+            tab.app._closing = True
+            return res
+
+        monkeypatch.setattr(dt, 'load_date_scan_result', load_then_close)
+        tab._import_scan_result_thread(str(out), 'change_date', True, True)
+        # 关窗后不应用导入结果、不刷新预览、不改写列表
         assert tab.files_to_process == []
+        assert tab._preview_calls == []
 
     def test_update_import_progress_updates_progress_and_status(self, tmp_path):
         tab = _make_date_tab(tmp_path)

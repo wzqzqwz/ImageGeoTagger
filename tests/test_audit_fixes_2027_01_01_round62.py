@@ -127,7 +127,7 @@ def _write_export(tmp_path, rows, name='scan.igtscan', source_folder=''):
 # ---------------------------------------------------------------------------
 
 class TestR62DirIndexCompleteness:
-    def test_import_index_contains_full_dir_entries_and_preserves_main_thread_no_listdir(
+    def test_import_builds_provisional_index_without_listdir(
             self, tmp_path, monkeypatch):
         sub = tmp_path / 'sub'
         sub.mkdir()
@@ -144,28 +144,28 @@ class TestR62DirIndexCompleteness:
         ]
         out = _write_export(tmp_path, rows)
         tab = _make_tab(tmp_path, mode='rename_file')
+        tab._provisional_dir_entries = set()
+        real_listdir = os.listdir
+
+        def guard_listdir(p):
+            if os.path.abspath(str(p)) == os.path.abspath(str(sub)):
+                raise AssertionError('导入不得对目录 listdir（SMB 上极慢）')
+            return real_listdir(p)
+
+        monkeypatch.setattr(os, 'listdir', guard_listdir)
         tab._import_scan_result_thread(str(out), 'rename_file', False, False)
 
         entry = tab._dir_entries_cache.get(str(sub))
         assert entry is not None
         exact, lower = entry
-        for name in ('IMG_0001.CR3', 'IMG_0001.CR3.xmp', 'notes.txt', '2024-01-01_10-00-00'):
-            assert name in exact and name.lower() in lower
+        # 由扫描记录文件名构造的临时索引：已知本批扫描到的媒体文件名
+        assert raw.name in exact and raw.name.lower() in lower
+        assert str(sub) in tab._provisional_dir_entries
 
-        # 预览缓存命中持久目录索引后，主线程不再对目录 listdir
-        real_listdir = os.listdir
-
-        def guard_listdir(p):
-            if os.path.abspath(str(p)) == os.path.abspath(str(sub)):
-                raise AssertionError('main-thread must not listdir indexed dir')
-            return real_listdir(p)
-
+        # 主线程预览查重也只读内存临时索引，不再 listdir
         cache = tab._new_name_cache()
-        assert tab._path_exists(str(raw) + '.xmp', cache) is True
-        assert tab._path_exists(
-            str(sub / '2024-01-01_10-00-00'), cache) is True
-        monkeypatch.setattr(os, 'listdir', guard_listdir)
-        assert tab._path_exists(str(raw) + '.xmp', cache) is True
+        assert tab._path_exists(str(raw), cache) is True
+        assert tab._path_exists(str(sub / 'new_name.jpg'), cache) is False
 
     def test_import_then_batch_rename_moves_xmp_sidecar_end_to_end(
             self, tmp_path, monkeypatch):
@@ -218,33 +218,47 @@ class TestR62DirIndexCompleteness:
             encoding='utf-8') == 'SIDEcar-content'
         assert not xmp.exists(), '导入后批量重命名不得因残缺索引漏迁 .xmp'
 
-    def test_import_index_detects_conflict_added_on_disk_for_preview(
-            self, tmp_path):
+    def test_import_preview_detects_conflict_from_scan_records(
+            self, tmp_path, monkeypatch):
         sub = tmp_path / 'sub'
         sub.mkdir()
         src = sub / 'IMG_0001.JPG'
         src.write_bytes(b'a')
-        # 导出时目标名尚不存在；导出后外部新增了同名目标文件（不在 rows 里）
-        out = _write_export(tmp_path, [{
-            'path': str(src), 'filename': src.name,
-            'original_date': '2024-01-01 10:00:00',
-            'new_date': None, 'status': FileStatus.PENDING_RENAME,
-            'file_size': 1,
-        }])
-        # 目标文件在导出之后、导入之前落盘，导入 listdir 应将其纳入索引
-        extra = sub / '2024-01-01_10-00-00.JPG'
-        extra.write_bytes(b'occupies-target')
+        existing = sub / '2024-01-01_10-00-00.JPG'
+        existing.write_bytes(b'occupies-target')
+        out = _write_export(tmp_path, [
+            {'path': str(src), 'filename': src.name,
+             'original_date': '2024-01-01 10:00:00',
+             'new_date': None, 'status': FileStatus.PENDING_RENAME,
+             'file_size': 1},
+            {'path': str(existing), 'filename': existing.name,
+             'original_date': '2024-01-01 10:00:00',
+             'new_date': None, 'status': FileStatus.PENDING_RENAME,
+             'file_size': 17},
+        ])
         tab = _make_tab(tmp_path, mode='rename_file')
+        tab._provisional_dir_entries = set()
+        real_listdir = os.listdir
+
+        def guard_listdir(p):
+            if os.path.abspath(str(p)) == os.path.abspath(str(sub)):
+                raise AssertionError('导入不得对目录 listdir')
+            return real_listdir(p)
+
+        monkeypatch.setattr(os, 'listdir', guard_listdir)
         tab._import_scan_result_thread(str(out), 'rename_file', False, False)
 
         cache = tab._new_name_cache()
-        target = str(extra)
-        assert tab._path_exists(target, cache) is True
+        assert tab._path_exists(str(existing), cache) is True
         entry = cache[dt._dir_entries_key(str(sub))]
-        assert '2024-01-01_10-00-00.JPG' in entry[0]
+        assert existing.name in entry[0]
+        # 同批另一条记录已占用该目标名：预览应显示 _001 而不是覆盖冲突
+        tab._name_exists_cache = cache
+        fi = next(r for r in tab.files_to_process if r['path'] == str(src))
+        assert tab._compute_new_filename_display(fi) == '2024-01-01_10-00-00_001.JPG'
 
-    def test_import_unlistable_dir_omitted_from_index_not_partial(
-            self, tmp_path):
+    def test_import_unmounted_dir_entry_is_marked_provisional(
+            self, tmp_path, monkeypatch):
         missing_dir = str(tmp_path / 'not_mounted')
         ghost = os.path.join(missing_dir, 'a.jpg')
         out = _write_export(tmp_path, [{
@@ -253,11 +267,23 @@ class TestR62DirIndexCompleteness:
             'status': FileStatus.PENDING_RENAME, 'file_size': None,
         }])
         tab = _make_tab(tmp_path, mode='rename_file')
+        tab._provisional_dir_entries = set()
+        real_listdir = os.listdir
+
+        def guard_listdir(p):
+            if str(p) == missing_dir:
+                raise AssertionError('导入不得对目录 listdir')
+            return real_listdir(p)
+
+        monkeypatch.setattr(os, 'listdir', guard_listdir)
         tab._import_scan_result_thread(str(out), 'rename_file', False, False)
-        # 列举失败的目录不能写入「只含媒体文件名」的残缺索引
-        assert missing_dir not in tab._dir_entries_cache
+
+        # 未挂载目录仍按记录建临时索引，但登记为 provisional：
+        # 预览可查重且不访问磁盘，批量重命名不得据此误判 sidecar 不存在
+        assert missing_dir in tab._dir_entries_cache
+        assert missing_dir in tab._provisional_dir_entries
         cache = tab._new_name_cache()
-        assert tab._path_exists(ghost, cache) is False
+        assert tab._path_exists(ghost, cache) is True
 
 
 # ---------------------------------------------------------------------------

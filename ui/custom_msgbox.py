@@ -77,8 +77,10 @@ class _MessageBoxDialog:
     """通用的应用程序内对话框"""
 
     def __init__(self, title, message, parent=None, dialog_type='info',
-                 yes_label=None, no_label=None, default_yes=False):
-        self.result = False
+                 yes_label=None, no_label=None, default_yes=False,
+                 extra_label=None):
+        self._three_mode = extra_label is not None
+        self.result = 'cancel' if self._three_mode else False
         _temp_root = None
 
         if not _parent_usable(parent):
@@ -127,7 +129,25 @@ class _MessageBoxDialog:
         btn_frame = ttk.Frame(main)
         btn_frame.pack(pady=(10, 0))
 
-        if yes_label is not None or no_label is not None:
+        if extra_label is not None:
+            # 三态选择模式：左肯定、中否定、右取消；Esc/关窗均返回 'cancel'
+            self._question_mode = True
+            texts = [
+                yes_label if yes_label is not None else _("是"),
+                no_label if no_label is not None else _("否"),
+                extra_label,
+            ]
+            # 等宽动态宽度：取最长标签字符数 + 2，下限 10，避免俄/西/法等长标签被截字
+            btn_width = max(10, max(len(str(t)) for t in texts) + 2)
+            ttk.Button(btn_frame, text=texts[0],
+                       width=btn_width, command=self._on_yes).pack(side=tk.LEFT, padx=5)
+            ttk.Button(btn_frame, text=texts[1],
+                       width=btn_width, command=self._on_no).pack(side=tk.LEFT, padx=5)
+            ttk.Button(btn_frame, text=texts[2], width=btn_width,
+                       command=self._on_close).pack(side=tk.LEFT, padx=5)
+            self.window.bind('<Return>', lambda e: self._on_yes())
+            self.window.bind('<Escape>', lambda e: self._on_close())
+        elif yes_label is not None or no_label is not None:
             # 自定义按钮文字，顺序与 askyesno 一致：左「是」类肯定、右「否」类否定
             self._question_mode = True
             ttk.Button(btn_frame, text=yes_label if yes_label is not None else _("是"),
@@ -166,15 +186,17 @@ class _MessageBoxDialog:
                 pass
 
     def _on_yes(self):
-        self.result = True
+        self.result = 'yes' if self._three_mode else True
         self.window.destroy()
 
     def _on_no(self):
-        self.result = False
+        self.result = 'no' if self._three_mode else False
         self.window.destroy()
 
     def _on_close(self):
-        if hasattr(self, '_question_mode') and self._question_mode:
+        if self._three_mode:
+            self.result = 'cancel'
+        elif hasattr(self, '_question_mode') and self._question_mode:
             self.result = False
         self.window.destroy()
 
@@ -291,3 +313,18 @@ def askyesno_labels(title, message, yes_label, no_label, parent=None,
                             yes_label=yes_label, no_label=no_label,
                             default_yes=default_yes)
     return bool(dlg.result)
+
+
+def askthree_labels(title, message, yes_label, no_label, cancel_label=None,
+                    parent=None, dialog_type='question'):
+    """三按钮自定义标签模态对话框，返回 ``'yes'`` / ``'no'`` / ``'cancel'``。
+
+    与 ``askyesno_labels`` 不同，Esc、窗口关闭与异常无可用父窗口均明确返回
+    ``'cancel'``（不会与 ``'no'`` 混淆）。用于非 macOS 下「选文件 / 选目录 /
+    取消」这类三态选择场景。
+    """
+    dlg = _MessageBoxDialog(
+        title, message, parent, dialog_type,
+        yes_label=yes_label, no_label=no_label,
+        extra_label=cancel_label if cancel_label is not None else _("取消"))
+    return dlg.result if dlg.result in ('yes', 'no') else 'cancel'

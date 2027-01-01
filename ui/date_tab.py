@@ -29,7 +29,7 @@ from config import (
 )
 from utils.io_pool import io_pool, IoPoolShutdownError
 from ui.dialogs import (
-    EditShootingDateDialog, CompletionDialog
+    EditShootingDateDialog, CompletionDialog, format_delete_failure_lines
 )
 from ui.slideshow import SlideshowWindow
 from utils.platform_utils import (
@@ -45,6 +45,7 @@ from services.scan_result_service import (
     export_date_scan_result, load_date_scan_result,
     detect_scan_result_kind, SCAN_KIND_GEO,
     relocate_scan_result_paths, format_relocation_notice,
+    infer_date_scan_options,
 )
 from models.media_file import FileStatus, status_text, status_sort_key
 try:
@@ -194,11 +195,12 @@ def _validate_new_filename(name, system=None):
     elif '/' in name:
         return _("文件名不能包含路径分隔符")
     if system == 'Windows':
-        if not re.match(r'^[^<>:"/\\|?*]+$', name):
+        # Windows 同时禁止 ASCII 控制字符 \x00-\x1f 与 <>:"/\|?*
+        if not re.match(r'^[^<>:"/\\|?*\x00-\x1f]+$', name):
             return _("文件名包含非法字符")
-        # Windows 同时保留 COM¹²³ / LPT¹²³（上标 ¹²³）设备名，一并拦截
+        # Windows 同时保留 COM¹²³ / LPT¹²³（上标 ¹²³）与 CONIN$/CONOUT$ 设备名，一并拦截
         if name.endswith((' ', '.')) or re.match(
-                r'^(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(\..*)?$',
+                r'^(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³]|CONIN\$|CONOUT\$)(\..*)?$',
                 name, re.IGNORECASE):
             return _("文件名包含非法字符")
     elif system == 'Darwin':
@@ -339,6 +341,19 @@ def _make_dir_entries(names):
     return exact, {name.lower() for name in exact}
 
 
+class _ImportedDirEntries(dict):
+    """导入时传给主线程的目录索引容器，附带 provisional 目录集合。
+
+    保持 _apply_import_results 五参数签名兼容既有调用/测试桩；provisional
+    集合随同一对象原子传递，不通过 worker 直接写 self 属性。
+    """
+    __slots__ = ('provisional_dirs',)
+
+    def __init__(self, *args, provisional_dirs=(), **kwargs):
+        super().__init__(*args, **kwargs)
+        self.provisional_dirs = set(provisional_dirs)
+
+
 def _dir_entries_case_insensitive(dir_path, sample_names, cache):
     """返回按小写集合判重是否与 ``os.path.exists`` 一致（纯平台规则，零磁盘调用）。
 
@@ -374,6 +389,10 @@ class DateTab:
         self.rename_suffix.trace_add('write', self._on_rename_params_change_delayed)
         self.skip_files_with_date = tk.BooleanVar(value=True)
         self.files_to_process = []
+        # 导入 .igtscan 时由记录文件名在内存中构造的目录索引不是真实目录
+        # listdir 结果（不含 .xmp/非媒体/子目录，可能落后于导出后的磁盘变化）：
+        # 这些目录登记在此集合中，批量重命名侧车预判不得据此认为「无 .xmp」
+        self._provisional_dir_entries = set()
         # 预览/刷新重命名目标名时的存在性缓存（每次预览重建，worker 处理期间为 None）
         self._name_exists_cache = None
 
@@ -1254,13 +1273,9 @@ class DateTab:
 
     @staticmethod
     def _failure_detail_lines(failed):
-        lines = []
-        for p, err in failed[:10]:
-            reason = format_write_error(Exception(str(err)), str(p))
-            lines.append(os.path.basename(str(p)) + " - " + reason)
-        if len(failed) > 10:
-            lines.append("...")
-        return lines
+        # 多选大批文件失败时按原因归并压缩弹窗行数，避免弹窗过长；完整
+        # 明细仍逐条写入日志
+        return format_delete_failure_lines(failed)
 
     @staticmethod
     def _is_missing_trash_failure(err):
@@ -1268,8 +1283,14 @@ class DateTab:
         return str(err or '').strip() == _('文件不存在')
 
     def _failure_summary_body(self, success, failed):
-        return (_("已将 ") + str(success) + _(" 个文件移至回收站") + "\n\n"
-                + _("失败: ") + "\n".join(self._failure_detail_lines(failed)))
+        items = list(failed or ())
+        header = _("已将 ") + str(success) + _(" 个文件移至回收站")
+        detail = "\n".join(self._failure_detail_lines(items))
+        if len(items) > 3:
+            # 失败过多时只提示总数与压缩后的示例原因，避免撑大确认弹窗
+            return (header + "\n\n" + _("失败: ") + str(len(items))
+                    + _(" 个文件") + "\n" + detail)
+        return header + "\n\n" + _("失败: ") + detail
 
     def _apply_delete_results(self, success, failed, paths):
         failed_list = list(failed or ())
@@ -1601,10 +1622,16 @@ class DateTab:
                 continue
             _dir_key = _dir_entries_key(os.path.dirname(file_path))
             _entry = batch_exists_cache.get(_dir_key)
-            if _entry is not None:
+            _base_dir = os.path.dirname(file_path)
+            # 仅真实 listdir/扫描得到的完整目录索引才能证明 .xmp 不存在；
+            # 导入时由记录文件名构造的 provisional 索引不含 .xmp，必须让
+            # worker 对侧车做实时检查，避免漏迁 sidecar
+            _provisional = getattr(self, '_provisional_dir_entries', None)
+            if (_entry is not None
+                    and not (_provisional and _base_dir in _provisional)):
                 _xmp_name = os.path.basename(file_path) + '.xmp'
                 _ci = _dir_entries_case_insensitive(
-                    os.path.dirname(file_path), _entry[0], batch_exists_cache)
+                    _base_dir, _entry[0], batch_exists_cache)
                 if _xmp_name not in _entry[0] and not (
                         _ci and _xmp_name.lower() in _entry[1]):
                     sidecar_absent[file_path] = True
@@ -1906,13 +1933,17 @@ class DateTab:
             scan_mode = self.operation_mode.get()
             scan_skip_with_date = self.skip_files_with_date.get()
             scan_skip_existing = self.skip_existing.get()
+            # 立即清空旧预览：导入可能耗时数十秒，期间继续显示上一次列表会
+            # 被误认为本次导入的数据；files_to_process 保留供失败时恢复预览
+            self._clear_preview_for_import()
             self.status_var.set(_("正在导入扫描结果..."))
             self.progress_var.set(0)
             self._set_ui_processing_state(True)
             self._append_log(_("正在导入扫描结果...") + "\n")
             thread = threading.Thread(
                 target=self._import_scan_result_thread,
-                args=(filepath, scan_mode, scan_skip_with_date, scan_skip_existing),
+                args=(filepath, scan_mode, scan_skip_with_date,
+                      scan_skip_existing, True),
                 daemon=True)
             self.app.register_thread(thread)
             thread.start()
@@ -1920,6 +1951,10 @@ class DateTab:
             self._scanning = False
             self._importing = False
             self.app.release_processing()
+            try:
+                self._restore_preview_after_failed_import()
+            except Exception:
+                log_exc()
             self._set_ui_processing_state(False)
             raise
         return True
@@ -2002,11 +2037,113 @@ class DateTab:
         self.status_var.set(
             _("正在导入扫描结果...") + f" {done_dirs}/{total_dirs}")
 
+    def _clear_preview_for_import(self):
+        """导入开始即清空预览树显示，避免长耗时导入期间继续展示旧列表。
+
+        仅清空树及行索引，不改动 files_to_process / 目录索引 / 来源目录；
+        导入失败时由 _restore_preview_after_failed_import 重建原预览。
+        """
+        self._import_preview_cleared = False
+        tree = getattr(self, 'date_tree', None)
+        if tree is None:
+            return
+        try:
+            children = tree.get_children()
+            if children:
+                tree.delete(*children)
+                self._import_preview_cleared = True
+                self._date_row_index = {}
+        except Exception:
+            log_exc()
+
+    def _restore_preview_after_failed_import(self):
+        """导入未应用结果时恢复被 _clear_preview_for_import 清空的预览"""
+        if not getattr(self, '_import_preview_cleared', False):
+            return
+        self._import_preview_cleared = False
+        try:
+            if getattr(self, 'files_to_process', None):
+                self._update_preview()
+            else:
+                self._date_row_index = {}
+        except Exception:
+            log_exc()
+
+    def _sync_imported_scan_options(self, mode=None, skip_with_date=None,
+                                    skip_existing=None, rename_prefix=None,
+                                    rename_suffix=None):
+        """主线程：把界面模式/跳过选项/重命名前后缀恢复为 .igtscan 记录的原值。
+
+        旧版 .igtscan 未保存这些字段时传 None，对应项保持当前界面设置不变。
+        仅在模式真正变化时刷新模式相关布局/列可见性；预览由随后的
+        _apply_import_results 一次性重建。
+        """
+        mode_changed = False
+        op_var = getattr(self, 'operation_mode', None)
+        if (mode in ('change_date', 'rename_file') and op_var is not None
+                and hasattr(op_var, 'get') and hasattr(op_var, 'set')):
+            try:
+                if op_var.get() != mode:
+                    op_var.set(mode)
+                    mode_changed = True
+            except Exception:
+                log_exc()
+            if mode_changed or getattr(self, '_applied_mode', None) != mode:
+                self._applied_mode = mode
+        for attr, val in (('skip_files_with_date', skip_with_date),
+                          ('skip_existing', skip_existing)):
+            if not isinstance(val, bool):
+                continue
+            var = getattr(self, attr, None)
+            if var is not None and hasattr(var, 'set'):
+                try:
+                    var.set(val)
+                except Exception:
+                    log_exc()
+        params_changed = False
+        for attr, val in (('rename_prefix', rename_prefix),
+                          ('rename_suffix', rename_suffix)):
+            if not isinstance(val, str):
+                continue
+            var = getattr(self, attr, None)
+            if var is not None and hasattr(var, 'get') and hasattr(var, 'set'):
+                try:
+                    if var.get() != val:
+                        var.set(val)
+                        params_changed = True
+                except Exception:
+                    log_exc()
+        if params_changed:
+            # 变量 trace 会延迟调度 _refresh_new_filenames；导入结果即将由
+            # _apply_import_results 一次性重建预览，取消该延迟刷新避免重复遍历
+            after_id = getattr(self, '_rename_after_id', None)
+            root = getattr(self.app, 'root', None)
+            if after_id is not None and root is not None:
+                try:
+                    root.after_cancel(after_id)
+                except Exception:
+                    pass
+            try:
+                self._rename_after_id = None
+            except Exception:
+                pass
+        if mode_changed:
+            apply_ui = getattr(self, '_apply_mode_ui', None)
+            if callable(apply_ui):
+                try:
+                    apply_ui()
+                except Exception:
+                    log_exc()
+
     def _apply_import_results(self, rows, dir_entries, source_folder,
                               status_msg, summary):
         """主线程单次回调原子应用导入结果（列表、目录索引、来源目录、预览）"""
+        self._import_preview_cleared = False
         self.files_to_process = rows
         self._dir_entries_cache = dir_entries
+        provisional = getattr(dir_entries, 'provisional_dirs', None)
+        self._provisional_dir_entries = (
+            set(provisional) if provisional else set())
         self._pending_preview_dir_entries = None
         self._last_scan_folder = source_folder
         self._update_preview()
@@ -2015,7 +2152,8 @@ class DateTab:
         self._append_log(summary)
 
     def _fail_import_scan(self, reason):
-        """主线程统一提示导入失败（保留原列表与目录索引）"""
+        """主线程统一提示导入失败（保留原列表与目录索引并恢复原预览）"""
+        self._restore_preview_after_failed_import()
         self.status_var.set(_("失败: ") + reason)
         messagebox.showerror(
             _("错误"), _("导入扫描结果时出错: ") + reason)
@@ -2027,13 +2165,20 @@ class DateTab:
         self._set_ui_processing_state(False)
 
     def _import_scan_result_thread(self, filepath, scan_mode,
-                                   scan_skip_with_date, scan_skip_existing):
+                                   scan_skip_with_date, scan_skip_existing,
+                                   infer_legacy=False):
         """后台读取 .igtscan 并在内存构表，主线程单次回调原子替换并刷新预览。
 
-        不对媒体文件逐个 stat 或读 EXIF；仅在后台线程对每个涉及的目录做
-        一次 os.listdir 收集完整目录项（含 .xmp/非媒体文件/子目录），保证
-        预填的 _dir_entries_cache 不会误判 sidecar_absent 或同名冲突。
-        目录当前不可列举时不写入残缺索引，交由 _path_exists 按需兜底。
+        不逐媒体文件 stat、读 EXIF，也不枚举原扫描目录（仅当原目录已不存在、
+        做路径重定位匹配时读取候选新目录）：仅解析 JSON 并在内存
+        中按记录文件名构造目录索引（导入耗时与文件是否位于慢速 SMB 网络盘
+        无关，与地理页导入一致）。目录索引条目仅来自扫描记录，不含 .xmp/非
+        媒体文件/子目录，且可能是导出后磁盘变化的旧快照：这些目录登记在
+        _provisional_dir_entries 中，只用于预览名称去重（O(1) 内存查表），
+        实际重命名仍由 worker 实时防冲突并重试 _001，侧车移动也不会因缺
+        索引被误跳过。若本会话已有真实 listdir 得到的持久索引则直接复用。
+        若 .igtscan 保存了导出时的操作模式/跳过选项/重命名前后缀，则按导出时
+        设置重算状态并在应用前先同步界面控件，使导入显示与导出结果一致。
         worker 线程不直接改写 self 的列表/索引/UI 标志，失败时保留原数据。
         """
         try:
@@ -2041,9 +2186,40 @@ class DateTab:
                 return
             records, meta = load_date_scan_result(filepath)
             source_folder = meta.get('source_folder') or ''
+            # 恢复导出时记录的模式/选项（旧文件缺省为 None，沿用当前界面值）
+            saved_mode = meta.get('operation_mode')
+            saved_swd = meta.get('skip_files_with_date')
+            saved_sse = meta.get('skip_existing')
+            saved_prefix = meta.get('rename_prefix')
+            saved_suffix = meta.get('rename_suffix')
+            has_saved_opts = (
+                saved_mode is not None or isinstance(saved_swd, bool)
+                or isinstance(saved_sse, bool)
+                or isinstance(saved_prefix, str)
+                or isinstance(saved_suffix, str))
+            if not has_saved_opts and infer_legacy:
+                # 旧版 .igtscan 无设置字段：由逐文件 status/日期推断导出时的
+                # 模式与跳过选项，避免默认「更改拍摄日期」模式下导入重命名
+                # 扫描结果时全部误显示为「无需更改日期」
+                inferred = infer_date_scan_options(records)
+                saved_mode = inferred.get('operation_mode')
+                saved_swd = inferred.get('skip_files_with_date')
+                saved_sse = inferred.get('skip_existing')
+                has_saved_opts = (
+                    saved_mode is not None or isinstance(saved_swd, bool)
+                    or isinstance(saved_sse, bool))
+            eff_mode = (saved_mode if saved_mode in ('change_date', 'rename_file')
+                        else scan_mode)
+            eff_swd = (saved_swd if isinstance(saved_swd, bool)
+                       else scan_skip_with_date)
+            eff_sse = (saved_sse if isinstance(saved_sse, bool)
+                       else scan_skip_existing)
             resolved_paths, loc_info = relocate_scan_result_paths(
                 [r['path'] for r in records], source_folder, filepath)
             parent_dirs = set()
+            # 仅用记录里的文件名在内存中构造临时目录索引，完全不访问磁盘：
+            # 导入快慢不再受目录数量/网络盘 listdir 延迟影响
+            provisional_entries = {}
             rows = []
             for rec_idx, rec in enumerate(records):
                 path = resolved_paths[rec_idx]
@@ -2053,6 +2229,13 @@ class DateTab:
                 parent_dir = os.path.dirname(path)
                 if parent_dir:
                     parent_dirs.add(parent_dir)
+                    entry = provisional_entries.get(parent_dir)
+                    if entry is None:
+                        entry = (set(), set())
+                        provisional_entries[parent_dir] = entry
+                    if filename:
+                        entry[0].add(filename)
+                        entry[1].add(str(filename).lower())
 
                 manual_edit = bool(rec.get('manual_edit_date'))
                 manual_ren = bool(rec.get('manual_rename'))
@@ -2074,11 +2257,11 @@ class DateTab:
                               else FileStatus.MANUALLY_EDITED)
                 else:
                     existing = _parse_original_date_dt(original_date)
-                    if scan_mode == "change_date":
+                    if eff_mode == "change_date":
                         status = _classify_change_date(
-                            existing, bool(new_date), scan_skip_existing)
+                            existing, bool(new_date), eff_sse)
                     else:
-                        if (scan_skip_with_date
+                        if (eff_swd
                                 and parse_datetime_from_filename(filename)):
                             status = FileStatus.SKIPPED
                         elif existing is None or existing == datetime.min:
@@ -2103,33 +2286,30 @@ class DateTab:
                     fi['status_detail'] = rec.get('status_detail', '')
                 rows.append(fi)
 
-            # 后台线程一次性收集目录全部条目（与正常扫描 list(fs)+child_dirs
-            # 口径一致），格式 dict[dir, (set(exact), set(lower))]，供主线程
-            # 预览/批量预检 O(1) 查重而无需再向网络盘 listdir
+            # 目录索引：优先复用本会话已由真实 listdir/扫描遍历得到的持久
+            # 索引（条目完整）；没有的目录以记录文件名临时索引兜底并登记为
+            # provisional（不向磁盘 listdir，保证导入与地理页一样快）。
             dir_entries = {}
-            total_dirs = len(parent_dirs)
-            last_prog_ts = time.monotonic()
-            for done_idx, _d in enumerate(sorted(parent_dirs), 1):
-                # 每轮迭代检查关窗标志：纯读取导入在慢速网络盘多目录场景下
-                # 也能快速响应退出，不再继续向无关闭循环外列目录
-                if getattr(self.app, '_closing', False):
-                    return
-                try:
-                    _names = os.listdir(_d)
-                except OSError:
-                    # 目录不可列举（移动/卸载/权限）：不写入残缺索引，
-                    # _path_exists 未命中缓存时会自行 listdir/stat 兜底
-                    continue
-                _exact, _lower = _make_dir_entries(_names)
-                dir_entries[_d] = (set(_exact), set(_lower))
-                # 时间节流进度投递（>=0.2s 一次且不抢在最终应用回调之前占据
-                # 首槽位）：快目录无额外回调，慢 SMB 目录持续反馈进度
-                now = time.monotonic()
-                if total_dirs and done_idx < total_dirs and now - last_prog_ts >= 0.2:
-                    last_prog_ts = now
-                    self.app.post_to_ui(
-                        lambda d=done_idx, n=total_dirs:
-                        self._update_import_progress(d, n))
+            provisional_dirs = set()
+            existing_cache = getattr(self, '_dir_entries_cache', None) or {}
+            old_provisional = getattr(self, '_provisional_dir_entries', None)
+            old_provisional = set(old_provisional) if old_provisional else set()
+            for _d in sorted(parent_dirs):
+                cached = existing_cache.get(_d)
+                if cached is not None and _d not in old_provisional:
+                    try:
+                        _exact, _lower = cached
+                        dir_entries[_d] = (set(_exact), set(_lower))
+                        continue
+                    except (TypeError, ValueError):
+                        pass
+                prov = provisional_entries.get(_d)
+                if prov is None:
+                    prov = (set(), set())
+                dir_entries[_d] = (set(prov[0]), set(prov[1]))
+                provisional_dirs.add(_d)
+            dir_entries = _ImportedDirEntries(
+                dir_entries, provisional_dirs=provisional_dirs)
 
             effective_source = (loc_info.get('new_root')
                                 if loc_info.get('rebased_count') else source_folder)
@@ -2140,14 +2320,24 @@ class DateTab:
             summary += _("来源文件") + ": " + os.path.basename(filepath) + "\n"
             if source_folder:
                 summary += _("原扫描文件夹") + ": " + source_folder + "\n"
+            if saved_mode is not None:
+                mode_label = (_("更改拍摄日期") if eff_mode == "change_date"
+                              else _("重命名文件"))
+                summary += _("操作模式") + ": " + mode_label + "\n"
             summary += _("导入完成: ") + str(total) + _(" 个文件") + "\n\n"
             summary += format_relocation_notice(loc_info)
 
             if getattr(self.app, '_closing', False):
                 return
+            if has_saved_opts:
+                # 先于结果应用投递：队列 FIFO 保证主线程先同步模式/选项再刷新预览
+                self.app.post_to_ui(
+                    lambda m=eff_mode, swd=eff_swd, sse=eff_sse,
+                    rp=saved_prefix, rs=saved_suffix:
+                    self._sync_imported_scan_options(m, swd, sse, rp, rs))
             self.app.post_to_ui(
-                lambda r=rows, de=dir_entries, sf=effective_source, sm=status_msg, s=summary:
-                self._apply_import_results(r, de, sf, sm, s))
+                lambda r=rows, de=dir_entries, sf=effective_source, sm=status_msg,
+                s=summary: self._apply_import_results(r, de, sf, sm, s))
         except Exception as e:
             log_exc()
             reason = format_write_error(e, filepath, action='read')
@@ -2337,6 +2527,8 @@ class DateTab:
                 }
             except Exception:
                 self._dir_entries_cache = {}
+            # 真实遍历得到的完整索引：清除导入时由记录构造的 provisional 标记
+            self._provisional_dir_entries = set()
             self._pending_preview_dir_entries = (
                 dir_entries if scan_mode == "rename_file" else None)
             self.app.post_to_ui(lambda r=results: setattr(self, 'files_to_process', r))
@@ -2692,12 +2884,16 @@ class DateTab:
                 pass
 
     def _path_exists(self, path, cache):
-        """带目录索引缓存的路径存在性判断。
+        """带目录索引缓存的路径存在性判断（预览阶段零 listdir 契约）。
 
-        cache 为 None 时（worker 实时判断）保持原 os.path.exists 行为。
-        主线程预览传入 cache：首次访问某目录时只 listdir 一次并缓存
-        文件名集合，后续候选名用 O(1) 集合查询，避免每个文件都向
-        网络盘（SMB/NFS）发一次 stat 造成界面长时间卡死。
+        - cache 为 None（worker 实时判断）：直接用 os.path.exists 实时查磁盘。
+        - 主线程预览经 _new_name_cache() 预填 cache：目录键已存在于 cache 时
+          （含导入产生的 provisional 预填索引）只做 O(1) 内存集合查询，绝不
+          listdir/stat 网络盘；对快照外磁盘文件可能返回 False（预览名可能与
+          最终落盘名差一个 _001 后缀），实际重命名由 worker 实时 no-clobber
+          与 _001 重试兜底，provisional 标记也不会因此清除（避免漏迁 .xmp）。
+        - 仅当调用方传入未含该目录键的 cache 时，才做一次 os.listdir 填充
+          持久索引并清除该目录的 provisional 标记。
         """
         if cache is None:
             return os.path.exists(path)
@@ -2722,6 +2918,10 @@ class DateTab:
                 store = {}
                 self._dir_entries_cache = store
             store[parent] = (set(entry[0]), set(entry[1]))
+            # 真实 listdir 结果已覆盖该目录：不再视为 provisional 残缺索引
+            prov = getattr(self, '_provisional_dir_entries', None)
+            if prov:
+                prov.discard(parent)
         exact, lower = entry
         ci = _dir_entries_case_insensitive(parent, exact, cache)
         exists = name in exact or (ci and name.lower() in lower)
@@ -3609,6 +3809,20 @@ class DateTab:
                 snapshot = _snapshot_date_rows(self.files_to_process)
             ext = os.path.splitext(filename)[1].lower()
             mode = self.operation_mode.get()
+
+            def _var_val(name, default=None):
+                var = getattr(self, name, None)
+                if var is None or not hasattr(var, 'get'):
+                    return default
+                try:
+                    return var.get()
+                except Exception:
+                    return default
+
+            skip_with_date_val = _var_val('skip_files_with_date')
+            skip_existing_val = _var_val('skip_existing')
+            prefix_val = _var_val('rename_prefix', '')
+            suffix_val = _var_val('rename_suffix', '')
         except Exception:
             self.app.release_processing()
             raise
@@ -3618,7 +3832,12 @@ class DateTab:
                 if ext == SCAN_RESULT_EXTENSION:
                     export_date_scan_result(
                         filename, snapshot,
-                        source_folder=getattr(self, '_last_scan_folder', '') or '')
+                        source_folder=getattr(self, '_last_scan_folder', '') or '',
+                        operation_mode=mode,
+                        skip_files_with_date=skip_with_date_val,
+                        skip_existing=skip_existing_val,
+                        rename_prefix=prefix_val,
+                        rename_suffix=suffix_val)
                 elif ext == '.txt':
                     with open(filename, 'w', encoding='utf-8', newline='') as f:
                         f.write(_("媒体文件处理结果报告") + "\n")

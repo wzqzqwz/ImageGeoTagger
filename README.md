@@ -11,7 +11,7 @@
 - **拖放支持** - 直接将文件夹拖入路径输入框
 - **导出** - 导出处理结果为 CSV/TXT/GPX/JSON 格式；地理位置处理页与日期处理页的「导出结果」均提供「扫描结果」文件类型（`.igtscan`），用于缓存扫描结果、避免大量文件重复扫描：
   - **地理位置处理页**：保存「提取图像信息」得到的拍摄日期、GPS、文件大小与 GPX 轨迹点；之后在「文件夹路径」中导入该 `.igtscan` 文件（macOS 可点击「浏览...」直接选择；Windows/Linux 的系统浏览框仅支持选文件夹，请把 `.igtscan` 路径填入、直接拖入或粘贴路径），再点击「提取图像信息」即可直接导入，跳过重复扫描与元数据提取
-  - **日期处理页**：保存扫描得到的拍摄日期（`original_date`）、文件名解析日期（`new_date`）、文件大小、读取失败占位标记以及手动编辑/手动重命名标记；之后在「文件夹路径」中导入该 `.igtscan` 文件（macOS 可点击「浏览...」混选；Windows/Linux 浏览框同样仅支持选文件夹，请填入/拖放/粘贴 `.igtscan` 路径），再点击「扫描文件」即可直接导入——导入不逐文件 stat 或重读 EXIF（仅在后台按目录做一次完整列目录以构建索引，保证 `.xmp` sidecar 随迁与同名冲突判断准确）；普通记录按当前模式与跳过选项重新计算状态，手动修改过的记录保留手动标记与状态、不会被旧文件名日期覆盖；导入失败保留原列表。注意：因导入刻意不做逐文件 stat，不会回退读取文件系统创建/修改时间兜底，无 EXIF 拍摄日期的文件在重命名模式下会按「跳过」处理（若在更改日期模式导出后导入重命名尤为如此）；如需文件系统时间回退请直接扫描文件夹
+  - **日期处理页**：保存扫描得到的拍摄日期（`original_date`）、文件名解析日期（`new_date`）、文件大小、读取失败占位标记以及手动编辑/手动重命名标记；之后在「文件夹路径」中导入该 `.igtscan` 文件（macOS 可点击「浏览...」混选；Windows/Linux 浏览框同样仅支持选文件夹，请填入/拖放/粘贴 `.igtscan` 路径），再点击「扫描文件」即可直接导入——导入不逐文件 stat、不重读 EXIF，也不在预览阶段列目录枚举原扫描文件夹（在内存中按导入记录的文件名构建 provisional 临时预览索引，保证导入与预览在慢速网络盘上不卡顿；因此未记录进快照的同名文件或 `.xmp` sidecar 以实际写入/改名 worker 实时检查为准，由 worker 实时防覆盖并自动追加 `_001` 后缀、侧车实时随迁，不会因预览索引缺项漏迁 `.xmp`）；导出时保存了模式与跳过选项的新版文件会恢复导出时的操作模式、跳过选项与重命名前后缀（无设置字段的旧版文件由记录状态推断，推断不出才沿用当前界面设置），普通记录按上述模式与跳过选项重新计算状态，手动修改过的记录保留手动标记与状态、不会被旧文件名日期覆盖；导入失败保留原列表。注意：因导入刻意不做逐文件 stat，不会回退读取文件系统创建/修改时间兜底，无 EXIF 拍摄日期的文件在重命名模式下会按「跳过」处理（若在更改日期模式导出后导入重命名尤为如此）；如需文件系统时间回退请直接扫描文件夹
   - **文件路径位置说明**：`.igtscan` 默认记录导出时的绝对路径。原扫描文件夹仍在磁盘上时，导入后继续使用原路径；若原文件夹已被移动/重命名而 `.igtscan` 随文件一起放入新目录（或放在新目录旁的同名子文件夹中），导入会在后台按目录列项（不逐文件 stat）自动把匹配到同名文件的记录重定位到新目录，并在导入摘要中注明重定位条数与目标目录；若原目录不存在且未能重定位，摘要中会明确警告仍沿用旧路径的记录条数，请在写入/改名前先核对路径
   - 两类 `.igtscan` 使用独立的格式标识（地理页文件含 GPS/轨迹，日期页文件含文件名日期/读取失败标记）：若在一个标签页误用了另一标签页的 `.igtscan` 文件，点击「提取图像信息」/「扫描文件」导入时程序会快速读取文件头部识别归属（不在主线程全量解析整个文件），**自动切换到对应标签页并直接导入使用**；若目标标签页正在扫描/处理，则保持目标原有路径不变并明确提示忙碌状态，不会静默无响应或覆盖路径栏；若因窗口状态等原因无法自动切换，提示信息会明确说明该文件属于哪个标签页、应在何处导入（不会误报为「文件格式损坏」）
 
@@ -163,7 +163,7 @@ utils/                    # 工具函数
   media_utils.py
   gpx_utils.py
   recycle_bin.py
-scripts/                  # 构建脚本（仅 macOS 打包相关）
+scripts/                  # 跨平台构建脚本（三平台打包、内置 Perl 编译、源码包与冒烟）
   build_macos_pkg.sh      # 生成 macOS .pkg 安装包（pkgbuild + productbuild）
   build_bundled_perl.sh   # 下载并编译可重定位内置 Perl 运行时到 exiftool/perl/
 locales/                  # 多语言文件
@@ -180,8 +180,8 @@ python scripts/build_cross_platform.py  # 一键完成本机平台构建、签�
 
 - **一键脚本 `scripts/build_cross_platform.py`**（Windows / macOS / Linux 直接运行，自动识别当前平台）：
   - 在目标操作系统本机执行（PyInstaller 不支持交叉编译）；macOS 自动 ad-hoc 深度签名并产出 `.pkg` + `.zip`；Windows 产出含 `ImageGeoTagger.exe` 与 `README.md` 的 `win64.zip`；Linux 产出便携 `.tar.gz` 与 `.deb`（装到 `/opt/imagegeotagger/`，带菜单图标与 `imagegeotagger` 命令，需 `dpkg-deb`）；默认同批次生成 `src.tar.gz`/`src.zip`（加 `--no-src` 可跳过）
-  - 默认使用全新临时 PyInstaller 缓存目录并清理本地 `build/ImageGeoTagger`，打包后自动做 12s 存活 + 内置 ExifTool `-ver` 冒烟（Linux 无桌面环境时自动用 `xvfb-run`）；常用参数：`--prepare-exiftool`（自动准备内置 ExifTool，Windows 可加 `--install-deps` 走 Chocolatey）、`--run-tests`（打包前先跑全量 pytest）、`--skip-build`（只重新封装）、`--upload`（用 `gh` 把本次产物以 `--clobber` 覆盖同名附件上传到 `v<版本>` Release，不影响其它平台附件）
-  - **一键全平台打包（一次出 macOS + Windows + Linux）**：在任意一台装有 `gh` 并已 `gh auth login` 的电脑上执行 `python scripts/build_cross_platform.py --all`（或 `--platform all`）。脚本会先预检远端分支含三平台工作流，触发 GitHub Actions `Build macOS / Windows / Linux Packages` 在三台原生 runner 上并行构建与冒烟，全绿后自动把 **5 个安装包**下载到 `dist/`、逐个校验文件魔数/zip CRC/内部结构并生成 `*_all_platforms_SHA256SUMS.txt`；`--all --upload` 会在下载核验后再把 5 个安装包以 `--clobber` 传到 `v<版本>` Release（不动源码包附件；远端版本号与本地不一致时拒绝上传）。可选参数：`--ref <分支>`（默认 `master`，须含三平台工作流）、`--out-dir <目录>`、`--prefer-local`（额外在本机原生构建当前平台并覆盖对应本地包，如 macOS 本机构建保留内置 Perl 运行时的版本）、`--timeout-minutes`（默认 30）。CI 打出的 macOS 包内置 Homebrew ExifTool 并用系统 Perl（最低系统版本默认 10.15），与官方本机带内置 Perl 5.44.0 的 macOS 包略有差异，追求官方 macOS 完全一致可加 `--prefer-local`（在 Mac 上执行时）或单跑默认本地模式。
+  - 默认使用全新临时 PyInstaller 缓存目录并清理本地 `build/ImageGeoTagger`，打包后自动做 12s 存活 + 内置 ExifTool `-ver` 冒烟（Linux 无桌面环境时自动用 `xvfb-run`；macOS 额外强制 `--require-bundled-perl`，在清空宿主 Perl 环境变量且 `PATH` 指向空目录的条件下用内置 Perl 自检）；常用参数：`--prepare-exiftool`（自动准备内置 ExifTool，Windows 可加 `--install-deps` 走 Chocolatey）、`--run-tests`（打包前先跑全量 pytest）、`--skip-build`（只重新封装）、`--upload`（用 `gh` 把本次产物以 `--clobber` 覆盖同名附件上传到 `v<版本>` Release，不影响其它平台附件）
+  - **一键全平台打包（一次出 macOS + Windows + Linux）**：在任意一台装有 `gh` 并已 `gh auth login` 的电脑上执行 `python scripts/build_cross_platform.py --all`（或 `--platform all`）。脚本会先预检远端分支含三平台工作流，触发 GitHub Actions `Build macOS / Windows / Linux Packages` 在三台原生 runner 上并行构建与冒烟，全绿后自动把 **5 个安装包**下载到 `dist/`、逐个校验文件魔数/zip CRC/内部结构并生成 `*_all_platforms_SHA256SUMS.txt`；`--all --upload` 会在下载核验后再把 5 个安装包以 `--clobber` 传到 `v<版本>` Release（不动源码包附件；远端版本号与本地不一致时拒绝上传）。可选参数：`--ref <分支>`（默认 `master`，须含三平台工作流）、`--out-dir <目录>`、`--prefer-local`（额外在本机原生构建当前平台并覆盖对应本地包，如 macOS 本机构建保留内置 Perl 运行时的版本）、`--timeout-minutes`（默认 45，含 CI 编译内置 Perl 的耗时）、`--allow-system-perl-macos`（默认关闭：默认拒绝上传未内置 Perl 或 `LSMinimumSystemVersion` 低于 11 的 macOS 包）。自第七十五轮起 CI 的 macOS job 会先构建可重定位内置 Perl 5.44.0（锁定源码包 SHA-256）再打包，产物最低系统为 macOS 11.0 并带内置 Perl，与本机构建契约一致；`--prefer-local` 仍可用于额外在本机原生构建并覆盖本机平台的安装包（在 Mac 上执行时），也可在本机平台单独运行默认构建模式。
 - 也可以手动分步执行：
 
 ```bash

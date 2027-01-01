@@ -392,7 +392,12 @@ _file_locks = weakref.WeakValueDictionary()
 
 
 def _per_file_lock(file_path):
+    # Windows 文件系统默认大小写不敏感：不同大小写/分隔符写法指向同一文件，
+    # 必须经 normcase 归一锁键，否则 per-file 互斥形同虚设；POSIX 卷保持原路径
+    # 以兼容大小写敏感文件系统上的两个不同文件。
     key = os.path.abspath(file_path)
+    if os.name == 'nt':
+        key = os.path.normcase(key)
     with _file_locks_guard:
         lk = _file_locks.get(key)
         if lk is None:
@@ -543,7 +548,8 @@ class _StayOpenWorker:
                     subprocess.run(
                         ['taskkill', '/F', '/T', '/PID', str(target.pid)],
                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                        stdin=subprocess.DEVNULL, timeout=5)
+                        stdin=subprocess.DEVNULL, timeout=5,
+                        startupinfo=get_startupinfo())
             except Exception:
                 pass
         try:
@@ -1689,6 +1695,25 @@ def _invoke_exiftool_independent(tool_path, args, timeout):
         text=True, encoding='utf-8', timeout=timeout,
         startupinfo=get_startupinfo(), errors='replace',
         stdin=subprocess.DEVNULL)
+    return _run_exiftool_with_argfile(tool_path, args, run_kw)
+
+
+def run_exiftool_binary(tool_path, args, timeout):
+    """独立进程执行 ExifTool 并返回**原始二进制 stdout**（供 ``-b`` 预览图提取等）。
+
+    与文本版 ``_invoke_exiftool_independent`` 共用 Windows UTF-8 ``-@`` 参数文件 +
+    ``-charset filename=utf8`` 通道（避免非 ACP 文件名在 Windows 窄字符 argv 中变 ``?``），
+    但不开启 ``text=True``，确保 JPEG/RAW 预览字节流不被 UTF-8 解码破坏。
+    """
+    run_kw = dict(
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        timeout=timeout, startupinfo=get_startupinfo(),
+        stdin=subprocess.DEVNULL)
+    return _run_exiftool_with_argfile(tool_path, args, run_kw)
+
+
+def _run_exiftool_with_argfile(tool_path, args, run_kw):
+    """按平台选择 UTF-8 参数文件（Windows）或直传 argv（其它平台）执行 ExifTool。"""
     if os.name == 'nt':
         tmp_path = None
         try:

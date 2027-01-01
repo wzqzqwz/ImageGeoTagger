@@ -173,6 +173,41 @@ def _windows_recycle(file_paths):
     return success_count, failed
 
 
+def _cocoa_error_trash_reason(err):
+    """把 macOS Foundation NSError 按 code 映射为本地化可读原因（不直出英文长句）。
+
+    常见 NSCocoaError 码：4=NSFileNoSuchFileError、513=NSFileWriteNoPermissionError、
+    640=NSFileWriteOutOfSpaceError；未识别码返回本地化短文案「失败」，原始
+    localizedDescription 与 code 只写入日志供排查。
+    """
+    code = None
+    if err is not None:
+        try:
+            c = getattr(err, 'code', None)
+            code = c() if callable(c) else c
+        except Exception:
+            code = None
+    if code == 4:
+        return _("文件不存在")
+    if code == 513:
+        return _("没有写入权限")
+    if code == 640:
+        return _("磁盘空间不足")
+    desc = ''
+    try:
+        if err is not None:
+            d = err.localizedDescription
+            desc = str(d() if callable(d) else d)
+    except Exception:
+        pass
+    try:
+        from utils.logging_utils import log_warning
+        log_warning(f"macOS 移至回收站失败 (NSCocoaError code={code}): {desc[:300]}")
+    except Exception:
+        pass
+    return _("失败")
+
+
 def _macos_trash(file_paths):
     """macOS 垃圾箱操作
 
@@ -207,13 +242,7 @@ def _macos_trash(file_paths):
                 if ok or not os.path.exists(posix_path):
                     success_count += 1
                     continue
-                err_msg = ""
-                try:
-                    if err is not None:
-                        err_msg = err.localizedDescription()
-                except Exception:
-                    pass
-                failed.append((fp, err_msg or _("失败")))
+                failed.append((fp, _cocoa_error_trash_reason(err)))
             except Exception as e:
                 failed.append((fp, str(e)))
             continue

@@ -18,7 +18,8 @@ jobs:
   build-macos:
     name: Build macOS (pkg + zip)
     runs-on: macos-latest
-    timeout-minutes: 30
+    # 内置 Perl 从源码编译需要额外数分钟，30 分钟余量不足
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
@@ -42,6 +43,12 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements-build.txt
+
+      - name: Build bundled Perl runtime (macOS)
+        shell: bash
+        env:
+          PERL_SHA256: 3b855066b92491cb40e86affb1ca57d1a388aa43e51b91c7806a32c2f65f96c3
+        run: bash scripts/build_bundled_perl.sh
 
       - name: Build, smoke test and package macOS pkg + zip
         shell: bash

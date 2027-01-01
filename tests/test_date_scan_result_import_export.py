@@ -3,7 +3,8 @@
 与地理位置处理页的 .igtscan 能力对齐：
   1. 日期页导出对话框提供「扫描结果」文件类型，可写出日期扫描结果文件
   2. 导出/导入往返保留 original_date / new_date / file_size / scan_error 与来源目录
-  3. 导入过程不逐文件 stat、不读 EXIF（仅后台按目录一次 listdir 构建完整目录索引）
+  3. 导入过程不逐文件 stat、不读 EXIF、不 listdir 目录（仅用记录文件名在内存
+     构造临时目录索引，导入速度与地理页一致，不受网络盘目录枚举延迟影响）
   4. 日期页「扫描文件」在文件夹路径为 .igtscan 时自动走导入；拖放与浏览支持 .igtscan
   5. 导入成功按当前模式/跳过选项重算状态并原子替换列表、刷新预览；失败保留旧列表
   6. 损坏/非日期扫描格式/版本不符/空数据给出可读错误；6 语言包键齐备且数量一致
@@ -217,28 +218,35 @@ class TestDateTabScanResultUi:
         assert meta['source_folder'] == str(tmp_path)
         assert tab._exporting is False and tab._state_probe['lock_held'] is False
 
-    def test_import_does_not_stat_or_read_exif(self, tmp_path, monkeypatch):
+    def test_import_does_not_stat_read_exif_or_listdir(self, tmp_path, monkeypatch):
         out = tmp_path / 'scan.igtscan'
         srs.export_date_scan_result(str(out), _sample_rows(tmp_path),
                                     source_folder=str(tmp_path))
         tab = _make_tab(tmp_path)
-        # 子目录与媒体文件真实存在于磁盘：worker 会后台 listdir 收集完整条目（含 sidecar）
-        # 注意在 monkeypatch os.stat 之前建好文件（沙箱 open 内部也会走 os.stat）
+        # 子目录与媒体文件真实存在于磁盘，但导入不应访问目录（SMB 上单次
+        # listdir 可达数秒到数十秒）：只用记录文件名在内存建临时索引
         sub_dir = str(tmp_path / 'sub')
         os.makedirs(sub_dir, exist_ok=True)
         open(os.path.join(sub_dir, 'plain.jpg'), 'w').close()
         open(os.path.join(sub_dir, 'plain.jpg.xmp'), 'w').close()
         open(os.path.join(sub_dir, 'notes.txt'), 'w').close()
 
-        # 任何针对记录路径的 stat / EXIF 读取都视为破坏加速语义
+        # 任何针对记录路径的 stat / EXIF 读取 / 目录 listdir 都视为破坏加速语义
         real_stat = os.stat
+        real_listdir = os.listdir
 
         def guard_stat(p, *a, **kw):
             if str(p) in {r['path'] for r in _sample_rows(tmp_path)}:
                 raise AssertionError(f'import must not stat media files: {p}')
             return real_stat(p, *a, **kw)
 
+        def guard_listdir(p):
+            if str(p) == sub_dir:
+                raise AssertionError(f'import must not listdir directories: {p}')
+            return real_listdir(p)
+
         monkeypatch.setattr(os, 'stat', guard_stat)
+        monkeypatch.setattr(os, 'listdir', guard_listdir)
         monkeypatch.setattr(dt_mod, 'get_existing_datetime',
                             lambda *a, **k: (_ for _ in ()).throw(AssertionError('EXIF read')))
         monkeypatch.setattr(dt_mod, 'extract_media_datetime_exiftool',
@@ -250,12 +258,14 @@ class TestDateTabScanResultUi:
         assert tab._state_probe['preview_calls'] == 1
         assert tab.status_var.get() == dt_mod._('导入完成: ') + '3' + dt_mod._(' 个文件')
         assert tab._scanning is False and tab._state_probe['lock_held'] is False
-        # 持久目录索引包含完整目录项（含 .xmp 与非媒体文件），重命名预览无需 listdir
+        # 目录索引由记录文件名构造（含子目录记录名），并标记为 provisional
+        # （非真实 listdir 结果，不含 .xmp/非媒体文件）
         assert sub_dir in tab._dir_entries_cache
         exact, lower = tab._dir_entries_cache[sub_dir]
         assert isinstance(exact, set) and isinstance(lower, set)
-        assert 'plain.jpg' in exact and 'plain.jpg' in lower
-        assert 'plain.jpg.xmp' in exact and 'notes.txt' in exact
+        assert '2023-05-06_07-08-09.jpg' in exact and 'plain.jpg' in lower
+        assert sub_dir in tab._provisional_dir_entries
+        assert 'notes.txt' not in exact
 
     def test_import_recomputes_status_for_current_mode_and_options(self, tmp_path):
         rows = _sample_rows(tmp_path)

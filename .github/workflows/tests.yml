@@ -75,7 +75,7 @@ jobs:
       - name: Run pyflakes (business modules)
         shell: bash
         run: |
-          python -m pyflakes main.py __main__.py __init__.py config.py ui/*.py utils/*.py services/*.py models/*.py
+          python -m pyflakes main.py __main__.py __init__.py config.py ui/*.py utils/*.py services/*.py models/*.py scripts/*.py
 
       - name: Run pytest
         shell: bash

@@ -47,7 +47,7 @@ from config import (
 )
 from ui import custom_msgbox as messagebox
 from utils.exif_utils import (
-    get_exiftool_cached, exiftool_command, _exiftool_path_arg,
+    get_exiftool_cached, _exiftool_path_arg, run_exiftool_binary,
 )
 from utils.i18n import _
 from utils.image_decoders import (
@@ -215,16 +215,14 @@ def _decode_via_exiftool_preview(path, max_width, max_height):
     if not available or not tool:
         raise RuntimeError('ExifTool 不可用')
     last_err = None
-    si = get_startupinfo()
     candidates = []  # (像素面积, 标签名, 图像字节)
     preview_path_arg = _exiftool_path_arg(path)
     for tag in _PREVIEW_TAG_ORDER:
         try:
-            r = subprocess.run(
-                exiftool_command(tool, ['-b', f'-{tag}', preview_path_arg]),
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                stdin=subprocess.DEVNULL,
-                timeout=_stage_timeout(_EXIFTOOL_PREVIEW_TIMEOUT), startupinfo=si)
+            # Windows 下经 UTF-8 -@ 参数文件传非 ACP 文件名，同时保持二进制 stdout
+            r = run_exiftool_binary(
+                tool, ['-b', f'-{tag}', preview_path_arg],
+                timeout=_stage_timeout(_EXIFTOOL_PREVIEW_TIMEOUT))
         except subprocess.TimeoutExpired:
             raise
         except Exception as exc:

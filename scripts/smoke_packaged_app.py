@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""对已构建的 PyInstaller 单文件可执行程序做隔离冒烟测试（Windows / Linux 通用）。
+"""对已构建的 PyInstaller 单文件可执行程序做隔离冒烟测试（Windows / Linux / macOS 通用）。
 
 验证内容：
 1. 隔离 ``IMAGE_TAGGER_DATA_DIR`` 与临时解包目录 ``TMPDIR``/``TEMP`` 启动程序，
    持续 12 秒进程未提前退出；
 2. 在进程解包的 ``_MEI*`` 目录中找到随包内置的 ExifTool，直接执行 ``-ver``
-   确认其能真正运行（Windows 为 exiftool.exe，Linux 为 Perl 脚本 exiftool）；
+   确认其能真正运行（Windows 为 exiftool.exe，Linux/macOS 为 Perl 脚本 exiftool）。
+   传入 ``--require-bundled-perl``（macOS 官方包强制）时，还必须存在内置
+   ``exiftool/perl/bin/perl``，并在清空宿主 ``PERL5LIB``/``PERL5OPT``、把 ``PATH``
+   指向空目录的环境中用内置 perl 执行 ``-ver``，杜绝回退宿主 Perl 造成假阳性；
 3. 若已生成 ``imagegeotagger.log`` 则确认不含未捕获 ``Traceback``；
 4. 结束时清理整个进程树（Windows 用 taskkill /T /F，POSIX 先 terminate 后 kill）。
 """
+import argparse
 import os
 import shutil
 import subprocess
@@ -38,6 +42,62 @@ def _terminate_tree(proc):
         print('WARN terminate failed:', exc)
 
 
+def _find_bundled_exiftool(mei_dirs):
+    for d in mei_dirs:
+        for cand in (
+                os.path.join(d, 'exiftool', 'exiftool.exe'),
+                os.path.join(d, 'exiftool', 'exiftool'),
+                os.path.join(d, 'exiftool', 'exiftool(-k).exe')):
+            if os.path.isfile(cand):
+                return cand
+    return None
+
+
+def _check_bundled_exiftool(mei_dirs, require_bundled_perl=False):
+    """运行内置 ExifTool -ver；失败抛 SystemExit，成功返回版本字符串。"""
+    found = _find_bundled_exiftool(mei_dirs)
+    if not found:
+        raise SystemExit(f'FAIL: bundled exiftool not found under {mei_dirs}')
+
+    env = None
+    if require_bundled_perl:
+        perl_bin = None
+        for base in [os.path.dirname(found)] + [os.path.join(d, 'exiftool') for d in mei_dirs]:
+            cand = os.path.join(base, 'perl', 'bin', 'perl')
+            if os.path.isfile(cand):
+                perl_bin = cand
+                break
+        if not perl_bin or not os.access(perl_bin, os.X_OK):
+            raise SystemExit(
+                f'FAIL: bundled Perl (exiftool/perl/bin/perl) not found or not executable '
+                f'under {mei_dirs}; refusing fallback to host Perl')
+        env = dict(os.environ)
+        for k in ('PERL5LIB', 'PERL5OPT', 'PERLLIB'):
+            env.pop(k, None)
+        ver_cmd = [perl_bin, found, '-ver']
+    else:
+        ver_cmd = [found, '-ver']
+
+    if env is not None:
+        # 空 PATH 目录证明内置 Perl + ExifTool 不依赖宿主 perl/exiftool 路径
+        with tempfile.TemporaryDirectory(prefix='igt-smoke-empty-path-') as empty_bin:
+            env['PATH'] = empty_bin
+            ver = subprocess.run(
+                ver_cmd, capture_output=True, text=True, timeout=30,
+                stdin=subprocess.DEVNULL, env=env)
+    else:
+        ver = subprocess.run(
+            ver_cmd, capture_output=True, text=True, timeout=30,
+            stdin=subprocess.DEVNULL)
+
+    print('bundled exiftool path:', found)
+    print('bundled exiftool -ver:', ver.returncode,
+          ver.stdout.strip(), ver.stderr.strip())
+    if ver.returncode != 0 or not ver.stdout.strip()[:1].isdigit():
+        raise SystemExit('FAIL: bundled exiftool did not run correctly')
+    return ver.stdout.strip()
+
+
 def main():
     # Windows runner 管道默认 cp1252，错误日志含非 cp1252 字符时避免二次 UnicodeEncodeError
     for _name in ('stdout', 'stderr'):
@@ -47,9 +107,12 @@ def main():
                 _s.reconfigure(encoding='utf-8', errors='replace')
             except Exception:
                 pass
-    if len(sys.argv) < 2:
-        raise SystemExit('usage: smoke_packaged_app.py <path-to-executable>')
-    exe = os.path.abspath(sys.argv[1])
+    parser = argparse.ArgumentParser(description='Isolated smoke test for packaged ImageGeoTagger')
+    parser.add_argument('exe', help='path to packaged executable')
+    parser.add_argument('--require-bundled-perl', action='store_true',
+                        help='require bundled exiftool/perl/bin/perl and run exiftool via it (macOS official builds)')
+    args = parser.parse_args()
+    exe = os.path.abspath(args.exe)
     if not os.path.isfile(exe):
         raise SystemExit(f'FAIL: executable not found: {exe}')
     data_dir = tempfile.mkdtemp(prefix='igt-smoke-data-')
@@ -78,29 +141,8 @@ def main():
                 (os.path.join(tmp_root, d) for d in os.listdir(tmp_root)
                  if d.startswith('_MEI')),
                 key=lambda p: os.path.getmtime(p), reverse=True)
-            found = None
-            for d in mei_dirs:
-                for cand in (
-                        os.path.join(d, 'exiftool', 'exiftool.exe'),
-                        os.path.join(d, 'exiftool', 'exiftool'),
-                        os.path.join(d, 'exiftool', 'exiftool(-k).exe')):
-                    if os.path.isfile(cand):
-                        found = cand
-                        break
-                if found:
-                    break
-            if not found:
-                print('tmp_root entries:', os.listdir(tmp_root))
-                raise SystemExit(f'FAIL: bundled exiftool not found under {mei_dirs}')
-
-            ver = subprocess.run(
-                [found, '-ver'], capture_output=True, text=True,
-                timeout=30, stdin=subprocess.DEVNULL)
-            print('bundled exiftool path:', found)
-            print('bundled exiftool -ver:', ver.returncode,
-                  ver.stdout.strip(), ver.stderr.strip())
-            if ver.returncode != 0 or not ver.stdout.strip()[:1].isdigit():
-                raise SystemExit('FAIL: bundled exiftool did not run correctly')
+            _check_bundled_exiftool(
+                mei_dirs, require_bundled_perl=args.require_bundled_perl)
 
             log_file = os.path.join(data_dir, 'imagegeotagger.log')
             if os.path.isfile(log_file):

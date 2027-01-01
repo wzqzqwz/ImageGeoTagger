@@ -9,6 +9,7 @@ import re
 import sys
 import platform
 import subprocess
+import tempfile
 import urllib.parse
 from utils.i18n import _
 from utils.logging_utils import log_exc, log_warning
@@ -302,24 +303,34 @@ def open_file_with_system(file_path):
                 raise FileNotFoundError(_("文件不存在"))
             raise Exception(_("无法打开文件：没有关联的默认程序或文件已损坏"))
     else:
-        try:
-            r = subprocess.run(["xdg-open", abs_path], stdin=subprocess.DEVNULL,
-                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                               text=True, encoding='utf-8', errors='replace',
-                               check=False, timeout=5)
-        except subprocess.TimeoutExpired:
-            raise Exception(_("打开文件超时"))
-        except FileNotFoundError:
-            raise Exception(_("当前系统不支持自动打开文件（未找到 xdg-open）"))
-        # xdg-open 找不到可用程序/无桌面会话时返回非 0：不检查会静默无反应
-        rc = _run_returncode(r)
-        if rc != 0:
-            stderr_text = (getattr(r, 'stderr', '') or '').strip()
-            log_warning(f"打开文件失败 (xdg-open 退出码 {rc}): {abs_path}"
-                        + (f" - {stderr_text}" if stderr_text else ""))
-            if not os.path.exists(abs_path):
-                raise FileNotFoundError(_("文件不存在"))
-            raise Exception(_("无法打开文件：没有关联的默认程序或文件已损坏"))
+        # stderr 不能用 PIPE：xdg-open 拉起的桌面程序/后台孙进程会继承管道写端，
+        # subprocess.run 的 communicate() 会等所有写端关闭（EOF）才返回，导致
+        # 主程序已退出仍阻塞到 timeout 误报「打开文件超时」。改用临时普通文件
+        # 只等待直接子进程退出，同时保留失败时的 stderr 诊断内容。
+        with tempfile.TemporaryFile() as err_f:
+            try:
+                r = subprocess.run(
+                    ["xdg-open", abs_path], stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL, stderr=err_f,
+                    check=False, timeout=5)
+            except subprocess.TimeoutExpired:
+                raise Exception(_("打开文件超时"))
+            except FileNotFoundError:
+                raise Exception(_("当前系统不支持自动打开文件（未找到 xdg-open）"))
+            # xdg-open 找不到可用程序/无桌面会话时返回非 0：不检查会静默无反应
+            rc = _run_returncode(r)
+            if rc != 0:
+                err_f.seek(0)
+                stderr_text = err_f.read().decode('utf-8', 'replace').strip()
+                if not stderr_text:
+                    mock_err = getattr(r, 'stderr', None)
+                    if isinstance(mock_err, str):
+                        stderr_text = mock_err.strip()
+                log_warning(f"打开文件失败 (xdg-open 退出码 {rc}): {abs_path}"
+                            + (f" - {stderr_text}" if stderr_text else ""))
+                if not os.path.exists(abs_path):
+                    raise FileNotFoundError(_("文件不存在"))
+                raise Exception(_("无法打开文件：没有关联的默认程序或文件已损坏"))
 
 
 def show_file_in_explorer(file_path):

@@ -4,6 +4,7 @@ import json
 import locale
 import os
 import sys
+import tempfile
 
 from utils.app_paths import app_data_dir
 
@@ -26,6 +27,24 @@ _SUPPORTED = {
     'es': 'Español',
     'ar': 'العربية',
 }
+
+def _parse_apple_languages_output(stdout):
+    """解析 ``defaults read -g AppleLanguages`` 输出的候选项列表。
+
+    OpenStep 文本格式只给含连字符/特殊字符的字符串加双引号（如 ``"zh-Hans-CN"``），
+    纯语言码 ``fr``/``en``/``es`` 通常**不带引号**；不能用只匹配引号的正则，
+    应按括号内逗号分隔后逐项去引号与空白，空项跳过。
+    """
+    body = (stdout or '').strip()
+    if body.startswith('(') and body.endswith(')'):
+        body = body[1:-1]
+    candidates = []
+    for part in body.split(','):
+        item = part.strip().strip('"').strip()
+        if item and item not in ('(', ')'):
+            candidates.append(item)
+    return candidates
+
 
 def _detect_system_lang():
     """检测系统语言，返回语言代码
@@ -60,13 +79,12 @@ def _detect_system_lang():
         # 取首个受支持语言，跳过不支持的语言如 de-DE/ja-JP）。
         try:
             import subprocess
-            import re
             out = subprocess.run(
                 ['defaults', 'read', '-g', 'AppleLanguages'],
                 capture_output=True, text=True, timeout=3, errors='replace',
                 stdin=subprocess.DEVNULL)
             if out.returncode == 0:
-                for candidate in re.findall(r'"([^"]+)"', out.stdout):
+                for candidate in _parse_apple_languages_output(out.stdout):
                     lang = (candidate.split('-')[0].split('_')[0]).lower()
                     if lang in _SUPPORTED:
                         return lang
@@ -101,44 +119,76 @@ def _load_saved_lang():
 
 
 def _save_lang(lang_code):
-    """持久化用户选择的语言"""
+    """持久化用户选择的语言（同目录临时文件 + os.replace 原子替换）"""
+    tmp_path = None
     try:
         path = _lang_config_path()
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, 'w', encoding='utf-8') as f:
+        dirpath = os.path.dirname(path)
+        os.makedirs(dirpath, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(prefix='.lang_', suffix='.tmp', dir=dirpath)
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
             json.dump({'lang': lang_code}, f)
+        os.replace(tmp_path, path)
+        tmp_path = None
+    except Exception:
+        pass
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def _read_lang_dict(lang_code):
+    """读取指定语言包 JSON 为字典；失败或为空/非字典时返回 None。"""
+    filepath = os.path.join(_LANG_DIR, f'{lang_code}.json')
+    try:
+        with open(filepath, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) and data else None
+    except Exception:
+        return None
+
+
+def _warn_lang_load_failed(lang_code):
+    filepath = os.path.join(_LANG_DIR, f'{lang_code}.json')
+    # PyInstaller windowed 打包（console=False）下 sys.stderr 为 None，
+    # print 会抛 AttributeError 打穿降级路径，必须防护
+    try:
+        print(f"Warning: Failed to load language file: {filepath}", file=sys.stderr)
     except Exception:
         pass
 
 
 def load_lang(lang_code=None):
-    """加载指定语言包，None 则优先读用户偏好、再自动检测系统语言"""
+    """加载指定语言包，None 则优先读用户偏好、再自动检测系统语言。
+
+    ``_CURRENT_LANG`` 始终与实际装入的 ``_TRANSLATIONS`` 一致：仅当目标语言包
+    真正读取成功才切换语言码；加载失败时保留当前可用翻译与原语言码（首次无可用
+    翻译才回退中文包并把语言码同步为 ``zh``），避免菜单显示语言与界面文案错位。
+    """
     global _TRANSLATIONS, _CURRENT_LANG
     if lang_code is None:
         lang_code = _load_saved_lang() or _detect_system_lang()
-    if lang_code not in _SUPPORTED:
-        lang_code = 'zh'
-    _CURRENT_LANG = lang_code
-    filepath = os.path.join(_LANG_DIR, f'{lang_code}.json')
-    try:
-        with open(filepath, 'r', encoding='utf-8') as f:
-            _TRANSLATIONS = json.load(f)
-    except Exception:
-        # PyInstaller windowed 打包（console=False）下 sys.stderr 为 None，
-        # print 会抛 AttributeError 打穿降级路径，必须防护
-        try:
-            print(f"Warning: Failed to load language file: {filepath}", file=sys.stderr)
-        except Exception:
-            pass
-        # 加载失败时保留上一份可用翻译（若存在），避免界面退化为显示原文键
-        if not _TRANSLATIONS and lang_code != 'zh':
-            # 一份翻译都没有（如首次启动即遇到损坏的语言包）：回退中文包，
-            # 比空翻译（界面全显示原文键）更可用
-            try:
-                with open(os.path.join(_LANG_DIR, 'zh.json'), 'r', encoding='utf-8') as f:
-                    _TRANSLATIONS = json.load(f)
-            except Exception:
-                _TRANSLATIONS = {}
+    target = lang_code if lang_code in _SUPPORTED else 'zh'
+    loaded = _read_lang_dict(target)
+    if loaded is not None:
+        _TRANSLATIONS = loaded
+        _CURRENT_LANG = target
+        return
+    _warn_lang_load_failed(target)
+    if _TRANSLATIONS:
+        # 已有可用翻译：保持 _CURRENT_LANG 与现有翻译不动
+        return
+    # 一份翻译都没有（如首次启动即遇到损坏的语言包）：回退中文包
+    if target != 'zh':
+        zh_loaded = _read_lang_dict('zh')
+        if zh_loaded is not None:
+            _TRANSLATIONS = zh_loaded
+            _CURRENT_LANG = 'zh'
+            return
+    _CURRENT_LANG = target
 
 def set_language(lang_code):
     """手动切换语言并持久化"""

@@ -11,7 +11,8 @@ from datetime import datetime
 
 from ui.dialogs import (
     EditCoordinatesDialog, BatchDateEditDialog,
-    BatchLocationEditDialog, EditShootingDateDialog, GpxPointDetails
+    BatchLocationEditDialog, EditShootingDateDialog, GpxPointDetails,
+    format_delete_failure_lines,
 )
 from utils.recycle_bin import send_to_recycle_bin, delete_files_permanently
 from utils.platform_utils import open_file_with_system, show_file_in_explorer
@@ -22,7 +23,7 @@ from ui.tk_safe import pulse_progress, safe_after
 from ui.slideshow import SlideshowWindow
 from utils.i18n import _
 from utils.logging_utils import log_exc, log_warning
-from utils.exif_utils import format_write_error, has_pending_restore
+from utils.exif_utils import has_pending_restore
 from utils.cleanup_utils import is_protected_backup_path
 from utils.media_utils import format_gps_coord, format_gps_for_clipboard
 from utils.datetime_utils import parse_any_datetime
@@ -734,13 +735,9 @@ class ResultsWindow:
 
     @staticmethod
     def _failure_detail_lines(failed):
-        lines = []
-        for p, err in failed[:10]:
-            reason = format_write_error(Exception(str(err)), str(p))
-            lines.append(os.path.basename(str(p)) + " - " + reason)
-        if len(failed) > 10:
-            lines.append("...")
-        return lines
+        # 多选大批文件失败时按原因归并压缩弹窗行数，避免弹窗过长；完整
+        # 明细仍逐条写入日志
+        return format_delete_failure_lines(failed)
 
     @staticmethod
     def _is_missing_trash_failure(err):
@@ -748,8 +745,14 @@ class ResultsWindow:
         return str(err or '').strip() == _('文件不存在')
 
     def _failure_summary_body(self, success, failed):
-        return (_("已将 ") + str(success) + _(" 个文件移至回收站") + "\n\n"
-                + _("失败: ") + "\n".join(self._failure_detail_lines(failed)))
+        items = list(failed or ())
+        header = _("已将 ") + str(success) + _(" 个文件移至回收站")
+        detail = "\n".join(self._failure_detail_lines(items))
+        if len(items) > 3:
+            # 失败过多时只提示总数与压缩后的示例原因，避免撑大确认弹窗
+            return (header + "\n\n" + _("失败: ") + str(len(items))
+                    + _(" 个文件") + "\n" + detail)
+        return header + "\n\n" + _("失败: ") + detail
 
     def _apply_delete_results(self, items, success, failed, attempted_paths=None):
         failed_list = list(failed or ())
