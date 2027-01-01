@@ -232,16 +232,33 @@ def test_collect_missing_artifact_reports_count(mod, tmp_path):
 
 
 def test_find_perl_image_dir_homebrew_cellar(mod, tmp_path, monkeypatch):
-    cellar_bin = tmp_path / 'Cellar' / 'exiftool' / '13.59' / 'bin'
-    img = tmp_path / 'Cellar' / 'exiftool' / '13.59' / 'lib' / 'perl5' / '5.34' / 'Image'
-    (cellar_bin).mkdir(parents=True)
-    (img).mkdir(parents=True)
-    ex = cellar_bin / 'exiftool'
-    ex.write_text('#!/usr/bin/env perl\n')
-    (img / 'ExifTool.pm').write_text('1;\n')
+    # 真实 Homebrew 13.68 布局：bin/exiftool 是 shell wrapper，真脚本在 libexec/bin/exiftool，
+    # 模块在 libexec/lib/perl5/Image/ExifTool.pm
+    cellar = tmp_path / 'Cellar' / 'exiftool' / '13.68'
+    wrapper = cellar / 'bin' / 'exiftool'
+    real_ex = cellar / 'libexec' / 'bin' / 'exiftool'
+    img = cellar / 'libexec' / 'lib' / 'perl5' / 'Image'
+    for d in (wrapper.parent, real_ex.parent, img):
+        d.mkdir(parents=True, exist_ok=True)
+    wrapper.write_text(f'#!/bin/sh\nPERL5LIB={cellar}/libexec/lib/perl5 exec {real_ex} "$@"\n')
+    real_ex.write_text("#!/usr/bin/env perl\nmy $version = '13.68';\nuse Image::ExifTool;\n")
+    (img / 'ExifTool.pm').write_text('package Image::ExifTool;\n1;\n')
     monkeypatch.setattr(mod.shutil, 'which', lambda name: None)  # 强制不走 PATH perl
-    found = mod._find_perl_image_dir(str(ex))
+
+    found = mod._find_perl_image_dir(str(wrapper))
     assert found == str(img)
+    script = mod._resolve_real_exiftool_script(str(wrapper), found)
+    assert script == str(real_ex)  # 不能选成 bin/exiftool shell wrapper
+
+    root = tmp_path / 'proj'
+    (root / 'exiftool').mkdir(parents=True)
+    # 模拟 script 不存在、img_dst 不存在，并从真实路径读取 shebang 验证（_check_exe_ver mock 掉避免运行 perl）
+    monkeypatch.setattr(mod.shutil, 'which', lambda name: str(wrapper) if name == 'exiftool' else None)
+    monkeypatch.setattr(mod, '_check_exe_ver', lambda cmd, label: '13.68')
+    mod.prepare_exiftool_posix(str(root))
+    dst_ex = root / 'exiftool' / 'exiftool'
+    assert dst_ex.read_text(encoding='utf-8').startswith('#!/usr/bin/env perl')
+    assert (root / 'exiftool' / 'lib' / 'Image' / 'ExifTool.pm').is_file()
 
 
 def test_cli_platform_all_routes_to_run_all(mod, monkeypatch):

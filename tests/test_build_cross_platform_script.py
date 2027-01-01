@@ -158,28 +158,20 @@ def test_build_linux_packages_with_fake_dpkg(mod, tmp_path, monkeypatch):
 
 
 def test_prepare_exiftool_posix_from_fake_system(mod, tmp_path, monkeypatch):
+    import shutil as _shutil
+    perl_bin = _shutil.which('perl') or '/usr/bin/perl'
+    if not os.path.isfile(perl_bin):
+        pytest.skip('测试机无 perl 解释器')
     root = _make_root(tmp_path)
-    sys_bin = tmp_path / 'sysbin'
-    ex_src = _write(str(sys_bin / 'exiftool'), '#!/bin/sh\necho "13.45"\nexit 0\n')
-    perl_src = _write(str(sys_bin / 'perl'), '#!/bin/sh\nexit 0\n')
-    img_dir = tmp_path / 'perl5' / 'Image'
+    prefix = tmp_path / 'sys'
+    ex_src = _write(str(prefix / 'bin' / 'exiftool'),
+                    f'#!{perl_bin}\nmy $version = "13.45";\nprint "$version\\n";\nexit 0;\n')
+    img_dir = prefix / 'lib' / 'perl5' / 'Image'
     _write(str(img_dir / 'ExifTool.pm'), 'package Image::ExifTool;\n1;\n', mode=0o644)
+    monkeypatch.setattr(mod.shutil, 'which',
+                        lambda name: ex_src if name == 'exiftool' else (perl_bin if name == 'perl' else None))
 
-    real_which = mod.shutil.which
-
-    def fake_which(name):
-        if name == 'exiftool':
-            return ex_src
-        if name == 'perl':
-            return perl_src
-        return real_which(name)
-
-    monkeypatch.setattr(mod.shutil, 'which', fake_which)
-    monkeypatch.setattr(mod.subprocess, 'run', lambda cmd, **kw: (
-        subprocess.CompletedProcess(cmd, 0, stdout=str(img_dir / 'ExifTool.pm'), stderr='')
-        if isinstance(cmd[0], str) and cmd[0] == perl_src and '-e' in cmd
-        else subprocess.CompletedProcess(cmd, 0, stdout='13.45\n', stderr='')))
-
+    # 不 mock subprocess.run：真正通过 shebang 调用 perl 解释器执行内置脚本 -ver
     mod.prepare_exiftool_posix(root)
     dst_ex = os.path.join(root, 'exiftool', 'exiftool')
     assert os.path.isfile(dst_ex)

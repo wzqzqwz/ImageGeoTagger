@@ -215,21 +215,46 @@ def prepare_exiftool_windows(root, install_deps=False, run=None):
     _check_exe_ver([exe, '-ver'], 'bundled exiftool.exe')
 
 
+def _is_perl_exiftool_script(path):
+    """确认是 exiftool Perl 脚本本身，而非 Homebrew write_env_script 生成的 shell wrapper。"""
+    try:
+        if not path or not os.path.isfile(path):
+            return False
+        with open(path, 'rb') as f:
+            head = f.read(2048)
+        first = head.split(b'\n', 1)[0].lower()
+        return b'perl' in first and (b'$version =' in head or b'Image::ExifTool' in head)
+    except OSError:
+        return False
+
+
 def _find_perl_image_dir(exiftool_src=None):
+    """查找 Image::ExifTool.pm 所在目录（兼容 /usr/share/perl5 与 Homebrew libexec/lib/perl5）。"""
     import glob
-    # 优先按 exiftool 自身安装目录附近查找（兼容 Homebrew Cellar: .../exiftool/<ver>/bin/exiftool）
     bases = []
     if exiftool_src:
         real_bin = os.path.realpath(exiftool_src)
-        bin_dir = os.path.dirname(real_bin)
-        bases.extend([bin_dir, os.path.dirname(bin_dir)])
+        cur = os.path.dirname(real_bin)
+        for _ in range(4):
+            bases.append(cur)
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
+    for b in bases:
+        for rel in ('lib/perl5/Image', 'libexec/lib/perl5/Image', 'lib/Image', 'perl5/Image'):
+            cand = os.path.join(b, rel)
+            if os.path.isfile(os.path.join(cand, 'ExifTool.pm')):
+                return cand
+
     pats = []
     for b in bases:
-        pats += [os.path.join(b, 'lib', 'Image'),
-                 os.path.join(b, 'lib', 'perl5', '*', 'Image'),
-                 os.path.join(b, 'lib', '*', 'perl5', '*', 'Image')]
+        pats.append(os.path.join(b, 'libexec', 'lib', 'perl5', '*', 'Image'))
+        pats.append(os.path.join(b, 'lib', 'perl5', '*', 'Image'))
     pats += ['/usr/share/perl5*/Image', '/usr/lib/*/perl5*/Image',
              '/usr/local/lib/*/perl5*/Image',
+             '/opt/homebrew/Cellar/exiftool/*/libexec/lib/perl5/Image',
+             '/usr/local/Cellar/exiftool/*/libexec/lib/perl5/Image',
              '/opt/homebrew/Cellar/exiftool/*/lib/perl5/*/Image',
              '/usr/local/Cellar/exiftool/*/lib/perl5/*/Image']
     for pat in pats:
@@ -255,26 +280,54 @@ def _find_perl_image_dir(exiftool_src=None):
     return None
 
 
+def _resolve_real_exiftool_script(exiftool_src, img_dir):
+    """按 Image 库目录反推同安装前缀的真实 Perl 脚本路径，避免拷贝 Homebrew shell wrapper。"""
+    cands = []
+    if img_dir:
+        # 常规布局 <prefix>/lib/perl5/Image 或 <prefix>/lib/Image；Homebrew <prefix>/libexec/lib/perl5/Image
+        cur = os.path.dirname(img_dir)  # perl5 或 lib 目录
+        cands.append(os.path.join(os.path.dirname(cur), 'bin', 'exiftool'))  # 上一级前缀/bin/exiftool
+        if os.path.basename(cur) == 'perl5':
+            cands.append(os.path.join(os.path.dirname(os.path.dirname(cur)), 'bin', 'exiftool'))
+            # 兼容 lib/perl5/site_perl/Image 多一层的情况
+            up2 = os.path.dirname(os.path.dirname(os.path.dirname(cur)))
+            cands.append(os.path.join(up2, 'bin', 'exiftool'))
+    cands.append(exiftool_src)
+    if exiftool_src:
+        real_src = os.path.realpath(exiftool_src)
+        cands.append(real_src)
+        d = os.path.dirname(os.path.dirname(real_src))
+        cands.append(os.path.join(d, 'libexec', 'bin', 'exiftool'))
+    for c in cands:
+        if _is_perl_exiftool_script(c):
+            return c
+    return None
+
+
 def prepare_exiftool_posix(root, run=None):
-    """在 macOS / Linux 上把系统 exiftool 脚本 + Perl Image 库放进 exiftool/"""
+    """在 macOS / Linux 上把系统 exiftool 真实 Perl 脚本 + Image 库放进 exiftool/"""
     dst = os.path.join(root, 'exiftool')
     script = os.path.join(dst, 'exiftool')
     img_dst = os.path.join(dst, 'lib', 'Image')
     src = shutil.which('exiftool') or '/usr/bin/exiftool'
-    if not os.path.isfile(script):
+
+    if not os.path.isfile(script) or not os.path.isdir(img_dst):
         if not os.path.isfile(src):
             raise RuntimeError(
                 '未找到系统 exiftool：请先安装 ExifTool（如 Ubuntu: '
                 'sudo apt install libimage-exiftool-perl；macOS: brew install exiftool）')
-        os.makedirs(os.path.join(dst, 'lib'), exist_ok=True)
-        shutil.copy2(src, script)
-        os.chmod(script, 0o755)
-    if not os.path.isdir(img_dst):
         img_src = _find_perl_image_dir(src)
         if not img_src or not os.path.isdir(img_src):
             raise RuntimeError('未找到 Perl 模块目录 Image::ExifTool（请确认已安装 ExifTool）')
+        real_script = _resolve_real_exiftool_script(src, img_src)
+        if not real_script:
+            raise RuntimeError('未能定位到真实的 exiftool Perl 脚本（找到的可能只是 shell 包装器）')
         os.makedirs(os.path.join(dst, 'lib'), exist_ok=True)
-        shutil.copytree(img_src, img_dst, dirs_exist_ok=True)
+        if not os.path.isfile(script):
+            shutil.copy2(real_script, script)
+            os.chmod(script, 0o755)
+        if not os.path.isdir(img_dst):
+            shutil.copytree(img_src, img_dst, dirs_exist_ok=True)
     os.chmod(script, 0o755)
     _check_exe_ver([script, '-ver'], 'bundled exiftool')
 
