@@ -47,16 +47,16 @@ def _exiftool_stub(monkeypatch, tag_payloads):
     monkeypatch.setattr(sw, 'get_exiftool_cached', lambda: (True, '/fake/exiftool'))
     monkeypatch.setattr(sw.platform, 'system', lambda: 'Linux')
     monkeypatch.setattr(sw.shutil, 'which', lambda name: None)
+    calls = []
 
-    def handler(args, kw):
-        if args and args[0] == '/fake/exiftool':
-            tag = args[2].lstrip('-') if len(args) > 2 else ''
-            return _ok(stdout=tag_payloads.get(tag, b''))
-        return _ok(stdout=b'')
+    def fake_binary(tool, args, timeout=None):
+        call_args = list(args)
+        calls.append(call_args)
+        tag = call_args[1].lstrip('-') if len(call_args) > 1 else ''
+        return _ok(stdout=tag_payloads.get(tag, b''))
 
-    stub = _RunStub(handler)
-    monkeypatch.setattr(sw.subprocess, 'run', stub)
-    return stub
+    monkeypatch.setattr(sw, 'run_exiftool_binary', fake_binary)
+    return SimpleNamespace(calls=calls)
 
 
 def test_small_previewimage_large_jpgfromraw_picks_full_size(tmp_path, monkeypatch):
@@ -73,7 +73,7 @@ def test_small_previewimage_large_jpgfromraw_picks_full_size(tmp_path, monkeypat
     r, g, b = img.getpixel((img.width // 2, img.height // 2))
     assert r > 150 and g < 80
     # 查询顺序：先 PreviewImage 再 JpgFromRaw
-    tags = [c[2] for c in stub.calls]
+    tags = [c[1] for c in stub.calls]
     assert tags == ['-PreviewImage', '-JpgFromRaw']
 
 
@@ -143,15 +143,20 @@ def test_macos_sips_failure_then_exiftool_picks_full_size(tmp_path, monkeypatch)
         ran.append(list(args))
         if args and args[0] == sys.executable:
             return _ok(stderr=b'cannot decode', returncode=1)
-        if args and args[0] == '/fake/exiftool':
-            tag = args[2].lstrip('-')
-            return _ok(stdout={'PreviewImage': small, 'JpgFromRaw': full}.get(tag, b''))
         return _ok()
 
-    stub = _RunStub(handler)
-    monkeypatch.setattr(sw.subprocess, 'run', stub)
+    et_calls = []
+
+    def fake_binary(tool, args, timeout=None):
+        call_args = list(args)
+        et_calls.append((tool, call_args))
+        tag = call_args[1].lstrip('-')
+        return _ok(stdout={'PreviewImage': small, 'JpgFromRaw': full}.get(tag, b''))
+
+    monkeypatch.setattr(sw.subprocess, 'run', _RunStub(handler))
+    monkeypatch.setattr(sw, 'run_exiftool_binary', fake_binary)
     img = sw.load_slideshow_image(str(f), 800, 600)
     assert img.size == (800, 600)
-    assert any(c[0] == sys.executable for c in stub.calls)
-    tags = [c[2] for c in stub.calls if c[0] == '/fake/exiftool']
+    assert any(c[0] == sys.executable for c in ran)
+    tags = [args[1] for tool, args in et_calls if tool == '/fake/exiftool']
     assert tags == ['-PreviewImage', '-JpgFromRaw']

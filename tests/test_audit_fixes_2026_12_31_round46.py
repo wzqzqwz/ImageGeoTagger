@@ -80,15 +80,22 @@ def test_raw_uses_exiftool_preview_after_pillow_fails(tmp_path, monkeypatch):
     monkeypatch.setattr(sw, 'get_exiftool_cached',
                         lambda: (True, '/fake/exiftool'))
     jpeg = _jpeg_bytes((400, 200))
-    stub = _RunStub(lambda args, kw: _ok(stdout=jpeg))
-    monkeypatch.setattr(sw.subprocess, 'run', stub)
+    et_calls = []
+
+    def fake_binary(tool, args, timeout=None):
+        et_calls.append((tool, list(args)))
+        return _ok(stdout=jpeg)
+
+    monkeypatch.setattr(sw, 'run_exiftool_binary', fake_binary)
 
     img = sw.load_slideshow_image(str(f), 100, 100)
     assert img.size == (100, 50)
     assert img.mode == 'RGB'
     # 第四十八轮起会同时读取 PreviewImage 与 JpgFromRaw 并取尺寸较大者
-    assert stub.calls[0] == ['/fake/exiftool', '-b', '-PreviewImage', str(f)]
-    assert stub.calls[1] == ['/fake/exiftool', '-b', '-JpgFromRaw', str(f)]
+    assert et_calls == [
+        ('/fake/exiftool', ['-b', '-PreviewImage', str(f)]),
+        ('/fake/exiftool', ['-b', '-JpgFromRaw', str(f)]),
+    ]
 
 
 def test_exiftool_preview_falls_back_to_jpgfromraw(tmp_path, monkeypatch):
@@ -99,18 +106,20 @@ def test_exiftool_preview_falls_back_to_jpgfromraw(tmp_path, monkeypatch):
                         lambda: (True, '/fake/exiftool'))
     jpeg = _jpeg_bytes((300, 300))
 
-    def handler(args, kw):
+    et_calls = []
+
+    def fake_binary(tool, args, timeout=None):
+        et_calls.append(list(args))
         if '-PreviewImage' in args:
             return _ok(stdout=b'')
         if '-JpgFromRaw' in args:
             return _ok(stdout=jpeg)
         return _ok(stdout=b'')
 
-    stub = _RunStub(handler)
-    monkeypatch.setattr(sw.subprocess, 'run', stub)
+    monkeypatch.setattr(sw, 'run_exiftool_binary', fake_binary)
     img = sw.load_slideshow_image(str(f), 100, 100)
     assert img.size == (100, 100)
-    tags = [a for call in stub.calls for a in call if a.startswith('-')]
+    tags = [a for call in et_calls for a in call if a.startswith('-')]
     assert '-PreviewImage' in tags and '-JpgFromRaw' in tags
     assert tags.index('-PreviewImage') < tags.index('-JpgFromRaw')
 
@@ -131,7 +140,7 @@ def test_exiftool_preview_timeout_propagates_from_helper(tmp_path, monkeypatch):
     monkeypatch.setattr(sw.platform, 'system', lambda: 'Linux')
     monkeypatch.setattr(sw, 'get_exiftool_cached',
                         lambda: (True, '/fake/exiftool'))
-    monkeypatch.setattr(sw.subprocess, 'run',
+    monkeypatch.setattr(sw, 'run_exiftool_binary',
                         lambda *a, **k: (_ for _ in ()).throw(
                             subprocess.TimeoutExpired('exiftool', 20)))
     with pytest.raises(subprocess.TimeoutExpired):

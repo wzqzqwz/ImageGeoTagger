@@ -73,20 +73,20 @@ def test_raw_pillow_thumbnail_ignored_when_exiftool_has_full_size(
     small = _jpeg_bytes((570, 375), (0, 200, 0))
     full = _jpeg_bytes((1600, 1200), (200, 20, 20))
 
-    def handler(args, kw):
-        if args and args[0] == '/fake/exiftool':
-            tag = args[2].lstrip('-')
-            return _ok(stdout={'PreviewImage': small, 'JpgFromRaw': full}.get(tag, b''))
-        return _ok(stdout=b'')
+    et_calls = []
 
-    stub = _RunStub(handler)
-    monkeypatch.setattr(sw.subprocess, 'run', stub)
+    def fake_binary(tool, args, timeout=None):
+        et_calls.append((tool, list(args)))
+        tag = args[1].lstrip('-') if len(args) > 1 else ''
+        return _ok(stdout={'PreviewImage': small, 'JpgFromRaw': full}.get(tag, b''))
+
+    monkeypatch.setattr(sw, 'run_exiftool_binary', fake_binary)
     img = sw.load_slideshow_image(str(f), 800, 600)
     # 不能停在 Pillow 的 160x120 缩略图；应取全尺寸 JpgFromRaw 铺满显示区
     assert img.size == (800, 600)
     r, g, b = img.getpixel((400, 300))
     assert r > 150 and g < 80
-    assert any(c[0] == '/fake/exiftool' for c in stub.calls)
+    assert any(tool == '/fake/exiftool' for tool, _args in et_calls)
 
 
 def test_raw_pillow_thumbnail_fallback_when_all_decoders_fail(

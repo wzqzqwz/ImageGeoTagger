@@ -572,14 +572,19 @@ def test_slideshow_dng_without_embedded_preview_decodes_via_builtin(
     monkeypatch.setattr(sw.platform, 'system', lambda: 'Linux')
     monkeypatch.setattr(sw, 'get_exiftool_cached', lambda: (True, '/fake/exiftool'))
     # 没有任何内嵌预览，且系统无 ImageMagick / ffmpeg
-    stub = _RunStub(lambda args, kw: _ok(stdout=b''))
-    monkeypatch.setattr(sw.subprocess, 'run', stub)
+    et_calls = []
+
+    def fake_binary(tool, args, timeout=None):
+        et_calls.append(list(args))
+        return _ok(stdout=b'')
+
+    monkeypatch.setattr(sw, 'run_exiftool_binary', fake_binary)
     monkeypatch.setattr(sw.shutil, 'which', lambda name: None)
     img = sw.load_slideshow_image(str(f), 14, 14)
     assert img.mode == 'RGB'
     assert img.size[0] == 14 and img.size[1] in (10, 11)
     # 预览尝试应先发生，再由内置解码器成功返回
-    assert any(a == '-PreviewImage' for a in stub.calls[0])
+    assert et_calls and et_calls[0][1] == '-PreviewImage'
 
 
 def test_slideshow_raw_prefers_embedded_preview_before_builtin(
@@ -593,13 +598,18 @@ def test_slideshow_raw_prefers_embedded_preview_before_builtin(
     monkeypatch.setattr(sw.platform, 'system', lambda: 'Linux')
     monkeypatch.setattr(sw, 'get_exiftool_cached', lambda: (True, '/fake/exiftool'))
     jpeg = _jpeg_bytes((400, 200))
-    stub = _RunStub(lambda args, kw: _ok(stdout=jpeg))
-    monkeypatch.setattr(sw.subprocess, 'run', stub)
+    et_calls = []
+
+    def fake_binary(tool, args, timeout=None):
+        et_calls.append(list(args))
+        return _ok(stdout=jpeg)
+
+    monkeypatch.setattr(sw, 'run_exiftool_binary', fake_binary)
     monkeypatch.setattr(sw.shutil, 'which', lambda name: None)
     img = sw.load_slideshow_image(str(f), 100, 100)
     # 有预览时走 ExifTool 预览（400x200 → 100x50），而不是内置完整解码
     assert img.size == (100, 50)
-    preview_tags = [c[2] for c in stub.calls if c[0] == '/fake/exiftool']
+    preview_tags = [c[1] for c in et_calls]
     assert preview_tags == ['-PreviewImage', '-JpgFromRaw']
 
 
