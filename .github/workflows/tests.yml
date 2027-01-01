@@ -13,6 +13,8 @@ jobs:
   pytest:
     name: pytest (${{ matrix.os }}, Python ${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
+    # 单个 job 上限 30 分钟：防止某个用例在真实 runner 上挂起时拖满默认 6 小时
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -68,7 +70,7 @@ jobs:
         shell: bash
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt pytest pyflakes
+          python -m pip install -r requirements.txt pytest pyflakes pytest-timeout
 
       - name: Run pyflakes (business modules)
         shell: bash
@@ -78,4 +80,6 @@ jobs:
       - name: Run pytest
         shell: bash
         run: |
-          python -m pytest -q
+          # --timeout-method=thread：超时后打印全部线程堆栈并终止进程，
+          # 避免阻塞型用例（如 Windows 子进程管道）让 job 无限挂起。
+          python -m pytest -q --timeout=300 --timeout-method=thread

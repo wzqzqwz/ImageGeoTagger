@@ -19,6 +19,8 @@ import ast
 import glob
 import importlib.util
 import os
+import subprocess
+import types
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -212,3 +214,77 @@ class TestSrcArchiveIncludesRepoConfig:
         assert '.gitattributes' in names
         assert '.github/workflows/tests.yml' in names
         assert not any('/.git/' in n for n in names)
+
+
+# ---------------------------------------------------------------------------
+# 打包后补丁：Windows 常驻池终止需连子进程树（shim 场景）+ 关流防死锁
+# ---------------------------------------------------------------------------
+
+class TestWindowsKillTreeAndCloseGuard:
+    @staticmethod
+    def _make_worker(eu, proc):
+        w = eu._StayOpenWorker.__new__(eu._StayOpenWorker)
+        w.proc = proc
+        return w
+
+    def test_kill_on_windows_uses_taskkill_tree_and_closes_streams(self, monkeypatch):
+        import utils.exif_utils as eu
+        calls = []
+
+        def fake_run(cmd, **kw):
+            calls.append((cmd, kw))
+
+        monkeypatch.setattr(eu.os, 'name', 'nt')
+        monkeypatch.setattr(eu.subprocess, 'run', fake_run)
+        closed = []
+        proc = types.SimpleNamespace(
+            pid=4242,
+            kill=lambda: None,
+            wait=lambda timeout=None: 0,
+            stdin=types.SimpleNamespace(close=lambda: closed.append('stdin')),
+            stdout=types.SimpleNamespace(close=lambda: closed.append('stdout')),
+            stderr=types.SimpleNamespace(close=lambda: closed.append('stderr')),
+        )
+        w = self._make_worker(eu, proc)
+        w._kill(proc)
+        assert calls, 'Windows 上 _kill 应调用 taskkill 终止子进程树（shim 会留下子进程）'
+        cmd, kw = calls[0]
+        assert cmd[:4] == ['taskkill', '/F', '/T', '/PID']
+        assert cmd[4] == '4242'
+        assert kw.get('stdin') is subprocess.DEVNULL
+        assert closed == ['stdin', 'stdout', 'stderr']
+        assert w.proc is None
+
+    def test_kill_skips_stream_close_when_process_still_alive(self, monkeypatch):
+        import utils.exif_utils as eu
+        monkeypatch.setattr(eu.os, 'name', 'nt')
+        monkeypatch.setattr(eu.subprocess, 'run', lambda *a, **kw: None)
+        closed = []
+
+        def boom():
+            closed.append('closed')
+            raise AssertionError('进程未退出时不得关闭管道（Windows 会与阻塞读互锁）')
+
+        def wait(timeout=None):
+            raise subprocess.TimeoutExpired('exiftool', timeout)
+
+        proc = types.SimpleNamespace(
+            pid=99,
+            kill=lambda: None,
+            wait=wait,
+            stdin=types.SimpleNamespace(close=boom),
+            stdout=types.SimpleNamespace(close=boom),
+            stderr=types.SimpleNamespace(close=boom),
+        )
+        w = self._make_worker(eu, proc)
+        w._kill(proc)
+        assert closed == []
+        assert w.proc is None
+
+
+def test_workflow_guards_against_hanging_jobs():
+    """CI 必须防止阻塞型用例让 job 无限挂起（Windows 管道死锁曾导致 15+ 分钟挂起）。"""
+    wf = _read('.github/workflows/tests.yml')
+    assert 'timeout-minutes: 30' in wf
+    assert 'pytest-timeout' in wf
+    assert '--timeout-method=thread' in wf

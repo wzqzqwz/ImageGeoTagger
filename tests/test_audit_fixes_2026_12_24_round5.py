@@ -46,6 +46,31 @@ def _fd_count():
     return None
 
 
+def _exiftool_supports_webp_write():
+    """当前 ExifTool 是否支持写入 WEBP。
+
+    Ubuntu 22.04 自带的 libimage-exiftool-perl 12.40 会报
+    「Writing of WEBP files is not yet supported」；直接用独立临时目录里的
+    WEBP 做一次真实写入探测（不写死版本阈值，也不污染用例 tmp_path），
+    不支持时由用例 skip。
+    """
+    import subprocess
+    import tempfile
+    from PIL import Image
+    from utils import exif_utils as eu
+    ok, tool = eu.check_exiftool()
+    if not ok or not tool:
+        return False
+    with tempfile.TemporaryDirectory() as td:
+        probe = os.path.join(td, 'probe.webp')
+        Image.new('RGB', (8, 8), (1, 2, 3)).save(probe, format='WEBP')
+        r = subprocess.run(
+            eu.exiftool_command(tool, ['-overwrite_original', '-Artist=probe', probe]),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            stdin=subprocess.DEVNULL, timeout=30)
+    return r.returncode == 0
+
+
 # ---------------------------------------------------------------------------
 # 第三轮 P2-1：常驻进程池 fd / atexit 泄漏
 # ---------------------------------------------------------------------------
@@ -691,6 +716,8 @@ class TestNonJpegDateTagConsistency:
         from services import date_processor as dp
         if not eu.check_exiftool()[0]:
             pytest.skip('需要 ExifTool')
+        if not _exiftool_supports_webp_write():
+            pytest.skip('当前 ExifTool 不支持写入 WEBP（如 Ubuntu 22.04 自带 12.40）')
         target = datetime(2023, 7, 8, 9, 10, 11)
 
         p_img = tmp_path / 'img.png'
