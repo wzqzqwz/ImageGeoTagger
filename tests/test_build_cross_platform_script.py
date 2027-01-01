@@ -39,7 +39,7 @@ def _make_root(tmp_path, ver='9.8.7'):
     root = tmp_path / 'repo'
     root.mkdir(exist_ok=True)
     (root / '__init__.py').write_text(f'__version__ = "{ver}"\n', encoding='utf-8')
-    (root / 'README.md').write_text('# demo readme\n', encoding='utf-8')
+    (root / 'README.md').write_bytes(b'# demo readme\n')
     _write(str(root / 'icons' / 'icon_256x256.png'), 'fake-png-bytes', mode=0o644)
     return str(root)
 
@@ -131,6 +131,7 @@ def test_linux_stage_layout_and_reproducible_tar(mod, tmp_path):
         assert tf.extractfile('ImageGeoTagger/ImageGeoTagger').read() == b'ELF-binary'
 
 
+@pytest.mark.skipif(os.name == 'nt', reason='Linux dpkg-deb 命令查找（PATHEXT）专属测试；.deb 实机由 Linux CI 构建覆盖')
 def test_build_linux_packages_with_fake_dpkg(mod, tmp_path, monkeypatch):
     root = _make_root(tmp_path, '3.1.68')
     _write(os.path.join(root, 'dist', 'ImageGeoTagger'), 'ELF-binary', mode=0o755)

@@ -243,7 +243,7 @@ def _find_perl_image_dir(exiftool_src=None):
             cur = parent
     for b in bases:
         for rel in ('lib/perl5/Image', 'libexec/lib/perl5/Image', 'lib/Image', 'perl5/Image'):
-            cand = os.path.join(b, rel)
+            cand = os.path.join(b, *rel.split('/'))
             if os.path.isfile(os.path.join(cand, 'ExifTool.pm')):
                 return cand
 
