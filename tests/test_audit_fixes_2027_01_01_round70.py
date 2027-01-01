@@ -227,32 +227,33 @@ class TestWindowsKillTreeAndCloseGuard:
         w.proc = proc
         return w
 
-    def test_kill_on_windows_uses_taskkill_tree_and_closes_streams(self, monkeypatch):
+    def test_kill_on_windows_taskkills_tree_before_killing_wrapper(self, monkeypatch):
         import utils.exif_utils as eu
-        calls = []
+        events = []
 
         def fake_run(cmd, **kw):
-            calls.append((cmd, kw))
+            events.append(('taskkill', list(cmd), kw))
 
         monkeypatch.setattr(eu.os, 'name', 'nt')
         monkeypatch.setattr(eu.subprocess, 'run', fake_run)
         closed = []
         proc = types.SimpleNamespace(
             pid=4242,
-            kill=lambda: None,
-            wait=lambda timeout=None: 0,
+            poll=lambda: None,
+            kill=lambda: events.append(('kill',)),
+            wait=lambda timeout=None: events.append(('wait', timeout)) or 0,
             stdin=types.SimpleNamespace(close=lambda: closed.append('stdin')),
             stdout=types.SimpleNamespace(close=lambda: closed.append('stdout')),
             stderr=types.SimpleNamespace(close=lambda: closed.append('stderr')),
         )
         w = self._make_worker(eu, proc)
         w._kill(proc)
-        assert calls, 'Windows 上 _kill 应调用 taskkill 终止子进程树（shim 会留下子进程）'
-        cmd, kw = calls[0]
+        assert [e[0] for e in events[:3]] == ['taskkill', 'kill', 'wait'], events
+        cmd, kw = events[0][1], events[0][2]
         assert cmd[:4] == ['taskkill', '/F', '/T', '/PID']
         assert cmd[4] == '4242'
         assert kw.get('stdin') is subprocess.DEVNULL
-        assert closed == ['stdin', 'stdout', 'stderr']
+        assert sorted(closed) == ['stderr', 'stdin', 'stdout']
         assert w.proc is None
 
     def test_kill_skips_stream_close_when_process_still_alive(self, monkeypatch):
@@ -270,6 +271,7 @@ class TestWindowsKillTreeAndCloseGuard:
 
         proc = types.SimpleNamespace(
             pid=99,
+            poll=lambda: None,
             kill=lambda: None,
             wait=wait,
             stdin=types.SimpleNamespace(close=boom),
@@ -279,6 +281,38 @@ class TestWindowsKillTreeAndCloseGuard:
         w = self._make_worker(eu, proc)
         w._kill(proc)
         assert closed == []
+        assert w.proc is None
+
+    def test_kill_does_not_block_when_stream_close_hangs(self, monkeypatch):
+        import threading as _threading
+        import time as _time
+        import utils.exif_utils as eu
+        monkeypatch.setattr(eu.os, 'name', 'nt')
+        monkeypatch.setattr(eu.subprocess, 'run', lambda *a, **kw: None)
+        release = _threading.Event()
+        closed = []
+
+        def blocking_close():
+            closed.append('close')
+            release.wait(5)
+
+        proc = types.SimpleNamespace(
+            pid=7,
+            poll=lambda: None,
+            kill=lambda: None,
+            wait=lambda timeout=None: 0,
+            stdin=types.SimpleNamespace(close=blocking_close),
+            stdout=types.SimpleNamespace(close=blocking_close),
+            stderr=types.SimpleNamespace(close=blocking_close),
+        )
+        w = self._make_worker(eu, proc)
+        t0 = _time.monotonic()
+        try:
+            w._kill(proc)
+            elapsed = _time.monotonic() - t0
+        finally:
+            release.set()
+        assert elapsed < 4.0, f'关闭管道阻塞超过 4 秒（elapsed={elapsed:.1f}s）'
         assert w.proc is None
 
 

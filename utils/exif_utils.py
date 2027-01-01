@@ -492,24 +492,26 @@ class _StayOpenWorker:
         target = proc if proc is not None else self.proc
         if target is None:
             return
+        if os.name == 'nt':
+            # Windows 上 PATH 里的 exiftool 可能是包装器/shim（如 Chocolatey
+            # shim，由 shim 进程再启动真正的 exiftool.exe）：TerminateProcess
+            # 只终止包装器，真正的 exiftool 子进程仍持有 stdout/stderr 管道写端，
+            # 读取线程永远等不到 EOF；随后关闭管道时 FileIO.close() 会等待阻塞读
+            # 持有的锁而永久死锁（表现为常驻池关闭/超时后整个进程卡死）。
+            # 必须在 kill 包装器之前用 taskkill /T 连同子进程树一起终止——包装器
+            # 先退出后 taskkill 就找不到子进程树了。
+            try:
+                if target.poll() is None:
+                    subprocess.run(
+                        ['taskkill', '/F', '/T', '/PID', str(target.pid)],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        stdin=subprocess.DEVNULL, timeout=5)
+            except Exception:
+                pass
         try:
             target.kill()
         except Exception:
             pass
-        if os.name == 'nt':
-            # Windows 上 PATH 里的 exiftool 可能是包装器/shim（如 Chocolatey
-            # shim）：TerminateProcess 只终止包装器本身，真正的 exiftool 子进程
-            # 仍持有 stdout/stderr 管道写端，读取线程永远等不到 EOF；随后关闭
-            # 管道时 FileIO.close() 会等待阻塞读持有的锁而永久死锁（表现为
-            # 常驻池关闭/超时后整个进程卡死）。用 taskkill /T 连同子进程树
-            # 一起终止；失败忽略（下方仍按进程是否退出决定是否关流）。
-            try:
-                subprocess.run(
-                    ['taskkill', '/F', '/T', '/PID', str(target.pid)],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                    stdin=subprocess.DEVNULL, timeout=5)
-            except Exception:
-                pass
         exited = False
         try:
             target.wait(timeout=5)
@@ -520,14 +522,21 @@ class _StayOpenWorker:
         # 不关流会泄漏管道两端的 fd，空闲回收后反复重建进程池时会持续累积，
         # 长时间运行最终耗尽进程 fd 上限（Too many open files）。
         # 仅在进程确认已退出时关闭：进程仍存活时读线程可能仍阻塞在 readline，
-        # Windows 上 close() 会等待读锁而永久阻塞，宁可留待 GC 也不死锁。
+        # Windows 上 close() 会等待读锁而永久阻塞。即使已退出也放到辅助线程里
+        # 带超时地关闭，避免任何情况下把调用方（UI 线程/看门狗）卡死。
         if exited:
-            for stream in (target.stdin, target.stdout, target.stderr):
-                if stream is not None:
-                    try:
-                        stream.close()
-                    except Exception:
-                        pass
+            def _close_streams():
+                for stream in (target.stdin, target.stdout, target.stderr):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except Exception:
+                            pass
+
+            closer = threading.Thread(
+                target=_close_streams, daemon=True, name='exiftool-close')
+            closer.start()
+            closer.join(timeout=2)
         if target is self.proc:
             self.proc = None
 
