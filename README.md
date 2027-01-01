@@ -180,6 +180,7 @@ python scripts/build_cross_platform.py  # 一键完成本机平台构建、签�
 - **一键脚本 `scripts/build_cross_platform.py`**（Windows / macOS / Linux 直接运行，自动识别当前平台）：
   - 在目标操作系统本机执行（PyInstaller 不支持交叉编译）；macOS 自动 ad-hoc 深度签名并产出 `.pkg` + `.zip`；Windows 产出含 `ImageGeoTagger.exe` 与 `README.md` 的 `win64.zip`；Linux 产出便携 `.tar.gz` 与 `.deb`（装到 `/opt/imagegeotagger/`，带菜单图标与 `imagegeotagger` 命令，需 `dpkg-deb`）；默认同批次生成 `src.tar.gz`/`src.zip`（加 `--no-src` 可跳过）
   - 默认使用全新临时 PyInstaller 缓存目录并清理本地 `build/ImageGeoTagger`，打包后自动做 12s 存活 + 内置 ExifTool `-ver` 冒烟（Linux 无桌面环境时自动用 `xvfb-run`）；常用参数：`--prepare-exiftool`（自动准备内置 ExifTool，Windows 可加 `--install-deps` 走 Chocolatey）、`--run-tests`（打包前先跑全量 pytest）、`--skip-build`（只重新封装）、`--upload`（用 `gh` 把本次产物以 `--clobber` 覆盖同名附件上传到 `v<版本>` Release，不影响其它平台附件）
+  - **一键全平台打包（一次出 macOS + Windows + Linux）**：在任意一台装有 `gh` 并已 `gh auth login` 的电脑上执行 `python scripts/build_cross_platform.py --all`（或 `--platform all`）。脚本会先预检远端分支含三平台工作流，触发 GitHub Actions `Build macOS / Windows / Linux Packages` 在三台原生 runner 上并行构建与冒烟，全绿后自动把 **5 个安装包**下载到 `dist/`、逐个校验文件魔数/zip CRC/内部结构并生成 `*_all_platforms_SHA256SUMS.txt`；`--all --upload` 会在下载核验后再把 5 个安装包以 `--clobber` 传到 `v<版本>` Release（不动源码包附件；远端版本号与本地不一致时拒绝上传）。可选参数：`--ref <分支>`（默认 `master`，须含三平台工作流）、`--out-dir <目录>`、`--prefer-local`（额外在本机原生构建当前平台并覆盖对应本地包，如 macOS 本机构建保留内置 Perl 运行时的版本）、`--timeout-minutes`（默认 30）。CI 打出的 macOS 包内置 Homebrew ExifTool 并用系统 Perl（最低系统版本默认 10.15），与官方本机带内置 Perl 5.44.0 的 macOS 包略有差异，追求官方 macOS 完全一致可加 `--prefer-local`（在 Mac 上执行时）或单跑默认本地模式。
 - 也可以手动分步执行：
 
 ```bash

@@ -4,10 +4,18 @@
 
 在**目标操作系统本机**直接运行（PyInstaller 不支持跨平台交叉编译）：
 
-    python scripts/build_cross_platform.py                  # 打当前平台安装包 + 源码包
-    python scripts/build_cross_platform.py --no-src         # 只打当前平台安装包
-    python scripts/build_cross_platform.py --run-tests      # 先跑 pytest 再打包
-    python scripts/build_cross_platform.py --upload         # 打完并冒烟后上传到 GitHub Release
+    python scripts/build_cross_platform.py                  # 打当前平台安装包 + 源码包（本地原生构建）
+    python scripts/build_cross_platform.py --all            # 一次出 macOS+Windows+Linux（CI 三平台并行构建并下载到 dist/）
+    python scripts/build_cross_platform.py --all --upload   # 全平台构建下载核验后，5 个安装包推送到 v<版本> Release
+    python scripts/build_cross_platform.py --run-tests      # 本地模式：先跑 pytest 再打包
+    python scripts/build_cross_platform.py --upload         # 本地模式：打完并冒烟后上传到 GitHub Release（含源码包）
+
+--all 说明：PyInstaller 不支持交叉编译，--all 通过 `gh` 触发 .github/workflows/build_packages.yml
+在 macOS / Windows / Linux 原生 runner 上并行执行本脚本，全部冒烟通过后下载回本地并逐个校验文件
+魔数/压缩包 CRC/条目结构，生成 *_all_platforms_SHA256SUMS.txt。可用 --ref 指定远端分支（默认 master，
+须包含三平台工作流；旧 tag v3.1.68 不含 macOS job 会被预检明确拒绝）；--prefer-local 可在本机额外
+原生构建当前平台并覆盖对应本地包（如 macOS 想要内置 Perl 5.44 的官方包）；--all --upload 只上传
+5 个安装包、不动 Release 上的源码包附件。
 
 当前平台产物（与官方 GitHub Release 完全一致的结构）：
 - macOS  : dist/ImageGeoTagger_v<版本>_macOS.pkg  + _macOS.zip
@@ -31,6 +39,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import gzip
 import hashlib
 import importlib.util
@@ -206,7 +215,29 @@ def prepare_exiftool_windows(root, install_deps=False, run=None):
     _check_exe_ver([exe, '-ver'], 'bundled exiftool.exe')
 
 
-def _find_perl_image_dir():
+def _find_perl_image_dir(exiftool_src=None):
+    import glob
+    # 优先按 exiftool 自身安装目录附近查找（兼容 Homebrew Cellar: .../exiftool/<ver>/bin/exiftool）
+    bases = []
+    if exiftool_src:
+        real_bin = os.path.realpath(exiftool_src)
+        bin_dir = os.path.dirname(real_bin)
+        bases.extend([bin_dir, os.path.dirname(bin_dir)])
+    pats = []
+    for b in bases:
+        pats += [os.path.join(b, 'lib', 'Image'),
+                 os.path.join(b, 'lib', 'perl5', '*', 'Image'),
+                 os.path.join(b, 'lib', '*', 'perl5', '*', 'Image')]
+    pats += ['/usr/share/perl5*/Image', '/usr/lib/*/perl5*/Image',
+             '/usr/local/lib/*/perl5*/Image',
+             '/opt/homebrew/Cellar/exiftool/*/lib/perl5/*/Image',
+             '/usr/local/Cellar/exiftool/*/lib/perl5/*/Image']
+    for pat in pats:
+        hits = sorted(glob.glob(pat))
+        if hits and os.path.isfile(os.path.join(hits[0], 'ExifTool.pm')):
+            return hits[0]
+
+    # 回退用 perl -M 查询 @INC（仅在 perl 自身能加载模块时有效）
     perl = shutil.which('perl') or '/usr/bin/perl'
     if os.path.isfile(perl) or shutil.which(perl):
         try:
@@ -217,15 +248,10 @@ def _find_perl_image_dir():
             mod_file = (res.stdout or '').strip()
             if res.returncode == 0 and mod_file.endswith('.pm'):
                 img_dir = os.path.dirname(mod_file)
-                if os.path.isdir(img_dir):
+                if os.path.isfile(os.path.join(img_dir, 'ExifTool.pm')):
                     return img_dir
         except Exception:
             pass
-    import glob
-    for pat in ('/usr/share/perl5*/Image', '/usr/lib/*/perl5*/Image', '/usr/local/lib/*/perl5*/Image'):
-        hits = sorted(glob.glob(pat))
-        if hits:
-            return hits[0]
     return None
 
 
@@ -234,8 +260,8 @@ def prepare_exiftool_posix(root, run=None):
     dst = os.path.join(root, 'exiftool')
     script = os.path.join(dst, 'exiftool')
     img_dst = os.path.join(dst, 'lib', 'Image')
+    src = shutil.which('exiftool') or '/usr/bin/exiftool'
     if not os.path.isfile(script):
-        src = shutil.which('exiftool') or '/usr/bin/exiftool'
         if not os.path.isfile(src):
             raise RuntimeError(
                 '未找到系统 exiftool：请先安装 ExifTool（如 Ubuntu: '
@@ -244,7 +270,7 @@ def prepare_exiftool_posix(root, run=None):
         shutil.copy2(src, script)
         os.chmod(script, 0o755)
     if not os.path.isdir(img_dst):
-        img_src = _find_perl_image_dir()
+        img_src = _find_perl_image_dir(src)
         if not img_src or not os.path.isdir(img_src):
             raise RuntimeError('未找到 Perl 模块目录 Image::ExifTool（请确认已安装 ExifTool）')
         os.makedirs(os.path.join(dst, 'lib'), exist_ok=True)
@@ -506,14 +532,12 @@ def print_artifacts(paths):
     print('========================\n', flush=True)
 
 
-def upload_to_release(paths, tag, root):
-    gh = shutil.which('gh') or '/opt/homebrew/bin/gh'
-    if not os.path.isfile(gh) and not shutil.which('gh'):
-        raise RuntimeError('未找到 GitHub CLI (gh)，无法执行 --upload')
-    cmd = [gh, 'release', 'upload', tag, '--repo', 'wzqzqwz/ImageGeoTagger',
-           '--clobber'] + [p for p in paths if os.path.isfile(p)]
+def upload_to_release(paths, tag, root, gh=None):
+    gh_bin = gh or _gh_bin()
+    files = [p for p in paths if os.path.isfile(p)]
     print('上传附件到 Release（--clobber 仅覆盖同名附件）:', tag, flush=True)
-    subprocess.run(cmd, cwd=root, env=clean_env(strip_proxy=True), check=True)
+    _gh(gh_bin, ['release', 'upload', tag, '--repo', 'wzqzqwz/ImageGeoTagger',
+                 '--clobber'] + files, timeout=1800)
 
 
 def build_native(root, target, skip_build=False, fresh_cache=True, smoke=True,
@@ -554,32 +578,296 @@ def build_native(root, target, skip_build=False, fresh_cache=True, smoke=True,
     raise RuntimeError('不支持的平台: ' + target)
 
 
+# ---------------------------------------------------------------------------
+# 一键全平台打包（GitHub Actions 原生并行构建 + 本地下载核验）
+# ---------------------------------------------------------------------------
+
+DEFAULT_GH_REPO = 'wzqzqwz/ImageGeoTagger'
+PACKAGES_WORKFLOW = 'build_packages.yml'
+
+
+def expected_native_artifacts(version):
+    """官方一次全平台交付的 5 个预编译安装包文件名（固定顺序）"""
+    return [
+        f'ImageGeoTagger_v{version}_macOS.pkg',
+        f'ImageGeoTagger_v{version}_macOS.zip',
+        f'ImageGeoTagger_v{version}_win64.zip',
+        f'ImageGeoTagger_v{version}_linux-x86_64.deb',
+        f'ImageGeoTagger_v{version}_linux-x86_64.tar.gz',
+    ]
+
+
+def _gh_bin():
+    gh = os.environ.get('GH_BIN') or shutil.which('gh')
+    if not gh and os.path.isfile('/opt/homebrew/bin/gh'):
+        gh = '/opt/homebrew/bin/gh'
+    if not gh:
+        raise RuntimeError('未找到 GitHub CLI (gh)；全平台远程构建需安装 gh 并执行 gh auth login')
+    return gh
+
+
+def _gh(gh, args, timeout=120):
+    """调用 gh（清代理、UTF-8 解码），失败时抛带 stderr 摘要的 RuntimeError。"""
+    res = subprocess.run(
+        [gh] + list(args), env=clean_env(strip_proxy=True),
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, encoding='utf-8', errors='replace',
+        timeout=timeout, stdin=subprocess.DEVNULL)
+    if res.returncode != 0:
+        raise RuntimeError('gh 命令失败 ({}): gh {} | {}'.format(
+            res.returncode, ' '.join(str(a) for a in args[:6]),
+            ((res.stderr or '') + (res.stdout or '')).strip()[-800:]))
+    return (res.stdout or '').strip()
+
+
+def _gh_json(gh, args, timeout=120):
+    import json
+    out = _gh(gh, args, timeout=timeout)
+    return json.loads(out) if out else None
+
+
+def preflight_remote_ref(gh, ref, repo=DEFAULT_GH_REPO):
+    """确认目标 ref 的打包工作流含三平台 job 与跨平台脚本，返回 (remote_sha, version)。"""
+    sha = _gh(gh, ['api', f'repos/{repo}/commits/{ref}', '--jq', '.sha']).strip()
+    if not sha:
+        raise RuntimeError(f'无法解析远端 ref: {ref}')
+    wf_info = _gh_json(gh, ['api', f'repos/{repo}/contents/{PACKAGES_WORKFLOW}?ref={ref}'])
+    wf_text = base64.b64decode(wf_info.get('content', '')).decode('utf-8')
+    if 'build-macos:' not in wf_text or 'build_cross_platform.py' not in wf_text:
+        raise RuntimeError(
+            f'分支/tag {ref} 的 {PACKAGES_WORKFLOW} 尚不支持三平台一键构建'
+            '（缺少 build-macos job 或跨平台脚本调用）；请改用 master 或包含该改动的更新提交/tag。')
+    init_info = _gh_json(gh, ['api', f'repos/{repo}/contents/__init__.py?ref={sha}'])
+    init_text = base64.b64decode(init_info.get('content', '')).decode('utf-8')
+    m = re.search(r'__version__\s*=\s*["\']([^"\']+)["\']', init_text)
+    if not m:
+        raise RuntimeError(f'远端 {ref} 的 __init__.py 无法读取版本号')
+    return sha, m.group(1)
+
+
+def _list_workflow_runs(gh, repo=DEFAULT_GH_REPO):
+    data = _gh_json(gh, [
+        'run', 'list', '--repo', repo, '--workflow', PACKAGES_WORKFLOW,
+        '--event', 'workflow_dispatch', '--limit', '30',
+        '--json', 'databaseId,createdAt,status,conclusion,headSha'])
+    return data or []
+
+
+def _find_new_run_id(runs, before_ids, remote_sha):
+    for r in runs:
+        if r.get('databaseId') not in before_ids and r.get('headSha') == remote_sha:
+            return r['databaseId']
+    return None
+
+
+def _verify_native_file(path, name):
+    if not os.path.isfile(path) or os.path.getsize(path) < 64:
+        raise RuntimeError('下载的附件缺失或体积异常过小: ' + name)
+    with open(path, 'rb') as f:
+        head = f.read(16)
+    if name.endswith('.pkg'):
+        if not head.startswith(b'xar!'):
+            raise RuntimeError(f'{name} 不是有效的 xar/pkg 文件头')
+    elif name.endswith('.deb'):
+        if not head.startswith(b'!<arch>\n'):
+            raise RuntimeError(f'{name} 不是有效的 Debian ar 包文件头')
+    elif name.endswith('.zip'):
+        with zipfile.ZipFile(path) as zf:
+            if zf.testzip() is not None:
+                raise RuntimeError(f'{name} CRC 校验失败')
+            names = zf.namelist()
+        if name.endswith('_win64.zip') and 'ImageGeoTagger.exe' not in names:
+            raise RuntimeError(f'{name} 内缺少 ImageGeoTagger.exe')
+        if name.endswith('_macOS.zip') and not any(n.startswith('ImageGeoTagger.app/') for n in names):
+            raise RuntimeError(f'{name} 内缺少 ImageGeoTagger.app')
+    elif name.endswith('.tar.gz'):
+        with tarfile.open(path, 'r:gz') as tf:
+            names = tf.getnames()
+        if 'ImageGeoTagger/ImageGeoTagger' not in names:
+            raise RuntimeError(f'{name} 内缺少 ImageGeoTagger/ImageGeoTagger')
+
+
+def collect_and_verify_artifacts(download_root, version, out_dir, overrides=None):
+    """从 gh run download 目录收集 5 个安装包，先全部验证再原子写入 out_dir，返回路径列表。"""
+    overrides = overrides or {}
+    expected = expected_native_artifacts(version)
+    found = {}
+    for name in expected:
+        src = overrides.get(name)
+        if src is None:
+            matches = []
+            for cur, _dirs, files in os.walk(download_root):
+                if name in files:
+                    matches.append(os.path.join(cur, name))
+            if len(matches) != 1:
+                raise RuntimeError(f'在 CI 下载结果中查找 {name} 失败（匹配到 {len(matches)} 个）')
+            src = matches[0]
+        _verify_native_file(src, name)
+        found[name] = src
+
+    os.makedirs(out_dir, exist_ok=True)
+    outputs = []
+    for name in expected:
+        target = os.path.join(out_dir, name)
+        tmp = _atomic_temp(out_dir, '.copy.tmp')
+        try:
+            shutil.copyfile(found[name], tmp)
+            _replace_tmp(tmp, target)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        outputs.append(target)
+    return outputs
+
+
+def run_all_platforms(root, out_dir=None, ref='master', timeout_minutes=30,
+                      prefer_local=False, upload=False, release_tag=None,
+                      poll_interval=10, sleep_fn=None, gh=None):
+    """触发 GitHub Actions 在 macOS/Windows/Linux 原生并行构建，下载 5 个安装包到 out_dir 并核验。
+
+    prefer_local=True 时，额外在本机原生构建当前平台并覆盖对应的 2/1/2 个本地安装包
+    （例如 macOS 本机构建可保留官方内置 Perl 5.44.0 包，其余平台仍用 CI 产物）。
+    upload=True 时把收集好的 5 个安装包上传到 v<版本> Release（--clobber 仅覆盖同名附件）。
+    """
+    import time
+    gh = gh or _gh_bin()
+    repo = DEFAULT_GH_REPO
+    out_dir = out_dir or os.path.join(root, 'dist')
+    sleep = sleep_fn or time.sleep
+    _ensure_utf8_console()
+
+    local_version = read_version(root)
+    remote_sha, build_version = preflight_remote_ref(gh, ref, repo)
+    print(f'全平台远程构建 ref={ref} sha={remote_sha[:12]} version={build_version}', flush=True)
+    if upload and build_version != local_version:
+        raise RuntimeError(
+            f'远端 {ref} 版本 {build_version} 与本地版本 {local_version} 不一致，'
+            '为避免把错版本包传进 Release，已在上传前中止（可去掉 --upload 仅下载到本地）。')
+
+    # 认证预检：未登录直接给出明确提示，不空等轮询
+    _gh(gh, ['auth', 'status'], timeout=30)
+
+    before_ids = {r['databaseId'] for r in _list_workflow_runs(gh, repo)}
+    out_text = _gh(gh, ['workflow', 'run', PACKAGES_WORKFLOW, '--repo', repo,
+                        '--ref', ref, '-f', f'ref={ref}'])
+    run_id = None
+    m = re.search(r'/actions/runs/(\d+)', out_text or '')
+    if m:
+        run_id = int(m.group(1))
+
+    deadline_find = time.monotonic() + 120
+    while run_id is None and time.monotonic() < deadline_find:
+        sleep(5)
+        run_id = _find_new_run_id(_list_workflow_runs(gh, repo), before_ids, remote_sha)
+    if run_id is None:
+        raise RuntimeError(f'触发 {PACKAGES_WORKFLOW} 后 120s 内未找到新 run（远端 sha {remote_sha[:12]}）')
+
+    run_url = f'https://github.com/{repo}/actions/runs/{run_id}'
+    print(f'已触发 GitHub Actions 运行: {run_url}', flush=True)
+
+    start_ts = time.monotonic()
+    last_seen = {}
+    while True:
+        info = _gh_json(gh, ['run', 'view', str(run_id), '--repo', repo,
+                             '--json', 'status,conclusion,url,jobs'])
+        for j in info.get('jobs', []):
+            key = j.get('databaseId') or j.get('name')
+            state = (j.get('status'), j.get('conclusion'))
+            if last_seen.get(key) != state:
+                last_seen[key] = state
+                print(f'  [{j.get("name")}] {state[0]} {state[1] or ""}'.rstrip(), flush=True)
+        if info.get('status') == 'completed':
+            break
+        if time.monotonic() - start_ts > timeout_minutes * 60:
+            raise RuntimeError(f'等待 CI 超时（>{timeout_minutes} 分钟），远端运行仍在继续: {run_url}')
+        sleep(poll_interval)
+
+    if info.get('conclusion') != 'success':
+        failed = [j.get('name') for j in info.get('jobs', []) if j.get('conclusion') != 'success']
+        raise RuntimeError(f'全平台 CI 构建失败（{info.get("conclusion")}），未下载也未上传: {run_url}\n'
+                           f'未成功 job: {failed}；排查命令: gh run view {run_id} --repo {repo} --log-failed')
+
+    dl_dir = tempfile.mkdtemp(prefix='igt-all-download-')
+    try:
+        print('三平台 CI 全部通过，正在下载构建产物...', flush=True)
+        _gh(gh, ['run', 'download', str(run_id), '--repo', repo, '--dir', dl_dir], timeout=1800)
+        overrides = {}
+        if prefer_local:
+            print(f'--prefer-local：在 {host_platform()} 本机额外构建原生包并覆盖对应产物...', flush=True)
+            local_paths = build_native(root, host_platform())
+            for p in local_paths:
+                overrides[os.path.basename(p)] = p
+        outputs = collect_and_verify_artifacts(dl_dir, build_version, out_dir, overrides=overrides)
+    finally:
+        shutil.rmtree(dl_dir, ignore_errors=True)
+
+    sums_path = os.path.join(out_dir, f'ImageGeoTagger_v{build_version}_all_platforms_SHA256SUMS.txt')
+    lines = []
+    print('\n===== 全平台安装包清单 =====', flush=True)
+    for p in outputs:
+        s = sha256_file(p)
+        size = os.path.getsize(p)
+        print(f'{os.path.basename(p)}  {size} bytes  sha256={s}', flush=True)
+        lines.append(f'{s}  {os.path.basename(p)}\n')
+    print('============================\n', flush=True)
+    _write_text(sums_path, ''.join(lines))
+    print('已写入校验清单:', sums_path, flush=True)
+
+    if upload:
+        tag = release_tag or f'v{build_version}'
+        upload_to_release(outputs, tag, root, gh=gh)
+    return outputs
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(description='ImageGeoTagger 跨平台一键打包脚本（在本机平台原生构建）')
+    parser = argparse.ArgumentParser(description='ImageGeoTagger 跨平台一键打包脚本')
+    parser.add_argument('--all', action='store_true',
+                        help='一键全平台打包：通过 GitHub Actions 并行构建 macOS/Windows/Linux 三平台原生包并下载到本地')
     parser.add_argument('--platform', default='auto',
-                        choices=['auto', 'darwin', 'win32', 'linux'],
-                        help='目标平台（默认 auto 自动识别；不支持交叉编译，必须与当前系统一致）')
+                        choices=['auto', 'all', 'darwin', 'win32', 'linux'],
+                        help='目标平台（默认 auto 本机平台原生构建；all 等价于 --all 走 CI 三平台并行构建）')
+    parser.add_argument('--ref', default='master',
+                        help='--all 模式使用的远端分支或 tag（须含三平台打包工作流，默认 master）')
+    parser.add_argument('--out-dir', default=None,
+                        help='--all 模式收集安装包的输出目录（默认 <项目根>/dist）')
+    parser.add_argument('--prefer-local', action='store_true',
+                        help='配合 --all：额外在本机原生构建当前平台并覆盖对应本地安装包（如 macOS 本机保留内置 Perl 包）')
+    parser.add_argument('--timeout-minutes', type=float, default=30,
+                        help='--all 模式等待 GitHub Actions 的最长分钟数（默认 30）')
     parser.add_argument('--prepare-exiftool', action='store_true',
                         help='exiftool/ 缺失或不完整时自动从 Chocolatey / 系统 ExifTool 准备')
     parser.add_argument('--install-deps', action='store_true',
                         help='允许通过 choco 自动安装系统 ExifTool（Windows）')
-    parser.add_argument('--run-tests', action='store_true', help='打包前先运行全量 pytest')
+    parser.add_argument('--run-tests', action='store_true', help='本地模式打包前先运行全量 pytest')
     parser.add_argument('--skip-build', action='store_true', help='跳过 PyInstaller，复用 dist/ 中已有二进制')
     parser.add_argument('--skip-smoke', action='store_true', help='跳过打包后的运行时冒烟测试（不推荐）')
     parser.add_argument('--no-fresh-cache', action='store_true', help='复用默认 PyInstaller 缓存而非临时新缓存')
-    parser.add_argument('--no-src', action='store_true', help='不同时生成 src.tar.gz / src.zip')
+    parser.add_argument('--no-src', action='store_true', help='本地模式不同时生成 src.tar.gz / src.zip')
     parser.add_argument('--upload', action='store_true',
-                        help='打包后调用 gh 上传到 Release（--clobber 仅覆盖同名附件）')
+                        help='打包后调用 gh 上传到 Release（--clobber 仅覆盖同名附件；--all 模式只传 5 个安装包不动源码包）')
     parser.add_argument('--release-tag', default=None, help='Release tag 名（默认 v<版本号>）')
     args = parser.parse_args(argv)
     _ensure_utf8_console()
 
     root = ROOT
+    if args.all or args.platform == 'all':
+        try:
+            run_all_platforms(
+                root, out_dir=args.out_dir, ref=args.ref,
+                timeout_minutes=args.timeout_minutes,
+                prefer_local=args.prefer_local, upload=args.upload,
+                release_tag=args.release_tag)
+        except subprocess.CalledProcessError as exc:
+            raise SystemExit(f'命令执行失败（退出码 {exc.returncode}）: {exc.cmd}') from exc
+        except Exception as exc:
+            raise SystemExit(f'全平台打包失败: {exc}') from exc
+        return []
+
     target = host_platform() if args.platform == 'auto' else args.platform
     if target != host_platform():
         raise SystemExit(
             f'PyInstaller 不支持交叉编译：当前系统为 {host_platform()}，无法构建 {target}。'
-            '请在目标平台本机或 GitHub Actions runner 上运行。')
+            '如需一次得到三平台安装包，请使用 --all（走 GitHub Actions 原生并行构建）。')
 
     try:
         artifacts = build_native(

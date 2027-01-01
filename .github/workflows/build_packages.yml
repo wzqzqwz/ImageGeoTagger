@@ -1,13 +1,13 @@
-name: Build Windows / Linux Packages
+name: Build macOS / Windows / Linux Packages
 
 # 仅手动触发：PyInstaller 不能交叉编译，需在对应平台 runner 上执行同一
-# ImageGeoTagger.spec 生成预编译包。具体 ExifTool 准备、PyInstaller 打包、
-# 隔离冒烟与压缩包组装统一调用 scripts/build_cross_platform.py（与本地直接运行一致）。
+# ImageGeoTagger.spec 生成预编译包。三个 job 统一调用 scripts/build_cross_platform.py
+# （与本地直接运行一致），也是 `python scripts/build_cross_platform.py --all` 的后端。
 on:
   workflow_dispatch:
     inputs:
       ref:
-        description: '构建所用的分支或 tag（默认 master）'
+        description: '构建所用的分支或 tag（默认 master，须含三平台工作流）'
         required: false
         default: master
 
@@ -15,6 +15,50 @@ permissions:
   contents: read
 
 jobs:
+  build-macos:
+    name: Build macOS (pkg + zip)
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || 'master' }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Install ExifTool (macOS)
+        shell: bash
+        run: |
+          if ! command -v exiftool >/dev/null 2>&1; then
+            brew install exiftool
+          fi
+          exiftool -ver
+
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-build.txt
+
+      - name: Build, smoke test and package macOS pkg + zip
+        shell: bash
+        run: |
+          python scripts/build_cross_platform.py --prepare-exiftool --no-src
+          ls -lh dist/ImageGeoTagger_v*_macOS.*
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-packages
+          path: |
+            dist/ImageGeoTagger_v*_macOS.pkg
+            dist/ImageGeoTagger_v*_macOS.zip
+          if-no-files-found: error
+          retention-days: 7
+
   build-windows:
     name: Build Windows (win64.zip)
     runs-on: windows-latest
