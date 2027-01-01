@@ -214,9 +214,13 @@ def test_gpx_export_filters_nonfinite_altitude_from_caller_data():
 def test_results_recycle_failures_hide_paths_and_log_details(monkeypatch):
     import ui.results_window as rw
     warnings = []
+    prompts = []
     logs = []
     monkeypatch.setattr(rw.messagebox, 'showwarning',
                         lambda *a, **k: warnings.append(a))
+    monkeypatch.setattr(rw.messagebox, 'askyesno_labels',
+                        lambda *a, **k: prompts.append((a, k)) or False,
+                        raising=False)
     monkeypatch.setattr(rw, 'log_warning', logs.append)
     obj = rw.ResultsWindow.__new__(rw.ResultsWindow)
     obj.app = SimpleNamespace(lock=threading.Lock(), a=[], b=[],
@@ -228,8 +232,9 @@ def test_results_recycle_failures_hide_paths_and_log_details(monkeypatch):
     obj.refresh = lambda: None
     obj._apply_delete_results(
         [], 0, [('/secret/dir/a.jpg', "Permission denied: '/secret/dir/a.jpg'")])
-    body = warnings[0][1]
-    assert 'a.jpg' in body
+    assert warnings == []
+    body = prompts[0][0][1]
+    assert 'a.jpg' in body and '是否永久删除？删除后无法从回收站恢复。' in body
     assert '/secret' not in body and 'Permission denied' not in body
     assert any('/secret' in s for s in logs)
 

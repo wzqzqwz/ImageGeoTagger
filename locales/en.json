@@ -614,5 +614,11 @@
   "读取失败（详情见日志）": "Read failed (see log for details)",
   "参数不适合常驻进程按行传输，已回退独立进程模式": "Argument cannot be sent over the persistent process line protocol; falling back to a standalone process",
   "导入时已按新目录重定位 {0} 条文件路径，目标目录: ": "Relocated {0} file paths to the new directory during import, target folder: ",
-  "注意：原扫描文件夹不存在，仍有 {0} 条记录沿用原路径，写入前请确认目录是否正确": "Note: The original scan folder no longer exists; {0} records still use their old paths. Verify the folder before writing"
+  "注意：原扫描文件夹不存在，仍有 {0} 条记录沿用原路径，写入前请确认目录是否正确": "Note: The original scan folder no longer exists; {0} records still use their old paths. Verify the folder before writing",
+  "已永久删除 ": "Permanently deleted ",
+  "是否从序列中删除？": "Remove from the list?",
+  "文件不存在，是否从序列中删除": "The file does not exist. Remove it from the list?",
+  "无法打开文件：没有关联的默认程序或文件已损坏": "Cannot open file: no default app associated or the file is damaged",
+  "永久删除（不可恢复）": "Permanently Delete (Irreversible)",
+  "是否永久删除？删除后无法从回收站恢复。": "Permanently delete? Deleted files cannot be restored from the recycle bin."
 }

@@ -222,12 +222,47 @@ def _attach_user_message(exc, message):
 
 
 # 判定一段文本是否已适合直接展示给用户：不能含绝对路径/Errno/临时文件名，
-# 且必须是本地化（含非 ASCII 字符）的短消息；英文 ExifTool 原文一律走通用提示。
+# 且必须是本地化短消息。不能只看“含非 ASCII 字符”：en/fr/es 等多条本地化
+# 短消息为纯 ASCII（如 File not found / Fail / Archivo no encontrado），
+# 需要按当前语言包译文与固定模板识别；英文 ExifTool 原文一律走通用提示。
 _ABS_PATH_RE = re.compile(
     r"(?:^|[\s'\"(（:：])(?:[A-Za-z]:[\\/]|/[^\s'\"）)]+)")
 _RAW_ERROR_MARKERS = (
     'Errno', '.igt_bak_', '.igt_restore_', '_exiftool_tmp', 'Traceback',
 )
+# 本地化模板前缀：实际原因 = _("前缀") + 动态片段（如错误码/执行失败命令）
+_LOCALIZED_REASON_PREFIX_KEYS = (
+    '文件已被移动或删除: ',
+    '错误码: ',
+    '执行失败: ',
+    'ExifTool 未成功写入: ',
+    '无效的 GPS 坐标: ',
+    'GPS 坐标超出有效范围: ',
+    '无效的 GPS 高度: ',
+)
+_LOCALIZED_REASON_UNSUPPORTED_PREFIX = '暂不支持写入'
+_LOCALIZED_REASON_UNSUPPORTED_SUFFIX = '文件格式'
+
+
+def _is_localized_reason(text):
+    """文本是否为 _() 生成的本地化短消息（含纯 ASCII 语种与模板拼接形式）"""
+    try:
+        from utils.i18n import is_translation_value
+        if is_translation_value(text):
+            return True
+    except Exception:
+        pass
+    for key in _LOCALIZED_REASON_PREFIX_KEYS:
+        prefix = _(key)
+        if prefix and text.startswith(prefix):
+            return True
+    up_prefix = _(_LOCALIZED_REASON_UNSUPPORTED_PREFIX)
+    up_suffix = _(_LOCALIZED_REASON_UNSUPPORTED_SUFFIX)
+    if (up_prefix and up_suffix and text.startswith(up_prefix)
+            and text.endswith(up_suffix)
+            and len(text) > len(up_prefix) + len(up_suffix)):
+        return True
+    return False
 
 
 def _is_displayable_reason(text):
@@ -237,7 +272,9 @@ def _is_displayable_reason(text):
         return False
     if _ABS_PATH_RE.search(text):
         return False
-    return any(ord(ch) > 127 for ch in text)
+    if any(ord(ch) > 127 for ch in text):
+        return True
+    return _is_localized_reason(text)
 
 
 def _missing_file_reason(file_path=None):
@@ -258,7 +295,8 @@ def format_write_error(error, file_path=None, action='write'):
     - BackupError / RestorePendingError 已是面向用户文案，原样返回；
     - exif_utils 内已附加 user_message 的异常（ExifTool 原始 stderr、超时等）优先；
     - 文件缺失/权限/存储类 OSError 按类型与 errno 归类；
-    - 其余已本地化且不含路径的短消息沿用，英文/含路径原文统一为通用提示。
+    - 其余已本地化且不含路径的短消息沿用（含纯 ASCII 语种的本地化文案），
+      英文/含路径原始错误统一为通用提示。
     完整异常原文由各抛错点/调用方写入 imagegeotagger.log。
     """
     if error is None:

@@ -614,5 +614,11 @@
   "读取失败（详情见日志）": "Error de lectura (consulte el registro para más detalles)",
   "参数不适合常驻进程按行传输，已回退独立进程模式": "El argumento no es adecuado para la transmisión por líneas del proceso persistente; se vuelve al proceso independiente",
   "导入时已按新目录重定位 {0} 条文件路径，目标目录: ": "Se reubicaron {0} rutas de archivos a la nueva carpeta durante la importación, carpeta de destino: ",
-  "注意：原扫描文件夹不存在，仍有 {0} 条记录沿用原路径，写入前请确认目录是否正确": "Aviso: la carpeta de escaneo original ya no existe; {0} registros aún usan sus rutas antiguas. Verifique la carpeta antes de escribir"
+  "注意：原扫描文件夹不存在，仍有 {0} 条记录沿用原路径，写入前请确认目录是否正确": "Aviso: la carpeta de escaneo original ya no existe; {0} registros aún usan sus rutas antiguas. Verifique la carpeta antes de escribir",
+  "已永久删除 ": "Eliminado permanentemente ",
+  "是否从序列中删除？": "¿Eliminar de la lista?",
+  "文件不存在，是否从序列中删除": "El archivo no existe. ¿Eliminarlo de la lista?",
+  "无法打开文件：没有关联的默认程序或文件已损坏": "No se puede abrir el archivo: no hay aplicación predeterminada o está dañado",
+  "永久删除（不可恢复）": "Eliminación permanente (irreversible)",
+  "是否永久删除？删除后无法从回收站恢复。": "¿Eliminar permanentemente? Los archivos eliminados no podrán restaurarse desde la papelera."
 }

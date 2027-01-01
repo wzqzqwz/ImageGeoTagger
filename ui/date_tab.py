@@ -35,7 +35,7 @@ from ui.slideshow import SlideshowWindow
 from utils.platform_utils import (
     open_file_with_system, show_file_in_explorer, parse_dropped_paths
 )
-from utils.recycle_bin import send_to_recycle_bin
+from utils.recycle_bin import send_to_recycle_bin, delete_files_permanently
 from ui.tk_safe import safe_after, register_drop_target
 from utils.i18n import _, get_language
 from utils.logging_utils import log_exc, log_warning
@@ -1073,22 +1073,49 @@ class DateTab:
         SlideshowWindow(self.app.root, paths, start, app=self.app,
                         on_change=self._on_slideshow_change)
 
+    def _prompt_remove_missing_file(self, file_path):
+        """弹「文件不存在，是否从序列中删除」（蓝色 ? 图标、左「是」右「否」）"""
+        try:
+            log_warning(f"文件不存在: 跳过打开/定位 {file_path}")
+            if not self._ui_alive_for_dialog():
+                return
+            if messagebox.askyesno(
+                    _("文件不存在"), _("文件不存在，是否从序列中删除"),
+                    parent=self.app.root):
+                self._remove_missing_from_sequence([file_path])
+        except Exception:
+            log_exc()
+
+    def _handle_missing_file_action(self, file_path):
+        """打开/显示位置前置检查：文件不存在则询问移出序列并返回 True"""
+        if file_path and not os.path.exists(file_path):
+            self._prompt_remove_missing_file(file_path)
+            return True
+        return False
+
     def _show_file_in_explorer(self, file_path):
-        """右键「显示文件位置」：慢速卷超时时给出非阻塞提示（日志已降级为 WARNING）"""
+        """右键「显示文件位置」：文件不存在询问移出序列；慢速卷超时时给出提示"""
+        if self._handle_missing_file_action(file_path):
+            return
         if show_file_in_explorer(file_path) == 'timeout':
             messagebox.showwarning(
                 _("警告"), _("打开文件超时"), parent=self.app.root)
 
     def _open_file_with_system(self, file_path):
-        """右键「打开」：系统打开失败（无关联程序/无桌面会话等）时提示并记日志
+        """右键「打开」：文件不存在询问移出序列；其它打开失败给本地化提示
 
         open_file_with_system 失败会抛异常；Tk 回调异常默认只打到 stderr，
         打包版 console=False 下 stderr 为 None 会被静默吞掉，用户点了没反应。
         """
+        if self._handle_missing_file_action(file_path):
+            return
         try:
             open_file_with_system(file_path)
         except Exception as e:
             log_exc()
+            if isinstance(e, FileNotFoundError):
+                self._prompt_remove_missing_file(file_path)
+                return
             messagebox.showerror(_("错误"), str(e), parent=self.app.root)
 
     def _delete_items(self, selected_items, selected_paths=None):
@@ -1192,37 +1219,227 @@ class DateTab:
             self.app.release_processing()
             raise
 
-    def _apply_delete_results(self, success, failed, paths):
-        try:
-            failed_paths = set(p for p, _ in failed) if failed else set()
-            # O(n) 重建列表：避免对每个选中行线性扫描 files_to_process（O(sel×n)）
-            removed_paths = set(paths) - failed_paths
-            self.files_to_process[:] = [
-                f for f in self.files_to_process
-                if str(f.get('path', '')) not in removed_paths]
+    def _remove_paths_from_list_and_tree(self, removed_paths):
+        if not removed_paths:
+            return
+        # O(n) 重建列表：避免对每个选中行线性扫描 files_to_process（O(sel×n)）
+        self.files_to_process[:] = [
+            f for f in self.files_to_process
+            if str(f.get('path', '')) not in removed_paths]
 
-            for item_id in list(self.date_tree.get_children()):
-                values = self.date_tree.item(item_id, 'values')
-                removed_path = _row_path(values)
-                if removed_path in removed_paths:
-                    try:
-                        self.date_tree.delete(item_id)
-                    except Exception:
-                        log_exc()
-                    row_index = getattr(self, '_date_row_index', None)
-                    if isinstance(row_index, dict):
-                        row_index.pop(str(removed_path), None)
+        for item_id in list(self.date_tree.get_children()):
+            values = self.date_tree.item(item_id, 'values')
+            removed_path = _row_path(values)
+            if removed_path in removed_paths:
+                try:
+                    self.date_tree.delete(item_id)
+                except Exception:
+                    log_exc()
+                row_index = getattr(self, '_date_row_index', None)
+                if isinstance(row_index, dict):
+                    row_index.pop(str(removed_path), None)
+
+    def _ui_alive_for_dialog(self):
+        """日期页是否仍可弹模态框（关窗中或主根窗口已销毁时不弹）"""
+        if getattr(self.app, '_closing', False):
+            return False
+        root = getattr(self.app, 'root', None)
+        winfo_exists = getattr(root, 'winfo_exists', None)
+        if not callable(winfo_exists):
+            return True
+        try:
+            return bool(winfo_exists())
+        except Exception:
+            return False
+
+    @staticmethod
+    def _failure_detail_lines(failed):
+        lines = []
+        for p, err in failed[:10]:
+            reason = format_write_error(Exception(str(err)), str(p))
+            lines.append(os.path.basename(str(p)) + " - " + reason)
+        if len(failed) > 10:
+            lines.append("...")
+        return lines
+
+    @staticmethod
+    def _is_missing_trash_failure(err):
+        """回收站失败是否因磁盘上文件已不存在（此时只能问是否移出序列）"""
+        return str(err or '').strip() == _('文件不存在')
+
+    def _failure_summary_body(self, success, failed):
+        return (_("已将 ") + str(success) + _(" 个文件移至回收站") + "\n\n"
+                + _("失败: ") + "\n".join(self._failure_detail_lines(failed)))
+
+    def _apply_delete_results(self, success, failed, paths):
+        failed_list = list(failed or ())
+        try:
+            failed_paths = {p for p, _ in failed_list}
+            removed_paths = set(paths) - failed_paths
+            self._remove_paths_from_list_and_tree(removed_paths)
 
             self._update_preview()
             self.status_var.set(_("已将 ") + str(success) + _(" 个文件移至回收站"))
             self._append_log(_("已将 ") + str(success) + _(" 个文件移至回收站\n"))
-            if failed:
-                for name, err in failed:
+            if failed_list:
+                for name, err in failed_list:
                     log_warning(f"移至回收站失败: {name} - {err}")
                     self._append_log(
                         _("失败: ") + os.path.basename(str(name)) + " - "
                         + format_write_error(Exception(str(err)), str(name)) + "\n")
             self._pulse_progress()
+        except Exception:
+            log_exc()
+        finally:
+            self.app.release_processing()
+
+        # 先释放回收站批次互斥锁再弹模态询问，避免持锁弹窗或直删二次拿锁自锁
+        if failed_list and self._ui_alive_for_dialog():
+            self._handle_trash_failures_after_release(failed_list, success)
+
+    def _handle_trash_failures_after_release(self, failed, success):
+        """锁释放后分类处理回收站失败：文件不存在只问移出序列，其它才问直接删除"""
+        missing_failed = [(p, e) for p, e in failed if self._is_missing_trash_failure(e)]
+        other_failed = [(p, e) for p, e in failed if not self._is_missing_trash_failure(e)]
+        if missing_failed and self._ui_alive_for_dialog():
+            try:
+                confirmed = messagebox.askyesno_labels(
+                    _("从序列中删除"),
+                    self._failure_summary_body(success, missing_failed)
+                    + "\n\n" + _("是否从序列中删除？"),
+                    _("是"), _("否"),
+                    parent=self.app.root, dialog_type='question', default_yes=False)
+            except Exception:
+                log_exc()
+                confirmed = False
+            if confirmed:
+                self._remove_missing_from_sequence([p for p, _ in missing_failed])
+        if other_failed and self._ui_alive_for_dialog():
+            self._ask_direct_delete_failed(
+                [p for p, _ in other_failed],
+                self._failure_summary_body(success, other_failed))
+
+    def _remove_missing_from_sequence(self, missing_paths):
+        """仅从日期页列表与预览树移除已不存在的文件记录，绝不触碰磁盘"""
+        paths_set = {p for p in missing_paths if p}
+        if not paths_set:
+            return
+        try:
+            before = len(self.files_to_process)
+            self._remove_paths_from_list_and_tree(paths_set)
+            removed_count = max(before - len(self.files_to_process), 0)
+            self._update_preview()
+            if removed_count > 0:
+                self.status_var.set(
+                    _("已从序列中删除 ") + str(removed_count) + _(" 个文件"))
+                self._append_log(
+                    _("已从序列中删除 ") + str(removed_count) + _(" 个文件\n"))
+            self._pulse_progress()
+        except Exception:
+            log_exc()
+
+    def _ask_direct_delete_failed(self, failed_paths, failure_body):
+        """询问用户是否对回收站失败的文件永久删除（不可恢复，左「是」右「否」）"""
+        try:
+            confirmed = messagebox.askyesno_labels(
+                _("永久删除（不可恢复）"),
+                failure_body + "\n\n" + _("是否永久删除？删除后无法从回收站恢复。"),
+                _("是"), _("否"),
+                parent=self.app.root, dialog_type='question', default_yes=False)
+        except Exception:
+            log_exc()
+            return
+        if confirmed:
+            self._start_direct_delete_failed(failed_paths)
+
+    def _start_direct_delete_failed(self, failed_paths):
+        """后台线程永久删除回收站失败的文件（不经过回收站，不可恢复）"""
+        paths = []
+        seen = set()
+        for p in failed_paths or []:
+            if p and p not in seen:
+                seen.add(p)
+                paths.append(p)
+        if not paths:
+            return
+        if not self.app.acquire_processing():
+            if self._ui_alive_for_dialog():
+                messagebox.showwarning(
+                    _("警告"), _("其他任务正在处理中，请等待完成"), parent=self.app.root)
+            return
+        if getattr(self.app, '_closing', False):
+            self.app.release_processing()
+            return
+
+        def worker():
+            posted = False
+            try:
+                skipped_protected = [p for p in paths if is_protected_backup_path(p)]
+                skipped_pending = [p for p in paths if has_pending_restore(p)]
+                skip_set = set(skipped_protected) | set(skipped_pending)
+                run_paths = [p for p in paths if p not in skip_set]
+                media_failed = []
+                success_count = 0
+                if run_paths:
+                    sidecars = [p + '.xmp' for p in run_paths
+                                if os.path.isfile(p + '.xmp')]
+                    _raw_ok, raw_failed = delete_files_permanently(run_paths + sidecars)
+                    run_set = set(run_paths)
+                    media_failed = [(p, e) for p, e in raw_failed if p in run_set]
+                    for p, e in raw_failed:
+                        if p not in run_set:
+                            log_warning(f"sidecar 永久删除失败: {p} - {e}")
+                    success_count = len(run_paths) - len(media_failed)
+                for p, err in media_failed:
+                    log_warning(f"直接永久删除失败: {p} - {err}")
+                payload = (success_count, media_failed, run_paths,
+                           skipped_protected, skipped_pending)
+                posted = True
+                self.app.post_to_ui(
+                    lambda: self._apply_direct_delete_results(*payload))
+            except Exception:
+                log_exc()
+                if not posted:
+                    self.app.release_processing()
+
+        try:
+            thread = threading.Thread(target=worker, daemon=True)
+            self.app.register_thread(thread)
+            thread.start()
+        except Exception:
+            self.app.release_processing()
+            raise
+
+    def _apply_direct_delete_results(self, success, failed, paths,
+                                     skipped_protected=(), skipped_pending=()):
+        try:
+            failed_paths = {p for p, _ in failed} if failed else set()
+            removed_paths = set(paths or ()) - failed_paths
+            self._remove_paths_from_list_and_tree(removed_paths)
+
+            self._update_preview()
+            self.status_var.set(_("已永久删除 ") + str(success) + _(" 个文件"))
+            self._append_log(_("已永久删除 ") + str(success) + _(" 个文件\n"))
+            if failed:
+                for name, err in failed:
+                    self._append_log(
+                        _("失败: ") + os.path.basename(str(name)) + " - "
+                        + format_write_error(Exception(str(err)), str(name)) + "\n")
+            self._pulse_progress()
+
+            if self._ui_alive_for_dialog():
+                if failed:
+                    body = (_("已永久删除 ") + str(success) + _(" 个文件") + "\n\n"
+                            + _("失败: ") + "\n".join(self._failure_detail_lines(failed)))
+                    messagebox.showwarning(_("警告"), body, parent=self.app.root)
+                if skipped_protected:
+                    messagebox.showwarning(
+                        _("警告"), _("备份正处于延迟恢复保护中，已跳过"),
+                        parent=self.app.root)
+                if skipped_pending:
+                    messagebox.showwarning(
+                        _("警告"), _("部分文件上次写入失败、原文件尚待自动恢复，已跳过"),
+                        parent=self.app.root)
         except Exception:
             log_exc()
         finally:

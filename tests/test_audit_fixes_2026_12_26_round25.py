@@ -146,6 +146,7 @@ class TestR25DeleteResultsCallbackOnce:
         tab.files_to_process = [{'path': str(f), 'filename': f.name}]
         tab.date_tree = _FakeTree({'i1': str(f)})
         warnings = []
+        prompts = []
         logged = []
         monkeypatch.setattr(dt, 'send_to_recycle_bin',
                             lambda paths: (0, [(str(f), 'Permission denied')]))
@@ -153,13 +154,18 @@ class TestR25DeleteResultsCallbackOnce:
         monkeypatch.setattr(dt.messagebox, 'askyesno', lambda *a, **k: True)
         monkeypatch.setattr(dt.messagebox, 'showwarning',
                             lambda *a, **k: warnings.append(a))
+        monkeypatch.setattr(dt.messagebox, 'askyesno_labels',
+                            lambda *a, **k: prompts.append((a, k)) or False,
+                            raising=False)
         monkeypatch.setattr(dt, 'log_warning', lambda *a, **k: logged.append(a))
 
         tab._delete_items([], selected_paths=[str(f)])
         assert len(warnings) == 0
+        assert len(prompts) == 1 and '是否永久删除？删除后无法从回收站恢复。' in prompts[0][0][1]
         assert len(logged) == 1, '失败日志不应因重复回调写两次'
         assert len([x for x in tab.logs if x.startswith('失败: ')]) == 1
         assert len(tab.released) == 1
+        assert f.exists() and len(tab.files_to_process) == 1
 
     def test_backup_protected_before_worker_stays_in_list(
             self, tmp_path, monkeypatch):

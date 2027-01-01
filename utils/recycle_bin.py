@@ -6,6 +6,7 @@
 
 import os
 import platform
+import stat
 import subprocess
 import shutil
 from pathlib import Path
@@ -38,6 +39,65 @@ def send_to_recycle_bin(file_paths):
     else:
         success_count, failed = _linux_trash(file_paths)
 
+    return success_count, failed
+
+
+def _try_remove_windows_readonly(fp):
+    """Windows 只读文件：清除只读属性后重试一次 os.remove。
+
+    Windows 上 os.remove 删除带只读属性的文件会抛 PermissionError（与
+    「文件被占用」同类）；用户已确认永久删除，先仅清除文件自身只读位
+    （不递归、不改目录权限）重试一次。非 Windows 不自动改权限，避免在
+    POSIX 上无谓改动失败文件的权限位。
+    """
+    if platform.system() != "Windows":
+        return False
+    try:
+        os.chmod(fp, stat.S_IWRITE)
+    except OSError:
+        return False
+    try:
+        os.remove(fp)
+        return True
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+
+
+def delete_files_permanently(file_paths):
+    """永久删除文件（不经过回收站，不可恢复）
+
+    仅在用户于「移至回收站失败」弹窗中明确确认永久删除后调用。
+    只删除普通文件（``os.remove``），绝不递归删除目录；文件已不存在
+    视为达成删除目标计入成功数。Windows 只读文件先清只读属性重试一次。
+
+    Args:
+        file_paths: 单个文件路径或路径列表
+
+    Returns:
+        tuple: (成功数, 失败列表[(文件路径, 错误信息)])
+    """
+    if isinstance(file_paths, (str, Path)):
+        file_paths = [str(file_paths)]
+    else:
+        file_paths = [str(p) for p in file_paths]
+
+    success_count = 0
+    failed = []
+    for fp in file_paths:
+        try:
+            os.remove(fp)
+            success_count += 1
+        except FileNotFoundError:
+            success_count += 1
+        except PermissionError as e:
+            if _try_remove_windows_readonly(fp):
+                success_count += 1
+            else:
+                failed.append((fp, str(e)))
+        except Exception as e:
+            failed.append((fp, str(e)))
     return success_count, failed
 
 

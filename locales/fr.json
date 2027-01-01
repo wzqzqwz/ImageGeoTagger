@@ -614,5 +614,11 @@
   "读取失败（详情见日志）": "Échec de la lecture (voir le journal pour plus de détails)",
   "参数不适合常驻进程按行传输，已回退独立进程模式": "Paramètre inadapté au transfert ligne par ligne du processus persistant ; retour au processus indépendant",
   "导入时已按新目录重定位 {0} 条文件路径，目标目录: ": "Chemins de {0} fichiers redirigés vers le nouveau dossier lors de l'importation, dossier cible : ",
-  "注意：原扫描文件夹不存在，仍有 {0} 条记录沿用原路径，写入前请确认目录是否正确": "Attention : le dossier d'analyse d'origine n'existe plus ; {0} enregistrements utilisent encore leur ancien chemin. Vérifiez le dossier avant d'écrire"
+  "注意：原扫描文件夹不存在，仍有 {0} 条记录沿用原路径，写入前请确认目录是否正确": "Attention : le dossier d'analyse d'origine n'existe plus ; {0} enregistrements utilisent encore leur ancien chemin. Vérifiez le dossier avant d'écrire",
+  "已永久删除 ": "Supprimé définitivement ",
+  "是否从序列中删除？": "Retirer de la liste ?",
+  "文件不存在，是否从序列中删除": "Le fichier n'existe pas. Le retirer de la liste ?",
+  "无法打开文件：没有关联的默认程序或文件已损坏": "Impossible d'ouvrir le fichier : aucune application par défaut ou fichier endommagé",
+  "永久删除（不可恢复）": "Suppression définitive (irréversible)",
+  "是否永久删除？删除后无法从回收站恢复。": "Supprimer définitivement ? Les fichiers supprimés ne pourront pas être restaurés depuis la corbeille."
 }

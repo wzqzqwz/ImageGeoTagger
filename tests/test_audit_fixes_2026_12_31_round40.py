@@ -708,28 +708,34 @@ class TestR40_8OpenReturncode:
         monkeypatch.setattr(pu_mod.subprocess, 'run',
                             lambda cmd, **k: types.SimpleNamespace(returncode=3))
         target = str(tmp_path / 'a.jpg')
+        (tmp_path / 'a.jpg').write_bytes(b'x')
         with pytest.raises(Exception) as ei:
             pu_mod.open_file_with_system(target)
-        assert 'xdg-open (3)' in str(ei.value)
+        assert '无法打开文件' in str(ei.value)
+        assert 'xdg-open (' not in str(ei.value) and '(3)' not in str(ei.value)
 
     def test_open_file_darwin_nonzero_raises(self, monkeypatch, tmp_path):
         monkeypatch.setattr(pu_mod.platform, 'system', lambda: 'Darwin')
         monkeypatch.setattr(pu_mod.subprocess, 'run',
                             lambda cmd, **k: types.SimpleNamespace(returncode=1))
         target = str(tmp_path / 'a.jpg')
+        (tmp_path / 'a.jpg').write_bytes(b'x')
         with pytest.raises(Exception) as ei:
             pu_mod.open_file_with_system(target)
-        assert 'open (1)' in str(ei.value)
+        assert '无法打开文件' in str(ei.value)
+        assert 'open (1)' not in str(ei.value) and '(1)' not in str(ei.value)
 
     def test_open_file_returncode_none_treated_as_success(self, monkeypatch,
                                                          tmp_path):
         monkeypatch.setattr(pu_mod.platform, 'system', lambda: 'Linux')
         monkeypatch.setattr(pu_mod.subprocess, 'run',
                             lambda cmd, **k: types.SimpleNamespace(returncode=None))
+        (tmp_path / 'a.jpg').write_bytes(b'x')
         pu_mod.open_file_with_system(str(tmp_path / 'a.jpg'))  # 不抛
 
     def test_open_file_missing_xdg_open_keeps_message(self, monkeypatch, tmp_path):
         monkeypatch.setattr(pu_mod.platform, 'system', lambda: 'Linux')
+        (tmp_path / 'a.jpg').write_bytes(b'x')
 
         def missing(cmd, **k):
             raise FileNotFoundError('xdg-open')

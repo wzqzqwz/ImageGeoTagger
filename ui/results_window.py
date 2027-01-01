@@ -6,13 +6,14 @@ from ui import custom_msgbox as messagebox
 import os
 import platform
 import threading
+import weakref
 from datetime import datetime
 
 from ui.dialogs import (
     EditCoordinatesDialog, BatchDateEditDialog,
     BatchLocationEditDialog, EditShootingDateDialog, GpxPointDetails
 )
-from utils.recycle_bin import send_to_recycle_bin
+from utils.recycle_bin import send_to_recycle_bin, delete_files_permanently
 from utils.platform_utils import open_file_with_system, show_file_in_explorer
 from services.export_service import (
     generate_statistics
@@ -25,6 +26,18 @@ from utils.exif_utils import format_write_error, has_pending_restore
 from utils.cleanup_utils import is_protected_backup_path
 from utils.media_utils import format_gps_coord, format_gps_for_clipboard
 from utils.datetime_utils import parse_any_datetime
+
+# 已打开的结果窗口（弱引用）：语言切换时由 MainWindow._switch_lang 重译
+_OPEN_RESULT_WINDOWS = weakref.WeakSet()
+
+
+def retranslate_open_result_windows():
+    """语言切换时重译所有已打开的结果窗口（已关闭/异常窗口跳过）"""
+    for win in list(_OPEN_RESULT_WINDOWS):
+        try:
+            win.retranslate()
+        except Exception:
+            log_exc()
 
 
 def _location_search_text(latitude, longitude):
@@ -67,7 +80,8 @@ class ResultsWindow:
         progress_frame = ttk.Frame(self.window)
         progress_frame.pack(fill=tk.X, padx=8, pady=(0, 8))
 
-        self.progress_label = ttk.Label(progress_frame, text=_("就绪"))
+        self._idle_progress_text = _("就绪")
+        self.progress_label = ttk.Label(progress_frame, text=self._idle_progress_text)
         self.progress_label.pack(side=tk.LEFT, padx=(0, 5))
 
         self.progress_bar = ttk.Progressbar(
@@ -84,6 +98,9 @@ class ResultsWindow:
         self._tab_trees = {}
         self._tab_frames = {}
         self._tab_indices = {}
+        # 语言切换重译：[(widget, 翻译键)] 与树控件上的 _retranslate 回调
+        self._static_texts = []
+        self._gpx_empty_label = None
 
         self._tab_indices['with_location'] = len(self.notebook.tabs())
         self._setup_tab(self.notebook, _("有位置信息"), self.app.a, 'with_location')
@@ -98,6 +115,7 @@ class ResultsWindow:
         self._update_progress_visibility()
 
         def on_close():
+            _OPEN_RESULT_WINDOWS.discard(self)
             self.geo_tab.result_window = None
             try:
                 self.window.destroy()
@@ -118,6 +136,7 @@ class ResultsWindow:
         x = px + (pw - new_w) // 2
         y = py + (ph - wh) // 2
         self.window.geometry(f"{new_w}x{wh}+{x}+{y}")
+        _OPEN_RESULT_WINDOWS.add(self)
 
     def _get_gpx_data_list(self):
         return [p.to_dict() if hasattr(p, 'to_dict') else p
@@ -147,6 +166,58 @@ class ResultsWindow:
         if show:
             self.progress_label.master.pack(fill=tk.X, padx=8, pady=(0, 8))
 
+    def retranslate(self):
+        """语言切换后重译已打开的结果窗口（标题/列头/标签页/控件与行内容）"""
+        if not self._window_alive():
+            return
+        try:
+            self.window.title(_("处理结果详情"))
+        except Exception:
+            log_exc()
+        # 仅当进度标签仍显示初始「就绪」时同步译文；保留操作结果等动态文案
+        try:
+            current = self.progress_label.cget('text')
+        except Exception:
+            current = None
+        if (current is not None
+                and current == getattr(self, '_idle_progress_text', None)):
+            try:
+                self._idle_progress_text = _("就绪")
+                self.progress_label.config(text=self._idle_progress_text)
+            except Exception:
+                log_exc()
+        static_texts = getattr(self, '_static_texts', None)
+        if isinstance(static_texts, list):
+            for widget, key in list(static_texts):
+                try:
+                    widget.config(text=_(key))
+                except Exception:
+                    pass
+        tabs = getattr(self, '_tab_trees', None)
+        if isinstance(tabs, dict):
+            for tree in list(tabs.values()):
+                cb = getattr(tree, '_retranslate', None)
+                if callable(cb):
+                    try:
+                        cb()
+                    except Exception:
+                        log_exc()
+        empty_label = getattr(self, '_gpx_empty_label', None)
+        if empty_label is not None:
+            try:
+                empty_label.config(
+                    text=_("没有GPX轨迹数据\n\n请确保所选文件夹中包含.gpx格式的轨迹文件"))
+            except Exception:
+                pass
+        idx_stats = getattr(self, '_tab_indices', {}).get('stats')
+        if idx_stats is not None and idx_stats < len(self.notebook.tabs()):
+            try:
+                self.notebook.tab(idx_stats, text=_("统计信息"))
+            except Exception:
+                log_exc()
+        # 刷新两个列表标签页（标题计数/行内本地化文本）、GPX 与统计内容
+        self.refresh()
+
     def _setup_tab(self, notebook, title, data_list, tab_type):
         frame = ttk.Frame(notebook)
         frame._tab_type = tab_type
@@ -155,7 +226,9 @@ class ResultsWindow:
         search_frame = ttk.Frame(frame)
         search_frame.pack(fill=tk.X, padx=5, pady=(0, 3))
 
-        ttk.Label(search_frame, text=_("搜索:")).pack(side=tk.LEFT)
+        lbl_search = ttk.Label(search_frame, text=_("搜索:"))
+        lbl_search.pack(side=tk.LEFT)
+        self._static_texts.append((lbl_search, "搜索:"))
         search_var = tk.StringVar()
         ttk.Entry(search_frame, textvariable=search_var,
                   width=30).pack(side=tk.LEFT, padx=(5, 10))
@@ -165,12 +238,17 @@ class ResultsWindow:
         search_fn = tk.BooleanVar(value=True)
         search_tm = tk.BooleanVar(value=True)
         search_loc = tk.BooleanVar(value=True)
-        ttk.Checkbutton(opts_frame, text=_("文件名"),
-                        variable=search_fn).pack(side=tk.LEFT, padx=(0, 5))
-        ttk.Checkbutton(opts_frame, text=_("时间"),
-                        variable=search_tm).pack(side=tk.LEFT, padx=(0, 5))
-        ttk.Checkbutton(opts_frame, text=_("位置"),
-                        variable=search_loc).pack(side=tk.LEFT, padx=(0, 5))
+        chk_fn = ttk.Checkbutton(opts_frame, text=_("文件名"),
+                                 variable=search_fn)
+        chk_fn.pack(side=tk.LEFT, padx=(0, 5))
+        chk_tm = ttk.Checkbutton(opts_frame, text=_("时间"),
+                                 variable=search_tm)
+        chk_tm.pack(side=tk.LEFT, padx=(0, 5))
+        chk_loc = ttk.Checkbutton(opts_frame, text=_("位置"),
+                                  variable=search_loc)
+        chk_loc.pack(side=tk.LEFT, padx=(0, 5))
+        self._static_texts.extend([
+            (chk_fn, "文件名"), (chk_tm, "时间"), (chk_loc, "位置")])
 
         sort_column = None
         sort_reverse = False
@@ -179,8 +257,9 @@ class ResultsWindow:
         tree = ttk.Treeview(frame, columns=columns, show='headings', height=14,
                             selectmode='extended')
 
-        headers = {'seq': _('序号'), 'filename': _('文件名'), 'time': _('拍摄时间'),
-                   'loc': _('GPS坐标'), 'size': _('文件大小')}
+        header_keys = {'seq': '序号', 'filename': '文件名', 'time': '拍摄时间',
+                       'loc': 'GPS坐标', 'size': '文件大小'}
+        headers = {col: _(key) for col, key in header_keys.items()}
         col_widths = {'seq': 45, 'filename': 130, 'time': 140, 'loc': 180, 'size': 65}
 
         def _get_sort_key(item, col):
@@ -206,6 +285,13 @@ class ResultsWindow:
                     tree.heading(col, text=txt + ind)
                 else:
                     tree.heading(col, text=txt)
+
+        def retranslate_headers():
+            for col, key in header_keys.items():
+                headers[col] = _(key)
+            update_sort_indicators()
+
+        tree._retranslate = retranslate_headers
 
         def apply_current_sort():
             if sort_column:
@@ -646,7 +732,27 @@ class ResultsWindow:
         except Exception:
             return False
 
+    @staticmethod
+    def _failure_detail_lines(failed):
+        lines = []
+        for p, err in failed[:10]:
+            reason = format_write_error(Exception(str(err)), str(p))
+            lines.append(os.path.basename(str(p)) + " - " + reason)
+        if len(failed) > 10:
+            lines.append("...")
+        return lines
+
+    @staticmethod
+    def _is_missing_trash_failure(err):
+        """回收站失败是否因磁盘上文件已不存在（此时只能问是否移出序列）"""
+        return str(err or '').strip() == _('文件不存在')
+
+    def _failure_summary_body(self, success, failed):
+        return (_("已将 ") + str(success) + _(" 个文件移至回收站") + "\n\n"
+                + _("失败: ") + "\n".join(self._failure_detail_lines(failed)))
+
     def _apply_delete_results(self, items, success, failed, attempted_paths=None):
+        failed_list = list(failed or ())
         try:
             failed_paths = set(p for p, _ in failed) if failed else set()
             if attempted_paths is None:
@@ -675,26 +781,165 @@ class ResultsWindow:
                 self.progress_bar['value'] = 25
                 pulse_progress(self.window, self.progress_bar, self.progress_label,
                                _("已将 ") + str(success) + _(" 个文件移至回收站"))
-            # 失败时给出具体原因：此前仅显示成功数，失败文件留在列表里
-            # 却没有提示，容易被误认为「删除没生效」
-            if failed:
+            # 失败日志先落盘；询问弹窗等 finally 释放本轮互斥锁后再弹
+            if failed_list:
                 try:
-                    for p, err in failed:
+                    for p, err in failed_list:
                         log_warning(f"移至回收站失败: {p} - {err}")
-                    if alive:
-                        lines = []
-                        for p, err in failed[:10]:
-                            reason = format_write_error(Exception(str(err)), str(p))
-                            lines.append(os.path.basename(str(p)) + " - " + reason)
-                        if len(failed) > 10:
-                            lines.append("...")
-                        messagebox.showwarning(
-                            _("警告"),
-                            _("已将 ") + str(success) + _(" 个文件移至回收站") + "\n\n"
-                            + _("失败: ") + "\n".join(lines),
-                            parent=self.window)
                 except Exception:
                     log_exc()
+        finally:
+            self.app.release_processing()
+
+        if failed_list and self._window_alive():
+            self._handle_trash_failures_after_release(failed_list, success)
+
+    def _handle_trash_failures_after_release(self, failed, success):
+        """锁释放后分类处理回收站失败：文件不存在只问移出序列，其它才问直接删除"""
+        missing_failed = [(p, e) for p, e in failed if self._is_missing_trash_failure(e)]
+        other_failed = [(p, e) for p, e in failed if not self._is_missing_trash_failure(e)]
+        if missing_failed and self._window_alive():
+            try:
+                confirmed = messagebox.askyesno_labels(
+                    _("从序列中删除"),
+                    self._failure_summary_body(success, missing_failed)
+                    + "\n\n" + _("是否从序列中删除？"),
+                    _("是"), _("否"),
+                    parent=self.window, dialog_type='question', default_yes=False)
+            except Exception:
+                log_exc()
+                confirmed = False
+            if confirmed:
+                self._remove_missing_from_sequence([p for p, _ in missing_failed])
+        if other_failed and self._window_alive():
+            self._ask_direct_delete_failed(
+                [p for p, _ in other_failed],
+                self._failure_summary_body(success, other_failed))
+
+    def _remove_missing_from_sequence(self, missing_paths):
+        """仅从结果序列移除已不存在的文件记录，绝不触碰磁盘"""
+        paths_set = {p for p in missing_paths if p}
+        if not paths_set:
+            return
+        with self.app.lock:
+            before = len(self.app.a) + len(self.app.b)
+            self.app.a[:] = [i for i in self.app.a
+                             if getattr(i, 'path', None) not in paths_set]
+            self.app.b[:] = [i for i in self.app.b
+                             if getattr(i, 'path', None) not in paths_set]
+            after = len(self.app.a) + len(self.app.b)
+        removed_count = max(before - after, 0)
+        if removed_count > 0 and self._window_alive():
+            try:
+                self.refresh()
+                self.progress_label.config(text="")
+                self.progress_bar['value'] = 25
+                pulse_progress(
+                    self.window, self.progress_bar, self.progress_label,
+                    _("已从序列中删除 ") + str(removed_count) + _(" 个文件"))
+            except Exception:
+                log_exc()
+
+    def _ask_direct_delete_failed(self, failed_paths, failure_body):
+        """询问用户是否对回收站失败的文件永久删除（不可恢复，左「是」右「否」）"""
+        try:
+            confirmed = messagebox.askyesno_labels(
+                _("永久删除（不可恢复）"),
+                failure_body + "\n\n" + _("是否永久删除？删除后无法从回收站恢复。"),
+                _("是"), _("否"),
+                parent=self.window, dialog_type='question', default_yes=False)
+        except Exception:
+            log_exc()
+            return
+        if confirmed:
+            self._start_direct_delete_failed(failed_paths)
+
+    def _start_direct_delete_failed(self, failed_paths):
+        """后台线程永久删除回收站失败的文件（不经过回收站，不可恢复）"""
+        paths = []
+        seen = set()
+        for p in failed_paths or []:
+            if p and p not in seen:
+                seen.add(p)
+                paths.append(p)
+        if not paths:
+            return
+        if not self.app.acquire_processing():
+            if self._window_alive():
+                messagebox.showwarning(
+                    _("警告"), _("其他任务正在处理中，请等待完成"), parent=self.window)
+            return
+
+        def worker():
+            posted = False
+            try:
+                skipped_protected = [p for p in paths if is_protected_backup_path(p)]
+                skipped_pending = [p for p in paths if has_pending_restore(p)]
+                skip_set = set(skipped_protected) | set(skipped_pending)
+                run_paths = [p for p in paths if p not in skip_set]
+                media_failed = []
+                success_count = 0
+                if run_paths:
+                    sidecars = [p + '.xmp' for p in run_paths
+                                if os.path.isfile(p + '.xmp')]
+                    _raw_ok, raw_failed = delete_files_permanently(run_paths + sidecars)
+                    run_set = set(run_paths)
+                    media_failed = [(p, e) for p, e in raw_failed if p in run_set]
+                    for p, e in raw_failed:
+                        if p not in run_set:
+                            log_warning(f"sidecar 永久删除失败: {p} - {e}")
+                    success_count = len(run_paths) - len(media_failed)
+                for p, err in media_failed:
+                    log_warning(f"直接永久删除失败: {p} - {err}")
+                payload = (success_count, media_failed, run_paths,
+                           skipped_protected, skipped_pending)
+                posted = True
+                self.app.post_to_ui(
+                    lambda: self._apply_direct_delete_results(*payload))
+            except Exception:
+                log_exc()
+                if not posted:
+                    self.app.release_processing()
+
+        try:
+            thread = threading.Thread(target=worker, daemon=True)
+            self.app.register_thread(thread)
+            thread.start()
+        except Exception:
+            self.app.release_processing()
+            raise
+
+    def _apply_direct_delete_results(self, success, failed, attempted_paths,
+                                     skipped_protected=(), skipped_pending=()):
+        try:
+            failed_paths = {p for p, _ in failed} if failed else set()
+            removed_paths = set(attempted_paths or ()) - failed_paths
+            with self.app.lock:
+                self.app.a[:] = [i for i in self.app.a
+                                 if getattr(i, 'path', None) not in removed_paths]
+                self.app.b[:] = [i for i in self.app.b
+                                 if getattr(i, 'path', None) not in removed_paths]
+            if self._window_alive():
+                self.refresh()
+                self.progress_label.config(text="")
+                self.progress_bar['value'] = 100
+                pulse_progress(
+                    self.window, self.progress_bar, self.progress_label,
+                    _("已永久删除 ") + str(success) + _(" 个文件"))
+                if failed:
+                    body = (_("已永久删除 ") + str(success) + _(" 个文件") + "\n\n"
+                            + _("失败: ") + "\n".join(self._failure_detail_lines(failed)))
+                    messagebox.showwarning(_("警告"), body, parent=self.window)
+                if skipped_protected:
+                    messagebox.showwarning(
+                        _("警告"), _("备份正处于延迟恢复保护中，已跳过"),
+                        parent=self.window)
+                if skipped_pending:
+                    messagebox.showwarning(
+                        _("警告"), _("部分文件上次写入失败、原文件尚待自动恢复，已跳过"),
+                        parent=self.window)
+        except Exception:
+            log_exc()
         finally:
             self.app.release_processing()
 
@@ -768,22 +1013,49 @@ class ResultsWindow:
         edit = EditCoordinatesDialog(self.app, fi, tree, item_id, self.window, self)
         edit._map_selector()
 
+    def _prompt_remove_missing_file(self, file_path):
+        """弹「文件不存在，是否从序列中删除」（蓝色 ? 图标、左「是」右「否」）"""
+        try:
+            log_warning(f"文件不存在: 跳过打开/定位 {file_path}")
+            if not self._window_alive():
+                return
+            if messagebox.askyesno(
+                    _("文件不存在"), _("文件不存在，是否从序列中删除"),
+                    parent=self.window):
+                self._remove_missing_from_sequence([file_path])
+        except Exception:
+            log_exc()
+
+    def _handle_missing_file_action(self, file_path):
+        """打开/显示位置前置检查：文件不存在则询问移出序列并返回 True"""
+        if file_path and not os.path.exists(file_path):
+            self._prompt_remove_missing_file(file_path)
+            return True
+        return False
+
     def _show_file_in_explorer(self, file_path):
-        """右键「显示文件位置」：慢速卷超时时给出非阻塞提示（日志已降级为 WARNING）"""
+        """右键「显示文件位置」：文件不存在询问移出序列；慢速卷超时时给出提示"""
+        if self._handle_missing_file_action(file_path):
+            return
         if show_file_in_explorer(file_path) == 'timeout':
             messagebox.showwarning(
                 _("警告"), _("打开文件超时"), parent=self.window)
 
     def _open_file_with_system(self, file_path):
-        """右键「打开」：系统打开失败（无关联程序/无桌面会话等）时提示并记日志
+        """右键「打开」：文件不存在询问移出序列；其它打开失败给本地化提示
 
         open_file_with_system 失败会抛异常；Tk 回调异常默认只打到 stderr，
         打包版 console=False 下 stderr 为 None 会被静默吞掉，用户点了没反应。
         """
+        if self._handle_missing_file_action(file_path):
+            return
         try:
             open_file_with_system(file_path)
         except Exception as e:
             log_exc()
+            if isinstance(e, FileNotFoundError):
+                self._prompt_remove_missing_file(file_path)
+                return
             messagebox.showerror(_("错误"), str(e), parent=self.window)
 
     def refresh(self):
@@ -899,12 +1171,16 @@ class ResultsWindow:
         else:
             notebook.insert(index, frame, text=gpx_tab_title)
         self._tab_frames['gpx'] = frame
+        self._gpx_empty_label = None
 
         if not self.app.gps_data:
             if getattr(self, '_gpx_count_label', None) is not None:
                 self._gpx_count_label = None
-            ttk.Label(frame, text=_("没有GPX轨迹数据\n\n请确保所选文件夹中包含.gpx格式的轨迹文件"),
-                     font=('', 12), justify=tk.CENTER).pack(expand=True)
+            self._gpx_empty_label = ttk.Label(
+                frame,
+                text=_("没有GPX轨迹数据\n\n请确保所选文件夹中包含.gpx格式的轨迹文件"),
+                font=('', 12), justify=tk.CENTER)
+            self._gpx_empty_label.pack(expand=True)
             return
 
         toolbar = ttk.Frame(frame)
@@ -922,6 +1198,16 @@ class ResultsWindow:
         columns = ('seq', 'gpx_file', 'time', 'lat', 'lon', 'alt')
         tree = ttk.Treeview(frame, columns=columns, show='headings', height=14,
                             selectmode='extended')
+        gpx_header_keys = {
+            'seq': '序号', 'gpx_file': '来源文件', 'time': '记录时间',
+            'lat': '纬度', 'lon': '经度', 'alt': '高度(米)',
+        }
+
+        def retranslate_gpx_headers():
+            for col, key in gpx_header_keys.items():
+                tree.heading(col, text=_(key))
+
+        tree._retranslate = retranslate_gpx_headers
         tree.heading('seq', text=_('序号'))
         tree.column('seq', width=55, anchor=tk.CENTER, stretch=False)
         tree.heading('gpx_file', text=_('来源文件'))

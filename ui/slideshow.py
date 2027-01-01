@@ -37,6 +37,7 @@ import tempfile
 import threading
 import time
 import tkinter as tk
+import weakref
 
 from PIL import Image, ImageOps, ImageTk
 
@@ -57,6 +58,17 @@ from utils.platform_utils import get_startupinfo, open_file_with_system
 
 # 每张图像的默认自动切换间隔（毫秒）
 SLIDESHOW_INTERVAL_MS = 3000
+# 已打开的播放窗口（弱引用）：语言切换时重译标题与快捷键提示
+_OPEN_SLIDESHOW_WINDOWS = weakref.WeakSet()
+
+
+def retranslate_open_slideshow_windows():
+    """语言切换时重译所有已打开的按顺序播放窗口（已关闭窗口跳过）"""
+    for win in list(_OPEN_SLIDESHOW_WINDOWS):
+        try:
+            win.retranslate()
+        except Exception:
+            log_exc()
 # 按 + / - 键每次调整显示时间的步长（毫秒）与允许范围
 SLIDESHOW_INTERVAL_STEP_MS = 500
 SLIDESHOW_INTERVAL_MIN_MS = 500
@@ -520,6 +532,7 @@ class SlideshowWindow:
         self._prefetch_cache = None
 
         self.window = tk.Toplevel(parent)
+        self._custom_title = title
         self._base_title = title or _("按顺序播放")
         self.window.title(self._base_title)
         self.window.configure(bg='black')
@@ -575,10 +588,31 @@ class SlideshowWindow:
         self._show_hint()
         self._show_index(self.index)
         self._poll_loaded()
+        _OPEN_SLIDESHOW_WINDOWS.add(self)
         try:
             self.window.focus_set()
         except Exception:
             pass
+
+    def retranslate(self):
+        """语言切换后重译标题栏与快捷键提示（不打断播放/不重新解码）"""
+        if getattr(self, '_closed', False):
+            return
+        try:
+            if not getattr(self, '_custom_title', None):
+                self._base_title = _("按顺序播放")
+            path = ''
+            if 0 <= self.index < self.total:
+                path = self.paths[self.index]
+            info = ('{} / {}  {}'.format(self.index + 1, self.total,
+                                         os.path.basename(path))
+                    if path else '')
+            base = getattr(self, '_base_title', '')
+            self.window.title(
+                f'{base} - {info}' if base and info else (base or info))
+            self._update_hint()
+        except Exception:
+            log_exc()
 
     # ---------- 窗口几何 ----------
 
@@ -1154,6 +1188,7 @@ class SlideshowWindow:
         if self._closed:
             return
         self._closed = True
+        _OPEN_SLIDESHOW_WINDOWS.discard(self)
         self._active_token = None
         self._active_started = None
         self._pending_index = None

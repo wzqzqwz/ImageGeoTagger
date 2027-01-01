@@ -257,36 +257,44 @@ def test_step_cancels_previous_timer(tmp_path, monkeypatch):
 # R54-3：右键「打开」失败提示 + 记日志
 # ---------------------------------------------------------------------------
 
-def test_results_window_open_file_failure_shows_error(monkeypatch):
+def test_results_window_open_file_failure_shows_error(monkeypatch, tmp_path):
     from ui import results_window as rw
+    f = tmp_path / 'existing.jpg'
+    f.write_bytes(b'x')
     errors, logs = [], []
     monkeypatch.setattr(
         rw, 'open_file_with_system',
-        lambda p: (_ for _ in ()).throw(Exception('无法打开文件: open (1)')))
+        lambda p: (_ for _ in ()).throw(
+            Exception('无法打开文件：没有关联的默认程序或文件已损坏')))
     monkeypatch.setattr(rw.messagebox, 'showerror',
                         lambda title, msg, parent=None: errors.append((title, msg)))
     monkeypatch.setattr(rw, 'log_exc', lambda *a, **k: logs.append(a))
     win = rw.ResultsWindow.__new__(rw.ResultsWindow)
     win.window = object()
-    win._open_file_with_system('/tmp/missing.jpg')
+    win._open_file_with_system(str(f))
     assert errors and '无法打开文件' in errors[0][1]
+    assert 'open (' not in errors[0][1]
     assert logs
 
 
-def test_results_window_open_file_success_no_error(monkeypatch):
+def test_results_window_open_file_success_no_error(monkeypatch, tmp_path):
     from ui import results_window as rw
+    f = tmp_path / 'ok.jpg'
+    f.write_bytes(b'x')
     calls, errors = [], []
     monkeypatch.setattr(rw, 'open_file_with_system', lambda p: calls.append(p))
     monkeypatch.setattr(rw.messagebox, 'showerror',
                         lambda *a, **k: errors.append(a))
     win = rw.ResultsWindow.__new__(rw.ResultsWindow)
     win.window = object()
-    win._open_file_with_system('/tmp/ok.jpg')
-    assert calls == ['/tmp/ok.jpg'] and errors == []
+    win._open_file_with_system(str(f))
+    assert calls == [str(f)] and errors == []
 
 
-def test_date_tab_open_file_failure_shows_error(monkeypatch):
+def test_date_tab_open_file_failure_shows_error(monkeypatch, tmp_path):
     from ui import date_tab as dt
+    f = tmp_path / 'existing.jpg'
+    f.write_bytes(b'x')
     errors, logs = [], []
     monkeypatch.setattr(
         dt, 'open_file_with_system',
@@ -296,7 +304,7 @@ def test_date_tab_open_file_failure_shows_error(monkeypatch):
     monkeypatch.setattr(dt, 'log_exc', lambda *a, **k: logs.append(a))
     tab = dt.DateTab.__new__(dt.DateTab)
     tab.app = types.SimpleNamespace(root=object())
-    tab._open_file_with_system('/tmp/missing.jpg')
+    tab._open_file_with_system(str(f))
     assert errors and ('无法打开' in errors[0][1] or '不支持' in errors[0][1])
     assert logs
 

@@ -281,6 +281,17 @@ class MainWindow:
         self._menubar.entryconfig(self._lang_menu_idx, label=_("Language"))
         self.geo_tab.rebuild_ui()
         self.date_tab.rebuild_ui()
+        # 已打开的结果窗口/幻灯片窗口独立于主窗口，需同步重译，避免新旧语言混排
+        try:
+            from ui.results_window import retranslate_open_result_windows
+            retranslate_open_result_windows()
+        except Exception:
+            log_exc()
+        try:
+            from ui.slideshow import retranslate_open_slideshow_windows
+            retranslate_open_slideshow_windows()
+        except Exception:
+            log_exc()
         idx = self.notebook.index(self.notebook.select())
         cur_h = self.root.winfo_height()
         new_width = max(self._calc_tab_width(idx), 520 if idx == 0 else 750)

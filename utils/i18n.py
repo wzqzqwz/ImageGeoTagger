@@ -56,7 +56,8 @@ def _detect_system_lang():
     elif sys.platform == 'darwin':
         # macOS：GUI 应用通常无 LANG 环境变量、locale 未初始化，
         # 用 defaults read -g AppleLanguages 读取系统首选语言
-        # （输出形如 ( "zh-Hans-CN", "en-CN" )，取首个的 BCP-47 前缀）。
+        # （输出形如 ( "zh-Hans-CN", "en-CN" )，按偏好顺序遍历全部候选，
+        # 取首个受支持语言，跳过不支持的语言如 de-DE/ja-JP）。
         try:
             import subprocess
             import re
@@ -65,9 +66,8 @@ def _detect_system_lang():
                 capture_output=True, text=True, timeout=3, errors='replace',
                 stdin=subprocess.DEVNULL)
             if out.returncode == 0:
-                m = re.search(r'"([^"]+)"', out.stdout)
-                if m:
-                    lang = m.group(1).split('-')[0].lower()
+                for candidate in re.findall(r'"([^"]+)"', out.stdout):
+                    lang = (candidate.split('-')[0].split('_')[0]).lower()
                     if lang in _SUPPORTED:
                         return lang
         except Exception:
@@ -160,3 +160,17 @@ def get_supported_languages():
 def _(text):
     """翻译函数，找不到翻译则返回原文"""
     return _TRANSLATIONS.get(text, text)
+
+
+def is_translation_value(text):
+    """判断文本是否恰好为当前语言包中的某条译文。
+
+    供识别「已本地化短消息」使用（如 en/fr/es 下纯 ASCII 的失败原因），
+    避免仅凭字符集判断把英文/西文本地化文案当成原始英文错误吞掉。
+    """
+    if not text:
+        return False
+    try:
+        return text in _TRANSLATIONS.values()
+    except Exception:
+        return False

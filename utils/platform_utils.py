@@ -268,25 +268,44 @@ def open_file_with_system(file_path):
         Exception: 打开失败时抛出异常
     """
     abs_path = os.path.abspath(file_path)
+    # 前置存在性检查：文件已被移动/删除时不调系统命令，直接给出本地化原因
+    if not os.path.exists(abs_path):
+        raise FileNotFoundError(_("文件不存在"))
     system = platform.system()
     if system == "Windows":
         try:
             os.startfile(abs_path)
+        except FileNotFoundError:
+            raise FileNotFoundError(_("文件不存在"))
+        except PermissionError as e:
+            log_warning(f"打开文件权限不足: {abs_path} ({e})")
+            raise Exception(_("无法打开文件") + " - " + _("没有读取权限"))
         except OSError as e:
-            raise Exception(_("无法打开文件") + f": {e}")
+            log_warning(f"打开文件失败: {abs_path} ({e})")
+            raise Exception(_("无法打开文件：没有关联的默认程序或文件已损坏"))
     elif system == "Darwin":
         try:
             r = subprocess.run(["open", abs_path], stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                               text=True, encoding='utf-8', errors='replace',
                                check=False, timeout=5)
         except subprocess.TimeoutExpired:
             raise Exception(_("打开文件超时"))
-        # open 失败（无关联程序/文件不存在等）返回非 0：不检查会静默无反应
+        # open 失败（无关联程序/文件不存在等）返回非 0：不检查会静默无反应；
+        # 原始退出码与 stderr 只记日志，界面给本地化可读原因（如「open (1)」无意义）
         rc = _run_returncode(r)
         if rc != 0:
-            raise Exception(_("无法打开文件") + f": open ({rc})")
+            stderr_text = (getattr(r, 'stderr', '') or '').strip()
+            log_warning(f"打开文件失败 (open 退出码 {rc}): {abs_path}"
+                        + (f" - {stderr_text}" if stderr_text else ""))
+            if not os.path.exists(abs_path):
+                raise FileNotFoundError(_("文件不存在"))
+            raise Exception(_("无法打开文件：没有关联的默认程序或文件已损坏"))
     else:
         try:
             r = subprocess.run(["xdg-open", abs_path], stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                               text=True, encoding='utf-8', errors='replace',
                                check=False, timeout=5)
         except subprocess.TimeoutExpired:
             raise Exception(_("打开文件超时"))
@@ -295,7 +314,12 @@ def open_file_with_system(file_path):
         # xdg-open 找不到可用程序/无桌面会话时返回非 0：不检查会静默无反应
         rc = _run_returncode(r)
         if rc != 0:
-            raise Exception(_("无法打开文件") + f": xdg-open ({rc})")
+            stderr_text = (getattr(r, 'stderr', '') or '').strip()
+            log_warning(f"打开文件失败 (xdg-open 退出码 {rc}): {abs_path}"
+                        + (f" - {stderr_text}" if stderr_text else ""))
+            if not os.path.exists(abs_path):
+                raise FileNotFoundError(_("文件不存在"))
+            raise Exception(_("无法打开文件：没有关联的默认程序或文件已损坏"))
 
 
 def show_file_in_explorer(file_path):
