@@ -50,7 +50,7 @@ _INCLUDE_DIRS = ('icons', 'locales', 'models', 'scripts', 'services', 'tests', '
 _INCLUDE_HIDDEN_DIRS = ('.github',)
 # 隐藏的根目录文件白名单（换行规则；同上）
 _HIDDEN_ROOT_FILES = {'.gitattributes'}
-_REPORT_PREFIXES = ('审核报告_', '修复报告_', '发布说明_', '发版报告_')
+_REPORT_PREFIXES = ('审核报告_', '修复报告_', '发布说明_', '发版报告_', '发版摘要_')
 _SKIP_DIR_NAMES = {'__pycache__', 'backups', 'build', 'dist', 'exiftool'}
 _SKIP_FILE_SUFFIXES = {'.pyc', '.pyo'}
 

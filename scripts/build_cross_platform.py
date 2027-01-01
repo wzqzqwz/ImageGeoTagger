@@ -1,0 +1,590 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""跨平台一键打包脚本（macOS / Windows / Linux 通用）
+
+在**目标操作系统本机**直接运行（PyInstaller 不支持跨平台交叉编译）：
+
+    python scripts/build_cross_platform.py                  # 打当前平台安装包 + 源码包
+    python scripts/build_cross_platform.py --no-src         # 只打当前平台安装包
+    python scripts/build_cross_platform.py --run-tests      # 先跑 pytest 再打包
+    python scripts/build_cross_platform.py --upload         # 打完并冒烟后上传到 GitHub Release
+
+当前平台产物（与官方 GitHub Release 完全一致的结构）：
+- macOS  : dist/ImageGeoTagger_v<版本>_macOS.pkg  + _macOS.zip
+           （ad-hoc 深度签名 + 隔离冒烟 + build_macos_pkg.sh 门禁 + ditto zip）
+- Windows: dist/ImageGeoTagger_v<版本>_win64.zip
+           （含 ImageGeoTagger.exe + README.md；内置 exiftool.exe 而非 exiftool(-k).exe）
+- Linux  : dist/ImageGeoTagger_v<版本>_linux-x86_64.tar.gz + _linux-x86_64.deb
+           （便携包顶层 ImageGeoTagger/；.deb 装到 /opt/imagegeotagger/ 并带菜单图标与命令软链）
+
+默认行为要点：
+- 默认使用全新的临时 ``PYINSTALLER_CONFIG_DIR`` 并清理本地 ``build/ImageGeoTagger``
+  （不使用 ``--clean``，避免 PyInstaller 去清理 ~/Library 全局缓存时触发权限/安全拦截）；
+- 默认在打包后运行 ``scripts/smoke_packaged_app.py``（12s 存活 + 内置 ExifTool -ver 自检）；
+  Linux 无 DISPLAY 且存在 ``xvfb-run`` 时自动在 xvfb 下冒烟；
+- ``--prepare-exiftool``：当项目根目录 ``exiftool/`` 不完整时自动从系统 ExifTool 准备：
+  Windows 走 Chocolatey（自动安装需加 ``--install-deps``），macOS/Linux 取系统 ``exiftool``
+  与 Perl ``Image::ExifTool`` 模块目录复制进 ``exiftool/lib/``；
+- ``--upload`` 使用 ``gh release upload v<版本> --clobber`` 只覆盖本次生成的同名附件，
+  不会触碰其它平台的附件；调用前会清除代理环境变量避免 GitHub 请求被本地代理拦截。
+"""
+from __future__ import annotations
+
+import argparse
+import gzip
+import hashlib
+import importlib.util
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import zipfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+_DESKTOP_TEXT = (
+    '[Desktop Entry]\n'
+    'Type=Application\n'
+    'Name=ImageGeoTagger\n'
+    'Comment=Image GPS and shooting date batch processor\n'
+    'Exec=/opt/imagegeotagger/ImageGeoTagger\n'
+    'Icon=imagegeotagger\n'
+    'Terminal=false\n'
+    'Categories=Graphics;Photography;\n'
+)
+
+_CONTROL_TEMPLATE = (
+    'Package: imagegeotagger\n'
+    'Version: {version}\n'
+    'Section: graphics\n'
+    'Priority: optional\n'
+    'Architecture: {arch}\n'
+    'Depends: perl-base\n'
+    'Maintainer: wzqzqwz\n'
+    'Description: Image GPS and shooting date batch processor (ImageGeoTagger)\n'
+    ' Batch edit EXIF dates and GPS coordinates with bundled ExifTool support.\n'
+)
+
+_PROXY_KEYS = ('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy')
+
+
+# ---------------------------------------------------------------------------
+# 基础工具
+# ---------------------------------------------------------------------------
+
+def host_platform():
+    if sys.platform == 'darwin':
+        return 'darwin'
+    if sys.platform == 'win32':
+        return 'win32'
+    if sys.platform.startswith('linux'):
+        return 'linux'
+    return sys.platform
+
+
+def read_version(root):
+    with open(os.path.join(root, '__init__.py'), 'r', encoding='utf-8-sig') as f:
+        m = re.search(r'__version__\s*=\s*["\']([^"\']+)["\']', f.read())
+    if not m:
+        raise RuntimeError('无法从 __init__.py 读取 __version__')
+    return m.group(1)
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def clean_env(strip_proxy=False, extra=None):
+    env = dict(os.environ)
+    if strip_proxy:
+        for k in _PROXY_KEYS:
+            env.pop(k, None)
+    if extra:
+        env.update(extra)
+    return env
+
+
+def _atomic_temp(dist_dir, suffix):
+    os.makedirs(dist_dir, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=dist_dir, prefix='.pkg-build-', suffix=suffix)
+    os.close(fd)
+    return tmp
+
+
+def _replace_tmp(tmp, target, mode=0o644):
+    os.chmod(tmp, mode)
+    os.replace(tmp, target)
+    return target
+
+
+def _write_text(path, text):
+    with open(path, 'w', encoding='utf-8', newline='\n') as f:
+        f.write(text)
+
+
+# ---------------------------------------------------------------------------
+# ExifTool 内置准备
+# ---------------------------------------------------------------------------
+
+def _check_exe_ver(cmd, label):
+    res = subprocess.run(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, timeout=30, stdin=subprocess.DEVNULL)
+    out = (res.stdout or '').strip()
+    if res.returncode != 0 or not out[:1].isdigit():
+        raise RuntimeError(
+            '{} -ver 校验失败 rc={}: stdout={!r} stderr={!r}'.format(
+                label, res.returncode, out, (res.stderr or '')[-500:]))
+    print('{} -ver: {}'.format(label, out), flush=True)
+    return out
+
+
+def prepare_exiftool_windows(root, install_deps=False, run=None):
+    run = run or subprocess.run
+    dst = os.path.join(root, 'exiftool')
+    exe = os.path.join(dst, 'exiftool.exe')
+    kexe = os.path.join(dst, 'exiftool(-k).exe')
+    if not os.path.isfile(exe) and os.path.isfile(kexe):
+        # (-k) 等价于 -pause，直接另存为 exiftool.exe 避免双击 pause
+        shutil.copy2(kexe, exe)
+    if not os.path.isfile(exe):
+        choco = shutil.which('choco')
+        choco_root = os.environ.get('ChocolateyInstall', r'C:\ProgramData\chocolatey')
+        lib_root = os.path.join(choco_root, 'lib', 'exiftool')
+        found_src_dir = None
+        if os.path.isdir(lib_root):
+            for cur, _dirs, files in os.walk(lib_root):
+                if 'exiftool.exe' in files or 'exiftool(-k).exe' in files:
+                    found_src_dir = cur
+                    break
+        if found_src_dir is None and install_deps and choco:
+            print('通过 choco 安装 ExifTool...', flush=True)
+            run([choco, 'install', 'exiftool', '-y', '--no-progress'],
+                check=True, stdin=subprocess.DEVNULL)
+            for cur, _dirs, files in os.walk(lib_root):
+                if 'exiftool.exe' in files or 'exiftool(-k).exe' in files:
+                    found_src_dir = cur
+                    break
+        if found_src_dir is None:
+            raise RuntimeError(
+                '未找到 Windows ExifTool：请将 exiftool.exe 与 exiftool_files/ 放入 '
+                'exiftool/，或加 --prepare-exiftool --install-deps 由脚本自动安装。')
+        os.makedirs(dst, exist_ok=True)
+        for name in os.listdir(found_src_dir):
+            src = os.path.join(found_src_dir, name)
+            tgt = os.path.join(dst, name)
+            if os.path.isdir(src):
+                shutil.copytree(src, tgt, dirs_exist_ok=True)
+            elif os.path.isfile(src):
+                shutil.copy2(src, tgt)
+        k_in_dst = os.path.join(dst, 'exiftool(-k).exe')
+        if not os.path.isfile(exe) and os.path.isfile(k_in_dst):
+            shutil.copy2(k_in_dst, exe)
+    if not os.path.isfile(exe):
+        raise RuntimeError('exiftool/exiftool.exe 准备失败')
+    _check_exe_ver([exe, '-ver'], 'bundled exiftool.exe')
+
+
+def _find_perl_image_dir():
+    perl = shutil.which('perl') or '/usr/bin/perl'
+    if os.path.isfile(perl) or shutil.which(perl):
+        try:
+            res = subprocess.run(
+                [perl, '-MImage::ExifTool', '-e', 'print $INC{"Image/ExifTool.pm"}'],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, timeout=20, stdin=subprocess.DEVNULL)
+            mod_file = (res.stdout or '').strip()
+            if res.returncode == 0 and mod_file.endswith('.pm'):
+                img_dir = os.path.dirname(mod_file)
+                if os.path.isdir(img_dir):
+                    return img_dir
+        except Exception:
+            pass
+    import glob
+    for pat in ('/usr/share/perl5*/Image', '/usr/lib/*/perl5*/Image', '/usr/local/lib/*/perl5*/Image'):
+        hits = sorted(glob.glob(pat))
+        if hits:
+            return hits[0]
+    return None
+
+
+def prepare_exiftool_posix(root, run=None):
+    """在 macOS / Linux 上把系统 exiftool 脚本 + Perl Image 库放进 exiftool/"""
+    dst = os.path.join(root, 'exiftool')
+    script = os.path.join(dst, 'exiftool')
+    img_dst = os.path.join(dst, 'lib', 'Image')
+    if not os.path.isfile(script):
+        src = shutil.which('exiftool') or '/usr/bin/exiftool'
+        if not os.path.isfile(src):
+            raise RuntimeError(
+                '未找到系统 exiftool：请先安装 ExifTool（如 Ubuntu: '
+                'sudo apt install libimage-exiftool-perl；macOS: brew install exiftool）')
+        os.makedirs(os.path.join(dst, 'lib'), exist_ok=True)
+        shutil.copy2(src, script)
+        os.chmod(script, 0o755)
+    if not os.path.isdir(img_dst):
+        img_src = _find_perl_image_dir()
+        if not img_src or not os.path.isdir(img_src):
+            raise RuntimeError('未找到 Perl 模块目录 Image::ExifTool（请确认已安装 ExifTool）')
+        os.makedirs(os.path.join(dst, 'lib'), exist_ok=True)
+        shutil.copytree(img_src, img_dst, dirs_exist_ok=True)
+    os.chmod(script, 0o755)
+    _check_exe_ver([script, '-ver'], 'bundled exiftool')
+
+
+def ensure_exiftool(root, target, prepare=False, install_deps=False):
+    ex_dir = os.path.join(root, 'exiftool')
+    if target == 'win32':
+        has_bin = os.path.isfile(os.path.join(ex_dir, 'exiftool.exe')) or os.path.isfile(
+            os.path.join(ex_dir, 'exiftool(-k).exe'))
+        if prepare or not has_bin:
+            prepare_exiftool_windows(root, install_deps=install_deps)
+        if not os.path.isfile(os.path.join(ex_dir, 'exiftool.exe')):
+            raise RuntimeError('exiftool/exiftool.exe 不存在')
+    else:
+        if prepare or not os.path.isfile(os.path.join(ex_dir, 'exiftool')):
+            prepare_exiftool_posix(root)
+    if not os.path.isdir(ex_dir) or not os.listdir(ex_dir):
+        raise RuntimeError('exiftool/ 为空；打包将缺少内置 ExifTool，已中止。')
+
+
+# ---------------------------------------------------------------------------
+# PyInstaller 与冒烟
+# ---------------------------------------------------------------------------
+
+def run_pyinstaller(root, fresh_cache=True, clean_build=True):
+    build_dir = os.path.join(root, 'build', 'ImageGeoTagger')
+    if clean_build and os.path.isdir(build_dir):
+        print('清理旧构建目录:', build_dir, flush=True)
+        shutil.rmtree(build_dir)
+
+    cache_dir = None
+    extra_env = {}
+    if fresh_cache:
+        cache_dir = tempfile.mkdtemp(prefix='igt-pyi-cache-')
+        extra_env['PYINSTALLER_CONFIG_DIR'] = cache_dir
+        print('使用全新 PyInstaller 缓存目录:', cache_dir, flush=True)
+    try:
+        env = clean_env(extra=extra_env)
+        # 不传 --clean：避免 PyInstaller 删除 ~/Library 全局缓存被安全策略拦截
+        cmd = [sys.executable, '-m', 'PyInstaller', 'ImageGeoTagger.spec', '--noconfirm']
+        print('执行:', ' '.join(cmd), flush=True)
+        subprocess.run(cmd, cwd=root, env=env, check=True, stdin=subprocess.DEVNULL)
+    finally:
+        if cache_dir:
+            shutil.rmtree(cache_dir, ignore_errors=True)
+
+
+def run_smoke(root, exe_path):
+    smoke = os.path.join(root, 'scripts', 'smoke_packaged_app.py')
+    cmd = [sys.executable, smoke, exe_path]
+    if host_platform() == 'linux' and not os.environ.get('DISPLAY'):
+        xvfb = shutil.which('xvfb-run')
+        if xvfb:
+            cmd = [xvfb, '-a', '-s', '-screen 0 1280x800x24'] + cmd
+            print('未检测到 DISPLAY，使用 xvfb-run 运行冒烟测试', flush=True)
+        else:
+            raise RuntimeError('Linux 无 DISPLAY 且未安装 xvfb-run，无法做 GUI 冒烟测试（可用 --skip-smoke 跳过）')
+    subprocess.run(cmd, cwd=root, check=True)
+
+
+# ---------------------------------------------------------------------------
+# 各平台安装包组装（结构固定，可独立单元测试）
+# ---------------------------------------------------------------------------
+
+def build_windows_zip(root, dist_dir, version):
+    exe_path = os.path.join(dist_dir, 'ImageGeoTagger.exe')
+    if not os.path.isfile(exe_path):
+        raise RuntimeError('未找到 PyInstaller 产物: ' + exe_path)
+    out = os.path.join(dist_dir, f'ImageGeoTagger_v{version}_win64.zip')
+    tmp = _atomic_temp(dist_dir, '.zip.tmp')
+    try:
+        with zipfile.ZipFile(tmp, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+            zf.write(exe_path, arcname='ImageGeoTagger.exe')
+            zf.write(os.path.join(root, 'README.md'), arcname='README.md')
+        with zipfile.ZipFile(tmp) as zf:
+            if zf.testzip() is not None:
+                raise RuntimeError('win64.zip CRC 校验失败')
+        _replace_tmp(tmp, out)
+    except Exception:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+    return out
+
+
+def _deb_arch(machine=None):
+    m = (machine or platform.machine()).lower()
+    if m in ('x86_64', 'amd64'):
+        return 'amd64'
+    if m in ('aarch64', 'arm64'):
+        return 'arm64'
+    return 'amd64'
+
+
+def stage_linux_layout(stage_root, root, binary_path, version, machine=None):
+    """生成便携目录与 .deb 目录树（不含 dpkg-deb 调用，便于跨平台测试与审计）"""
+    portable_parent = os.path.join(stage_root, 'portable')
+    portable_app = os.path.join(portable_parent, 'ImageGeoTagger')
+    os.makedirs(portable_app, exist_ok=True)
+    p_bin = os.path.join(portable_app, 'ImageGeoTagger')
+    shutil.copy2(binary_path, p_bin)
+    os.chmod(p_bin, 0o755)
+    p_readme = os.path.join(portable_app, 'README.md')
+    shutil.copy2(os.path.join(root, 'README.md'), p_readme)
+    os.chmod(p_readme, 0o644)
+
+    deb = os.path.join(stage_root, 'deb')
+    for rel in ('DEBIAN', 'opt/imagegeotagger', 'usr/bin',
+                'usr/share/applications', 'usr/share/icons/hicolor/256x256/apps'):
+        os.makedirs(os.path.join(deb, rel), exist_ok=True)
+    d_bin = os.path.join(deb, 'opt/imagegeotagger/ImageGeoTagger')
+    shutil.copy2(binary_path, d_bin)
+    os.chmod(d_bin, 0o755)
+    link_path = os.path.join(deb, 'usr/bin/imagegeotagger')
+    if os.path.lexists(link_path):
+        os.unlink(link_path)
+    os.symlink('../opt/imagegeotagger/ImageGeoTagger', link_path)
+    icon_src = os.path.join(root, 'icons', 'icon_256x256.png')
+    icon_dst = os.path.join(deb, 'usr/share/icons/hicolor/256x256/apps/imagegeotagger.png')
+    shutil.copy2(icon_src, icon_dst)
+    _write_text(os.path.join(deb, 'usr/share/applications/imagegeotagger.desktop'), _DESKTOP_TEXT)
+    _write_text(os.path.join(deb, 'DEBIAN', 'control'),
+                _CONTROL_TEMPLATE.format(version=version, arch=_deb_arch(machine)))
+    return portable_parent, deb
+
+
+def _build_repro_tar_gz(tar_path, portable_parent):
+    """写 tar.gz：顶层 ImageGeoTagger/，统一 uid/gid=0、固定 mtime、权限显式固定"""
+    def _info(name, mode, type_=tarfile.REGTYPE, size=0):
+        ti = tarfile.TarInfo(name)
+        ti.mode = mode
+        ti.type = type_
+        ti.size = size
+        ti.uid = 0
+        ti.gid = 0
+        ti.uname = ''
+        ti.gname = ''
+        ti.mtime = 0
+        return ti
+
+    with open(tar_path, 'wb') as raw_f:
+        with gzip.GzipFile(filename='', mode='wb', fileobj=raw_f, mtime=0) as gz:
+            with tarfile.open(mode='w', fileobj=gz) as tf:
+                tf.addfile(_info('ImageGeoTagger', 0o755, tarfile.DIRTYPE))
+                app_dir = os.path.join(portable_parent, 'ImageGeoTagger')
+                for name, mode in (('ImageGeoTagger', 0o755), ('README.md', 0o644)):
+                    p = os.path.join(app_dir, name)
+                    with open(p, 'rb') as bf:
+                        tf.addfile(_info('ImageGeoTagger/' + name, mode, size=os.path.getsize(p)), bf)
+
+
+def _find_dpkg_deb():
+    tool = shutil.which('dpkg-deb')
+    if tool:
+        return tool
+    for cand in ('/usr/bin/dpkg-deb', '/usr/local/bin/dpkg-deb'):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    raise RuntimeError('未找到 dpkg-deb，无法生成 .deb（Debian/Ubuntu 请安装 dpkg 包）')
+
+
+def build_linux_packages(root, dist_dir, version, machine=None):
+    binary_path = os.path.join(dist_dir, 'ImageGeoTagger')
+    if not os.path.isfile(binary_path):
+        raise RuntimeError('未找到 PyInstaller 产物: ' + binary_path)
+    dpkg = _find_dpkg_deb()
+    stage = tempfile.mkdtemp(prefix='igt-deb-stage-')
+    try:
+        portable_parent, deb_stage = stage_linux_layout(
+            stage, root, binary_path, version, machine=machine)
+        tar_out = os.path.join(dist_dir, f'ImageGeoTagger_v{version}_linux-x86_64.tar.gz')
+        tmp_tar = _atomic_temp(dist_dir, '.tar.gz.tmp')
+        try:
+            _build_repro_tar_gz(tmp_tar, portable_parent)
+            _replace_tmp(tmp_tar, tar_out)
+        finally:
+            if os.path.exists(tmp_tar):
+                os.unlink(tmp_tar)
+
+        deb_out = os.path.join(dist_dir, f'ImageGeoTagger_v{version}_linux-x86_64.deb')
+        tmp_deb = _atomic_temp(dist_dir, '.tmp')
+        real_tmp = tmp_deb + '.deb'  # dpkg-deb 输出名须以 .deb 结尾
+        try:
+            subprocess.run(
+                [dpkg, '--root-owner-group', '--build', deb_stage, real_tmp],
+                check=True, stdin=subprocess.DEVNULL)
+            subprocess.run([dpkg, '-I', real_tmp], check=True, stdin=subprocess.DEVNULL)
+            subprocess.run([dpkg, '-c', real_tmp], check=True, stdin=subprocess.DEVNULL)
+            os.replace(real_tmp, deb_out)
+            os.chmod(deb_out, 0o644)
+        finally:
+            for p in (tmp_deb, real_tmp):
+                if os.path.exists(p):
+                    os.unlink(p)
+        return [tar_out, deb_out]
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+
+
+def build_macos_packages(root, dist_dir, version, smoke=True):
+    app_path = os.path.join(dist_dir, 'ImageGeoTagger.app')
+    app_exe = os.path.join(app_path, 'Contents', 'MacOS', 'ImageGeoTagger')
+    if not os.path.isdir(app_path) or not os.path.isfile(app_exe):
+        raise RuntimeError('未找到 macOS 应用包: ' + app_path)
+    # build_macos_pkg.sh 固定读取 <root>/dist/ImageGeoTagger.app
+    if os.path.abspath(dist_dir) != os.path.abspath(os.path.join(root, 'dist')):
+        raise RuntimeError('macOS 打包要求产物位于项目根目录的 dist/ 下（build_macos_pkg.sh 固定路径）')
+
+    subprocess.run(['codesign', '--force', '--deep', '--sign', '-', app_path],
+                   check=True, stdin=subprocess.DEVNULL)
+    subprocess.run(['codesign', '--verify', '--deep', '--strict', '--verbose=2', app_path],
+                   check=True, stdin=subprocess.DEVNULL)
+    print('codesign 深度签名与严格校验通过', flush=True)
+    if smoke:
+        run_smoke(root, app_exe)
+    subprocess.run(['bash', os.path.join(root, 'scripts', 'build_macos_pkg.sh')],
+                   cwd=root, check=True, stdin=subprocess.DEVNULL)
+    pkg_out = os.path.join(dist_dir, f'ImageGeoTagger_v{version}_macOS.pkg')
+    if not os.path.isfile(pkg_out):
+        raise RuntimeError('build_macos_pkg.sh 未生成预期的 pkg: ' + pkg_out)
+
+    zip_out = os.path.join(dist_dir, f'ImageGeoTagger_v{version}_macOS.zip')
+    tmp_zip = _atomic_temp(dist_dir, '.zip.tmp')
+    os.unlink(tmp_zip)
+    try:
+        subprocess.run(['ditto', '-c', '-k', '--keepParent', app_path, tmp_zip],
+                       check=True, stdin=subprocess.DEVNULL)
+        with zipfile.ZipFile(tmp_zip) as zf:
+            if zf.testzip() is not None:
+                raise RuntimeError('macOS.zip CRC 校验失败')
+        _replace_tmp(tmp_zip, zip_out)
+    finally:
+        if os.path.exists(tmp_zip):
+            os.unlink(tmp_zip)
+    return [pkg_out, zip_out]
+
+
+# ---------------------------------------------------------------------------
+# 主流程
+# ---------------------------------------------------------------------------
+
+def build_source_archives(root):
+    spec = importlib.util.spec_from_file_location(
+        'build_src_archive_for_cross', os.path.join(root, 'scripts', 'build_src_archive.py'))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return list(mod.build_src_archives(root, out_dir=os.path.join(root, 'dist')))
+
+
+def print_artifacts(paths):
+    print('\n===== 打包产物清单 =====', flush=True)
+    for p in paths:
+        if os.path.isfile(p):
+            print(f'{os.path.basename(p)}  {os.path.getsize(p)} bytes  sha256={sha256_file(p)}')
+    print('========================\n', flush=True)
+
+
+def upload_to_release(paths, tag, root):
+    gh = shutil.which('gh') or '/opt/homebrew/bin/gh'
+    if not os.path.isfile(gh) and not shutil.which('gh'):
+        raise RuntimeError('未找到 GitHub CLI (gh)，无法执行 --upload')
+    cmd = [gh, 'release', 'upload', tag, '--repo', 'wzqzqwz/ImageGeoTagger',
+           '--clobber'] + [p for p in paths if os.path.isfile(p)]
+    print('上传附件到 Release（--clobber 仅覆盖同名附件）:', tag, flush=True)
+    subprocess.run(cmd, cwd=root, env=clean_env(strip_proxy=True), check=True)
+
+
+def build_native(root, target, skip_build=False, fresh_cache=True, smoke=True,
+                 prepare=False, install_deps=False, run_tests=False):
+    """执行当前平台原生构建与打包，返回产物路径列表。供 CLI 与测试调用。"""
+    if target != host_platform():
+        raise RuntimeError(
+            f'PyInstaller 不支持交叉编译：当前宿主为 {host_platform()}，不能构建 {target} 包。'
+            '请在目标系统本机运行（或使用 build_packages.yml GitHub Actions 工作流）。')
+    version = read_version(root)
+    dist_dir = os.path.join(root, 'dist')
+
+    if run_tests:
+        subprocess.run([sys.executable, '-m', 'pytest'], cwd=root, check=True)
+
+    ensure_exiftool(root, target, prepare=prepare, install_deps=install_deps)
+
+    if target == 'win32':
+        if not skip_build:
+            run_pyinstaller(root, fresh_cache=fresh_cache)
+        if smoke:
+            run_smoke(root, os.path.join(dist_dir, 'ImageGeoTagger.exe'))
+        return [build_windows_zip(root, dist_dir, version)]
+
+    if target == 'linux':
+        if not skip_build:
+            run_pyinstaller(root, fresh_cache=fresh_cache)
+        if smoke:
+            run_smoke(root, os.path.join(dist_dir, 'ImageGeoTagger'))
+        return build_linux_packages(root, dist_dir, version)
+
+    if target == 'darwin':
+        if not skip_build:
+            run_pyinstaller(root, fresh_cache=fresh_cache)
+        # build_macos_packages 内部已包含 codesign 与冒烟（按 smoke 参数开关）
+        return build_macos_packages(root, dist_dir, version, smoke=smoke)
+
+    raise RuntimeError('不支持的平台: ' + target)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description='ImageGeoTagger 跨平台一键打包脚本（在本机平台原生构建）')
+    parser.add_argument('--platform', default='auto',
+                        choices=['auto', 'darwin', 'win32', 'linux'],
+                        help='目标平台（默认 auto 自动识别；不支持交叉编译，必须与当前系统一致）')
+    parser.add_argument('--prepare-exiftool', action='store_true',
+                        help='exiftool/ 缺失或不完整时自动从 Chocolatey / 系统 ExifTool 准备')
+    parser.add_argument('--install-deps', action='store_true',
+                        help='允许通过 choco 自动安装系统 ExifTool（Windows）')
+    parser.add_argument('--run-tests', action='store_true', help='打包前先运行全量 pytest')
+    parser.add_argument('--skip-build', action='store_true', help='跳过 PyInstaller，复用 dist/ 中已有二进制')
+    parser.add_argument('--skip-smoke', action='store_true', help='跳过打包后的运行时冒烟测试（不推荐）')
+    parser.add_argument('--no-fresh-cache', action='store_true', help='复用默认 PyInstaller 缓存而非临时新缓存')
+    parser.add_argument('--no-src', action='store_true', help='不同时生成 src.tar.gz / src.zip')
+    parser.add_argument('--upload', action='store_true',
+                        help='打包后调用 gh 上传到 Release（--clobber 仅覆盖同名附件）')
+    parser.add_argument('--release-tag', default=None, help='Release tag 名（默认 v<版本号>）')
+    args = parser.parse_args(argv)
+
+    root = ROOT
+    target = host_platform() if args.platform == 'auto' else args.platform
+    if target != host_platform():
+        raise SystemExit(
+            f'PyInstaller 不支持交叉编译：当前系统为 {host_platform()}，无法构建 {target}。'
+            '请在目标平台本机或 GitHub Actions runner 上运行。')
+
+    try:
+        artifacts = build_native(
+            root, target, skip_build=args.skip_build,
+            fresh_cache=not args.no_fresh_cache, smoke=not args.skip_smoke,
+            prepare=args.prepare_exiftool, install_deps=args.install_deps,
+            run_tests=args.run_tests)
+        if not args.no_src:
+            artifacts += build_source_archives(root)
+        print_artifacts(artifacts)
+        if args.upload:
+            tag = args.release_tag or f"v{read_version(root)}"
+            upload_to_release(artifacts, tag, root)
+    except subprocess.CalledProcessError as exc:
+        raise SystemExit(f'命令执行失败（退出码 {exc.returncode}）: {exc.cmd}') from exc
+    except Exception as exc:
+        raise SystemExit(f'打包失败: {exc}') from exc
+    return artifacts
+
+
+if __name__ == '__main__':
+    main()

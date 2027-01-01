@@ -174,6 +174,15 @@ ImageGeoTagger.spec       # PyInstaller 打包配置
 
 ```bash
 pip install -r requirements-build.txt   # 或 pip install pyinstaller（锁定版本见 requirements-build.txt）
+python scripts/build_cross_platform.py  # 一键完成本机平台构建、签名、冒烟与安装包/源码包组装
+```
+
+- **一键脚本 `scripts/build_cross_platform.py`**（Windows / macOS / Linux 直接运行，自动识别当前平台）：
+  - 在目标操作系统本机执行（PyInstaller 不支持交叉编译）；macOS 自动 ad-hoc 深度签名并产出 `.pkg` + `.zip`；Windows 产出含 `ImageGeoTagger.exe` 与 `README.md` 的 `win64.zip`；Linux 产出便携 `.tar.gz` 与 `.deb`（装到 `/opt/imagegeotagger/`，带菜单图标与 `imagegeotagger` 命令，需 `dpkg-deb`）；默认同批次生成 `src.tar.gz`/`src.zip`（加 `--no-src` 可跳过）
+  - 默认使用全新临时 PyInstaller 缓存目录并清理本地 `build/ImageGeoTagger`，打包后自动做 12s 存活 + 内置 ExifTool `-ver` 冒烟（Linux 无桌面环境时自动用 `xvfb-run`）；常用参数：`--prepare-exiftool`（自动准备内置 ExifTool，Windows 可加 `--install-deps` 走 Chocolatey）、`--run-tests`（打包前先跑全量 pytest）、`--skip-build`（只重新封装）、`--upload`（用 `gh` 把本次产物以 `--clobber` 覆盖同名附件上传到 `v<版本>` Release，不影响其它平台附件）
+- 也可以手动分步执行：
+
+```bash
 pyinstaller ImageGeoTagger.spec
 ```
 

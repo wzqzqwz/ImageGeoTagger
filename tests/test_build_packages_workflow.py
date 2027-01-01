@@ -21,10 +21,10 @@ def test_workflow_covers_windows_and_linux_packaging():
     text = _read('.github/workflows/build_packages.yml')
     assert 'workflow_dispatch:' in text
     assert 'windows-latest' in text and 'ubuntu-22.04' in text
-    assert 'ImageGeoTagger.spec' in text
+    # 工作流直接复用跨平台打包脚本（脚本内部调用 PyInstaller spec 与 smoke_packaged_app.py）
+    assert 'scripts/build_cross_platform.py' in text
     assert '_win64.zip' in text
     assert '_linux-x86_64.tar.gz' in text and '_linux-x86_64.deb' in text
-    assert 'scripts/smoke_packaged_app.py' in text
     assert 'actions/upload-artifact@v4' in text
     assert 'build_macos_pkg.sh' not in text  # 该工作流仅负责 Windows/Linux
 
