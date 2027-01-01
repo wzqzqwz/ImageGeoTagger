@@ -171,3 +171,44 @@ class TestR70CiAndHygiene:
                     if 'stdin' not in kws and None not in kws:
                         bad.append(f'{os.path.relpath(path, ROOT)}:{node.lineno}')
         assert bad == [], f'缺少 stdin=subprocess.DEVNULL 的测试子进程调用: {bad}'
+
+
+# ---------------------------------------------------------------------------
+# 打包补丁：源码包必须收录 .gitattributes 与 .github/workflows/tests.yml
+# ---------------------------------------------------------------------------
+
+class TestSrcArchiveIncludesRepoConfig:
+    """round57/69/70 的测试会读取 .gitattributes 与 .github/workflows/tests.yml；
+    源码包若漏收这两个文件，从源码包内运行测试会失败。"""
+
+    def test_src_archive_includes_gitattributes_and_ci_workflow(self, tmp_path):
+        root = tmp_path / 'src_root'
+        (root / '.github' / 'workflows').mkdir(parents=True)
+        (root / 'ui').mkdir()
+        (root / '__init__.py').write_text('__version__ = "9.9.9"\n', encoding='utf-8')
+        (root / '.gitattributes').write_text('* text=auto eol=lf\n', encoding='utf-8')
+        (root / '.github' / 'workflows' / 'tests.yml').write_text(
+            'name: tests\n', encoding='utf-8')
+        (root / '.github' / '.DS_Store').write_bytes(b'\x00')
+        (root / 'ui' / 'sample.py').write_text('x = 1\n', encoding='utf-8')
+
+        script = os.path.join(ROOT, 'scripts', 'build_src_archive.py')
+        spec = importlib.util.spec_from_file_location('build_src_archive_r70', script)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        names = set(mod.collect_source_files(str(root)))
+        assert '.gitattributes' in names
+        assert '.github/workflows/tests.yml' in names
+        assert not any(n.endswith('.DS_Store') for n in names)
+        assert 'ui/sample.py' in names
+
+    def test_real_repo_archive_collects_repo_config(self):
+        script = os.path.join(ROOT, 'scripts', 'build_src_archive.py')
+        spec = importlib.util.spec_from_file_location('build_src_archive_r70_real', script)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        names = set(mod.collect_source_files(ROOT))
+        assert '.gitattributes' in names
+        assert '.github/workflows/tests.yml' in names
+        assert not any('/.git/' in n for n in names)

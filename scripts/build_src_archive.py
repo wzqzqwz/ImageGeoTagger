@@ -8,6 +8,8 @@
    审核/修复/发布说明 Markdown 报告），不因未跟踪新测试文件而漏打；
 2. 明确排除 exiftool/（平台二进制，源码仓库不跟踪）、build/、dist/、backups/、
    隐藏目录/文件（.git/.imagegeotagger/.workbuddy*/.DS_Store）与 __pycache__/*.pyc；
+   例外：白名单显式列出的 `.gitattributes` 与 `.github/`（CI 工作流）随源码包归档，
+   因为仓库内测试会读取这两个文件（换行规则与三平台 CI 矩阵断言）；
 3. 压缩包内统一以 POSIX 分隔符并带 ``ImageGeoTagger/`` 顶层前缀，先写同目录临时
    文件再 ``os.replace`` 原子替换，不残留半截归档。
 
@@ -25,6 +27,7 @@ import zipfile
 ARC_ROOT = 'ImageGeoTagger'
 
 _ROOT_FILES = {
+    '.gitattributes',
     '.gitignore',
     'ImageGeoTagger.spec',
     'LICENSE',
@@ -43,6 +46,10 @@ _ROOT_FILES = {
 }
 
 _INCLUDE_DIRS = ('icons', 'locales', 'models', 'scripts', 'services', 'tests', 'ui', 'utils')
+# 隐藏目录中显式随源码包归档的目录（CI 工作流；仓库测试会读取其中的文件）
+_INCLUDE_HIDDEN_DIRS = ('.github',)
+# 隐藏的根目录文件白名单（换行规则；同上）
+_HIDDEN_ROOT_FILES = {'.gitattributes'}
 _REPORT_PREFIXES = ('审核报告_', '修复报告_', '发布说明_', '发版报告_')
 _SKIP_DIR_NAMES = {'__pycache__', 'backups', 'build', 'dist', 'exiftool'}
 _SKIP_FILE_SUFFIXES = {'.pyc', '.pyo'}
@@ -58,13 +65,21 @@ def read_version(root):
     return m.group(1)
 
 
-def _is_hidden_or_excluded(rel_posix):
+def _is_hidden_or_excluded(rel_posix, allow_hidden_prefix=False):
+    """判断相对路径是否应排除。
+
+    allow_hidden_prefix=True 时允许路径第一段为隐藏名（用于白名单显式列出的
+    `.gitattributes` 与 `.github/` 目录），其余层级仍按隐藏/排除规则过滤。
+    """
     parts = rel_posix.split('/')
-    for part in parts[:-1]:
-        if part.startswith('.') or part in _SKIP_DIR_NAMES:
+    for idx, part in enumerate(parts[:-1]):
+        if part in _SKIP_DIR_NAMES:
+            return True
+        if part.startswith('.') and not (allow_hidden_prefix and idx == 0):
             return True
     name = parts[-1]
-    if name.startswith('.') or name == '.DS_Store':
+    if (name.startswith('.') or name == '.DS_Store') and not (
+            allow_hidden_prefix and len(parts) == 1):
         return True
     if os.path.splitext(name)[1].lower() in _SKIP_FILE_SUFFIXES:
         return True
@@ -78,7 +93,9 @@ def collect_source_files(root):
 
     for name in sorted(_ROOT_FILES):
         full = os.path.join(root, name)
-        if os.path.isfile(full) and not _is_hidden_or_excluded(name):
+        allow_hidden = name in _HIDDEN_ROOT_FILES
+        if (os.path.isfile(full)
+                and not _is_hidden_or_excluded(name, allow_hidden_prefix=allow_hidden)):
             rels.append(name)
     for name in sorted(os.listdir(root)):
         full = os.path.join(root, name)
@@ -86,10 +103,11 @@ def collect_source_files(root):
                 and os.path.isfile(full) and not _is_hidden_or_excluded(name)):
             rels.append(name)
 
-    for d in _INCLUDE_DIRS:
+    for d in _INCLUDE_DIRS + _INCLUDE_HIDDEN_DIRS:
         base = os.path.join(root, d)
         if not os.path.isdir(base):
             continue
+        allow_hidden = d in _INCLUDE_HIDDEN_DIRS
         for cur, dirs, files in os.walk(base):
             # 原地过滤目录名，确保不进入 __pycache__ 或隐藏/排除目录
             dirs[:] = sorted(
@@ -97,7 +115,7 @@ def collect_source_files(root):
             rel_dir = os.path.relpath(cur, root).replace(os.sep, '/')
             for fn in sorted(files):
                 rel = f'{rel_dir}/{fn}'
-                if not _is_hidden_or_excluded(rel):
+                if not _is_hidden_or_excluded(rel, allow_hidden_prefix=allow_hidden):
                     if os.path.isfile(os.path.join(cur, fn)):
                         rels.append(rel)
 
