@@ -1,6 +1,7 @@
 """移至回收站失败时询问「是否永久删除（不可恢复）？」（按钮「是」/「否」）回归测试"""
 
 import os
+import sys
 import threading
 from types import SimpleNamespace
 
@@ -99,13 +100,26 @@ def _collect_buttons(widget):
     return out
 
 
-def test_custom_msgbox_labels_order_and_confirm_returns_true(monkeypatch):
+def _make_tk_root():
+    """创建真实 Tk 根窗口；无图形显示环境时跳过。
+
+    Windows 下 transient 子窗口在父窗口 withdraw 时不会映射显示，因此
+    Windows 保持根窗口可见并先处理一次事件循环，其它平台隐藏根窗口即可。
+    """
     import tkinter as tk
     try:
         root = tk.Tk()
-        root.withdraw()
+        if sys.platform == 'win32':
+            root.update()
+        else:
+            root.withdraw()
     except Exception as exc:
         pytest.skip(f'无可用图形显示环境: {exc!r}')
+    return root
+
+
+def test_custom_msgbox_labels_order_and_confirm_returns_true(monkeypatch):
+    root = _make_tk_root()
     seen = {}
 
     orig_wait = cmb.tk.Misc.wait_window
@@ -129,12 +143,7 @@ def test_custom_msgbox_labels_order_and_confirm_returns_true(monkeypatch):
 
 
 def test_custom_msgbox_labels_no_and_default_return_is_no(monkeypatch):
-    import tkinter as tk
-    try:
-        root = tk.Tk()
-        root.withdraw()
-    except Exception as exc:
-        pytest.skip(f'无可用图形显示环境: {exc!r}')
+    root = _make_tk_root()
     seen = {}
 
     def fake_wait_close(self, window=None):
@@ -145,6 +154,7 @@ def test_custom_msgbox_labels_no_and_default_return_is_no(monkeypatch):
         target.deiconify()
         target.update()
         target.focus_force()
+        target.update()
         target.event_generate('<KeyPress-Return>', keysym='Return')
         assert not target.winfo_exists(), '回车必须触发按钮绑定并关闭对话框'
 
@@ -171,11 +181,7 @@ def test_custom_msgbox_labels_no_and_default_return_is_no(monkeypatch):
 def test_dialog_hidden_until_final_geometry_set_once(monkeypatch, kind):
     """回归：对话框必须先隐藏创建、一次性设置最终位置尺寸后再显示，禁止先闪后跳"""
     import tkinter as tk
-    try:
-        root = tk.Tk()
-        root.withdraw()
-    except Exception as exc:
-        pytest.skip(f'无可用图形显示环境: {exc!r}')
+    root = _make_tk_root()
     created = []
     orig_toplevel = tk.Toplevel
 
@@ -208,7 +214,12 @@ def test_dialog_hidden_until_final_geometry_set_once(monkeypatch, kind):
 
     def fake_wait(self, window=None):
         target = window or self
-        assert target.winfo_viewable() == 1, '进入 wait_window 时窗口应已一次性显示到位'
+        try:
+            target.update_idletasks()
+        except Exception:
+            pass
+        # state() 跨平台可靠：deiconify 后应为 normal（不再 withdrawn）
+        assert target.state() == 'normal', '进入 wait_window 时窗口应已显示（非 withdrawn）'
         target.destroy()
 
     monkeypatch.setattr(cmb.tk, 'Toplevel', factory)
