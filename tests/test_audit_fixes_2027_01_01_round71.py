@@ -54,6 +54,7 @@ class _Recorder:
 # R71-1：POSIX 宿主重定位 Windows 风格 .igtscan 记录
 # ---------------------------------------------------------------------------
 
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX 宿主导入 Windows 导出场景；Windows 同系统分支由 R68 覆盖')
 def test_r71_1_posix_host_relocates_windows_and_unc_records(tmp_path):
     from services import scan_result_service as srs
     from utils.i18n import _
@@ -93,6 +94,7 @@ def test_r71_1_posix_host_relocates_windows_and_unc_records(tmp_path):
     assert info2['rebased_count'] == 1 and info2['stale_count'] == 1
 
 
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX 宿主导入 Windows 导出场景；Windows 同系统分支由 R68 覆盖')
 def test_r71_1_posix_host_windows_scan_without_candidate_warns(tmp_path):
     from services import scan_result_service as srs
     from utils.i18n import _
