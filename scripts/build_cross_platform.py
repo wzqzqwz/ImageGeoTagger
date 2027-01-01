@@ -584,6 +584,7 @@ def build_native(root, target, skip_build=False, fresh_cache=True, smoke=True,
 
 DEFAULT_GH_REPO = 'wzqzqwz/ImageGeoTagger'
 PACKAGES_WORKFLOW = 'build_packages.yml'
+PACKAGES_WORKFLOW_PATH = '.github/workflows/build_packages.yml'
 
 
 def expected_native_artifacts(version):
@@ -631,7 +632,7 @@ def preflight_remote_ref(gh, ref, repo=DEFAULT_GH_REPO):
     sha = _gh(gh, ['api', f'repos/{repo}/commits/{ref}', '--jq', '.sha']).strip()
     if not sha:
         raise RuntimeError(f'无法解析远端 ref: {ref}')
-    wf_info = _gh_json(gh, ['api', f'repos/{repo}/contents/{PACKAGES_WORKFLOW}?ref={ref}'])
+    wf_info = _gh_json(gh, ['api', f'repos/{repo}/contents/{PACKAGES_WORKFLOW_PATH}?ref={ref}'])
     wf_text = base64.b64decode(wf_info.get('content', '')).decode('utf-8')
     if 'build-macos:' not in wf_text or 'build_cross_platform.py' not in wf_text:
         raise RuntimeError(

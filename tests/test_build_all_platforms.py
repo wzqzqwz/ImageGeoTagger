@@ -87,7 +87,8 @@ class FakeGh:
             return ok('Logged in')
         if args[0] == 'api' and '/commits/' in args[1]:
             return ok(SHA)
-        if args[0] == 'api' and '/contents/build_packages.yml' in args[1]:
+        if args[0] == 'api' and '/contents/.github/workflows/build_packages.yml' in args[1]:
+            self.workflow_api_path = args[1]
             return ok(json.dumps({'content': base64.b64encode(self.workflow_text.encode()).decode()}))
         if args[0] == 'api' and '/contents/__init__.py' in args[1]:
             body = f'__version__ = "{self.ver}"\n'
@@ -191,6 +192,7 @@ def test_all_old_tag_preflight_rejected_without_dispatch(mod, tmp_path, monkeypa
     with pytest.raises(RuntimeError, match='尚不支持三平台一键构建'):
         mod.run_all_platforms(root, ref='v3.1.68', out_dir=str(tmp_path / 'out'), gh='/fake/gh')
     assert not any(c[:2] == ['workflow', 'run'] for c in fake.calls)
+    assert '.github/workflows/build_packages.yml?ref=' in fake.workflow_api_path
 
 
 def test_all_upload_version_mismatch_aborts_before_dispatch(mod, tmp_path, monkeypatch):
