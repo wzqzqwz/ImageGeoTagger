@@ -2,7 +2,8 @@
 
 从右键菜单选中的文件开始，按列表顺序依次播放后续媒体文件：
   - 图像文件：多级解码后等比缩放到窗口内居中显示，到达设定间隔后自动切换到
-    下一个文件；最后一个文件播完即停在最后一张（不循环）：
+    下一个文件；最后一个文件播完即停在最后一张（不循环）。正常显示过程中切换
+    下一张时保留当前图像，待新图解码完成后直接刷新替换，不闪现「正在加载...」：
       1. Pillow 直接解码（JPEG/PNG/TIFF/BMP/GIF/WebP/TGA 等，自动按 EXIF 方向摆正）；
       2. 自研纯 Python 解码器（不依赖任何第三方程序）：Radiance HDR (.hdr)、
          OpenEXR (.exr，NONE/ZIPS/ZIP/RLE)、TIFF 容器 RAW（DNG/CR2/未压缩
@@ -15,12 +16,14 @@
   - 视频/音频等无法在程序内解码的文件：显示提示，1 秒后自动切到下一项
     （按回车可用系统默认程序打开当前文件）；
   - 键盘操作：←/→ 切换上/下一个，空格 暂停/继续（播完后再按从头重播），
-    回车 用系统默认程序打开当前文件，Esc 退出。
+    回车 用系统默认程序打开当前文件，+/- 增加/减少当前显示时间，Esc 退出。
 
 图像解码放在后台线程执行，避免大图/RAW 文件阻塞主界面；
 解码结果经队列回到主线程后再创建 PhotoImage（Tk 图像对象只能在主线程创建）。
-同一时刻只运行一个后台解码任务（快速切图时只保留最新待加载项，旧任务结束后再启动），
-超过 LOAD_TIMEOUT_MS 仍未返回则放弃该任务并按不可显示继续播放。
+每张图像真正显示完成后才开始计算显示时间，同时在后台预读取下一张要显示的
+图像（单飞：同一时刻只运行一个后台解码任务；当前解码/预读取完成后再启动
+下一项，快速切图时只保留最新待加载项），这样计时结束时下一张通常已解码好，
+可以立即切换。超过 LOAD_TIMEOUT_MS 仍未返回则放弃该任务并按不可显示继续播放。
 """
 
 import io
@@ -49,8 +52,12 @@ from utils.image_decoders import (
 from utils.logging_utils import log_exc, log_warning
 from utils.platform_utils import get_startupinfo, open_file_with_system
 
-# 每张图像的自动切换间隔（毫秒）
+# 每张图像的默认自动切换间隔（毫秒）
 SLIDESHOW_INTERVAL_MS = 3000
+# 按 + / - 键每次调整显示时间的步长（毫秒）与允许范围
+SLIDESHOW_INTERVAL_STEP_MS = 500
+SLIDESHOW_INTERVAL_MIN_MS = 500
+SLIDESHOW_INTERVAL_MAX_MS = 60000
 # 无法在程序内显示的文件（视频/音频/解码失败）快速跳过间隔（毫秒）
 UNAVAILABLE_ADVANCE_MS = 1000
 # 窗口拖动/缩放后的重新加载防抖间隔（毫秒）
@@ -484,6 +491,16 @@ class SlideshowWindow:
         # 已超时放弃、但线程可能仍在运行（无法强制终止）的 token 集合，
         # 迟到结果到达时据此静默丢弃并移出集合
         self._abandoned_tokens = set()
+        # 当前每张图像的显示时间（毫秒），可用键盘 + / - 调整
+        self._interval_ms = SLIDESHOW_INTERVAL_MS
+        # 当前切换定时器类型：'interval'（正常显示计时）或
+        # 'unavailable'（无法显示时的快速跳过计时），None 表示无计时
+        self._timer_kind = None
+        # 下一项预读取状态：
+        #   _prefetch_inflight = (token, index, path, w, h) 正在后台解码
+        #   _prefetch_cache = (index, path, w, h, img, err) 已解码完成待用
+        self._prefetch_inflight = None
+        self._prefetch_cache = None
 
         self.window = tk.Toplevel(parent)
         self._base_title = title or _("按顺序播放")
@@ -519,6 +536,13 @@ class SlideshowWindow:
         self.window.bind('<space>', lambda e: self._activity_then(self.toggle_play))
         self.window.bind(
             '<Return>', lambda e: self._activity_then(self.open_current_externally))
+        # + / - 调整每张图像的显示时间（同时绑定主键盘与数字小键盘按键）
+        for seq in ('<plus>', '<equal>', '<KP_Add>'):
+            self.window.bind(
+                seq, lambda e: self._activity_then(lambda: self.adjust_interval(1)))
+        for seq in ('<minus>', '<KP_Subtract>'):
+            self.window.bind(
+                seq, lambda e: self._activity_then(lambda: self.adjust_interval(-1)))
         self.window.bind('<Motion>', self._on_activity)
         self.window.bind('<Button-1>', self._on_activity)
         self.window.bind('<Configure>', self._on_configure)
@@ -615,6 +639,19 @@ class SlideshowWindow:
             pass
         w, h = self._display_size()
         self._loaded_size = (w, h)
+        # 预读取结果/在途任务只对当前要显示的项有意义：索引、路径或显示区
+        # 尺寸不匹配的旧缓存直接丢弃
+        cache = getattr(self, '_prefetch_cache', None)
+        if cache is not None and not (
+                cache[0] == idx and cache[1] == path
+                and (cache[2], cache[3]) == (w, h)):
+            self._prefetch_cache = None
+            cache = None
+        inflight = getattr(self, '_prefetch_inflight', None)
+        if inflight is not None and not (
+                inflight[1] == idx and inflight[2] == path
+                and (inflight[3], inflight[4]) == (w, h)):
+            inflight = None
         if is_external_media(path):
             # 无法在程序内显示：短暂提示后快速切到下一项；
             # 尚未开始的待加载项一并取消
@@ -623,7 +660,25 @@ class SlideshowWindow:
                 _("无法在程序内显示该文件，请按回车使用系统默认程序打开"))
             self._schedule_next(UNAVAILABLE_ADVANCE_MS)
             return
-        self._set_display_text(_("正在加载..."))
+        # 正常显示过程中切换下一张时保留当前图像，等新图解码完成后直接刷新；
+        # 仅当前没有正在显示的图像（首次加载/上一项为提示文字）时才显示加载提示
+        if getattr(self, '_photo', None) is None:
+            self._set_display_text(_("正在加载..."))
+        if cache is not None:
+            # 命中预读取结果：清除缓存并作为当前项结果交给主线程轮询显示，
+            # 不重新启动解码线程
+            self._prefetch_cache = None
+            self._pending_index = None
+            try:
+                self._load_queue.put((token, path, cache[4], cache[5]))
+            except Exception:
+                log_exc()
+            return
+        if inflight is not None:
+            # 下一项正是当前项且仍在预读取：等待该任务完成即可，
+            # 其 token 虽不是当前 _load_token，但轮询会按索引/路径/尺寸匹配显示
+            self._pending_index = None
+            return
         # 单飞：已有解码在后台运行时只记录最新待加载索引，等旧任务结束
         # （或看门狗超时放弃）后再启动最新一项，避免连续切图堆积线程/子进程
         if getattr(self, '_active_token', None) is not None:
@@ -664,6 +719,31 @@ class SlideshowWindow:
         w, h = self._loaded_size or self._display_size()
         self._start_load(self._load_token, path, w, h)
 
+    def _start_prefetch(self):
+        """当前图像显示并开始计时后，在后台预读取下一项要显示的内容。"""
+        if self._closed or not self.playing:
+            return
+        if getattr(self, '_active_token', None) is not None:
+            return
+        if getattr(self, '_pending_index', None) is not None:
+            return
+        nxt = self.index + 1
+        if not (0 <= nxt < self.total):
+            return
+        w, h = self._loaded_size or self._display_size()
+        path = self.paths[nxt]
+        cache = getattr(self, '_prefetch_cache', None)
+        if cache is not None:
+            if (cache[0] == nxt and cache[1] == path
+                    and (cache[2], cache[3]) == (w, h)):
+                return
+            self._prefetch_cache = None
+        if is_external_media(path):
+            return
+        token = ('prefetch', nxt, path, w, h, self._load_token)
+        self._prefetch_inflight = (token, nxt, path, w, h)
+        self._start_load(token, path, w, h)
+
     def _load_worker(self, token, path, w, h):
         try:
             img = load_slideshow_image(
@@ -700,6 +780,22 @@ class SlideshowWindow:
             return
         self._active_token = None
         self._active_started = None
+        inflight = getattr(self, '_prefetch_inflight', None)
+        waiting_for_prefetch = False
+        if inflight is not None and inflight[0] == active:
+            # 超时的是预读取任务：先结束该任务并丢弃迟到结果。若当前显示的
+            # 正是这个预读取项（用户已切到下一项并在等它解码显示），后续按
+            # 当前文件解码超时处理，不能只放弃任务让播放永久停滞在旧图
+            self._prefetch_inflight = None
+            try:
+                cur_w, cur_h = self._loaded_size or self._display_size()
+                waiting_for_prefetch = (
+                    self.index == inflight[1]
+                    and 0 <= self.index < self.total
+                    and self.paths[self.index] == inflight[2]
+                    and (inflight[3], inflight[4]) == (cur_w, cur_h))
+            except Exception:
+                waiting_for_prefetch = False
         self._mark_token_abandoned(active)
         if getattr(self, '_pending_index', None) is not None:
             # 旧任务卡住但用户已切到新文件：放弃旧任务，立即启动最新一项
@@ -708,10 +804,14 @@ class SlideshowWindow:
                 f"放弃已过期的解码任务")
             self._start_pending_if_idle()
             return
-        if active != self._load_token:
-            # 当前显示的已不是该任务对应的文件（例如外部媒体）：仅放弃旧任务
+        is_current_load = (
+            not isinstance(active, tuple) and active == self._load_token)
+        if not is_current_load and not waiting_for_prefetch:
+            # 当前显示的已不是该任务对应的文件（例如外部媒体/预读取的是下一项）：
+            # 仅放弃旧任务，当前图像继续正常显示
             return
-        # 当前文件解码卡死：让 token 失效（迟到结果被丢弃），按不可显示继续
+        # 当前文件（或当前正在等待的预读取项）解码卡死：让 token 失效
+        # （迟到结果被丢弃），按不可显示继续播放
         self._load_token += 1
         log_warning(
             f"按顺序播放解码超时（超过 {LOAD_TIMEOUT_MS // 1000} 秒），"
@@ -730,6 +830,35 @@ class SlideshowWindow:
                 if token in abandoned:
                     # 已超时放弃的任务迟到返回：静默丢弃并移出集合
                     abandoned.discard(token)
+                    continue
+                inflight = getattr(self, '_prefetch_inflight', None)
+                if inflight is not None and token == inflight[0]:
+                    # 预读取结果：先结束该单飞任务
+                    self._prefetch_inflight = None
+                    if getattr(self, '_active_token', None) == token:
+                        self._active_token = None
+                        self._active_started = None
+                    if self._closed:
+                        continue
+                    _token, pidx, ppath, pw, ph = inflight
+                    cur_w, cur_h = self._loaded_size or self._display_size()
+                    is_current = (
+                        self.index == pidx and 0 <= self.index < self.total
+                        and self.paths[self.index] == ppath
+                        and (pw, ph) == (cur_w, cur_h))
+                    if is_current:
+                        # 已切换到预读取的下一项：结果直接作为当前项显示
+                        if img is None:
+                            self._show_unavailable(path, err)
+                        else:
+                            self._show_image(img)
+                        continue
+                    if (pidx == self.index + 1 and 0 <= pidx < self.total
+                            and self.paths[pidx] == ppath
+                            and (pw, ph) == (cur_w, cur_h)):
+                        # 当前项仍在显示：缓存结果供切到下一项时立即使用
+                        self._prefetch_cache = (
+                            pidx, ppath, pw, ph, img, err)
                     continue
                 if getattr(self, '_active_token', None) == token:
                     self._active_token = None
@@ -767,8 +896,9 @@ class SlideshowWindow:
         except Exception:
             log_exc()
         # 图片真正显示后再开始计时：慢解码不会让定时器提前切走图片，
-        # 也保证每张图片的展示时长都是完整的切换间隔
+        # 也保证每张图片的展示时长都是完整的切换间隔；计时同时预读取下一项
         self._schedule_next()
+        self._start_prefetch()
 
     def _show_unavailable(self, path, err):
         if err is not None:
@@ -788,6 +918,7 @@ class SlideshowWindow:
 
     def _update_hint(self):
         text = _("←/→ 切换  空格 暂停/继续  回车 用系统程序打开  Esc 退出")
+        text = text + '\n' + _("+/- 调整显示时间: ") + self._interval_display_text()
         if not self.playing:
             text = _("已暂停") + '  |  ' + text
         try:
@@ -846,20 +977,64 @@ class SlideshowWindow:
             except Exception:
                 pass
             self._job = None
+        self._timer_kind = None
+
+    def _current_interval_ms(self):
+        try:
+            ms = int(getattr(self, '_interval_ms', SLIDESHOW_INTERVAL_MS))
+        except (TypeError, ValueError):
+            ms = SLIDESHOW_INTERVAL_MS
+        return max(SLIDESHOW_INTERVAL_MIN_MS,
+                   min(SLIDESHOW_INTERVAL_MAX_MS, ms))
+
+    def _interval_display_text(self):
+        ms = self._current_interval_ms()
+        if ms % 1000 == 0:
+            num = str(ms // 1000)
+        else:
+            num = ('{:.1f}'.format(ms / 1000.0)).rstrip('0').rstrip('.')
+        return f'{num} {_("秒")}'
+
+    def adjust_interval(self, delta_steps):
+        """按步长增加（正数）或减少（负数）每张图像的显示时间。"""
+        if self._closed:
+            return
+        try:
+            steps = int(delta_steps)
+        except (TypeError, ValueError):
+            return
+        if steps == 0:
+            return
+        cur = self._current_interval_ms()
+        new = cur + steps * SLIDESHOW_INTERVAL_STEP_MS
+        new = max(SLIDESHOW_INTERVAL_MIN_MS,
+                  min(SLIDESHOW_INTERVAL_MAX_MS, new))
+        changed = new != cur
+        self._interval_ms = new
+        self._update_hint()
+        self._show_hint()
+        if (changed and self.playing and self._job is not None
+                and getattr(self, '_timer_kind', None) == 'interval'):
+            # 当前图像正在按正常显示时间计时：按新时长重新计时
+            self._schedule_next()
 
     def _schedule_next(self, delay_ms=None):
+        kind = 'interval' if delay_ms is None else 'unavailable'
         self._cancel_timer()
         if self._closed or not self.playing:
             return
         if delay_ms is None:
-            delay_ms = SLIDESHOW_INTERVAL_MS
+            delay_ms = self._current_interval_ms()
         try:
             self._job = self.window.after(delay_ms, self._advance)
+            self._timer_kind = kind
         except Exception:
             self._job = None
+            self._timer_kind = None
 
     def _advance(self):
         self._job = None
+        self._timer_kind = None
         if self._closed or not self.playing:
             return
         nxt = self.index + 1
@@ -892,9 +1067,14 @@ class SlideshowWindow:
         else:
             self.playing = True
             if self.total > 1 and self.index >= self.total - 1:
+                # 重播前先更新提示文案，去掉「已暂停」前缀
+                self._update_hint()
                 self._show_index(0)
                 return
             self._schedule_next()
+            # 暂停期间切换/显示的当前图像此前未预读取下一项，恢复播放时补启动
+            if getattr(self, '_photo', None) is not None:
+                self._start_prefetch()
         self._update_hint()
 
     def open_current_externally(self):
@@ -942,6 +1122,8 @@ class SlideshowWindow:
         self._active_started = None
         self._pending_index = None
         self._abandoned_tokens = set()
+        self._prefetch_inflight = None
+        self._prefetch_cache = None
         self._cancel_timer()
         self._cancel_hint_timer()
         if self._resize_job is not None:

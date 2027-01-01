@@ -591,5 +591,6 @@
   "已暂停": "En pausa",
   "←/→ 切换  空格 暂停/继续  回车 用系统程序打开  Esc 退出": "←/→ Cambiar  Espacio Pausa/Reanudar  Intro Abrir con la aplicación del sistema  Esc Salir",
   "无法在程序内显示该文件，请按回车使用系统默认程序打开": "No se puede mostrar este archivo en la aplicación. Pulse Intro para abrirlo con la aplicación predeterminada del sistema",
-  "复制到剪贴板失败": "Error al copiar al portapapeles"
+  "复制到剪贴板失败": "Error al copiar al portapapeles",
+  "+/- 调整显示时间: ": "+/- Ajustar tiempo de visualización: "
 }

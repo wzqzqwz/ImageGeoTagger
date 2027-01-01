@@ -591,5 +591,6 @@
   "已暂停": "En pause",
   "←/→ 切换  空格 暂停/继续  回车 用系统程序打开  Esc 退出": "←/→ Changer  Espace Pause/Reprendre  Entrée Ouvrir avec l'application système  Échap Quitter",
   "无法在程序内显示该文件，请按回车使用系统默认程序打开": "Impossible d'afficher ce fichier dans l'application. Appuyez sur Entrée pour l'ouvrir avec l'application par défaut",
-  "复制到剪贴板失败": "Échec de la copie dans le presse-papiers"
+  "复制到剪贴板失败": "Échec de la copie dans le presse-papiers",
+  "+/- 调整显示时间: ": "+/- Ajuster la durée d'affichage : "
 }
