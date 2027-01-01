@@ -1,0 +1,23 @@
+# 统一文本换行规则：文本文件一律以 LF 检出，避免 Windows 上
+# core.autocrlf=true 把 .sh/.py 转成 CRLF（会导致 bash -n 误报语法错误、
+# shebang 脚本因行尾 \r 无法直接执行）。
+* text=auto eol=lf
+*.sh text eol=lf
+*.py text eol=lf
+*.json text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.md text eol=lf
+*.txt text eol=lf
+*.ini text eol=lf
+*.spec text eol=lf
+
+# 二进制资源不做换行转换
+*.png binary
+*.ico binary
+*.icns binary
+*.jpg binary
+*.jpeg binary
+*.zip binary
+*.gz binary
+*.pkg binary

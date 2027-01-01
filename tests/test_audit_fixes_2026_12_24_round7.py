@@ -371,7 +371,8 @@ def _make_m4a(tmp_path):
     r = subprocess.run(
         ['afconvert', '-f', 'm4af', '-d', 'aac', '-b', '16000',
          str(wav), str(m4a)],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        stdin=subprocess.DEVNULL)
     if r.returncode != 0 or not m4a.exists():
         pytest.skip('afconvert 生成 M4A 样本失败: ' + (r.stderr or '')[:100])
     return m4a

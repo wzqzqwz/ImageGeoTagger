@@ -261,7 +261,8 @@ def test_real_heic_decode_via_sips_on_macos(tmp_path):
     heic = tmp_path / 'src.heic'
     r = subprocess.run(['/usr/bin/sips', '-s', 'format', 'heic', str(png),
                         '--out', str(heic)],
-                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                       stdin=subprocess.DEVNULL)
     if r.returncode != 0 or not heic.exists():
         pytest.skip('当前系统不支持生成 HEIC 样本')
     # Pillow 无法直接解码 HEIC，确认走多级解码

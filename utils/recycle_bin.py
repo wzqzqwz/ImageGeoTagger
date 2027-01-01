@@ -166,7 +166,8 @@ def _macos_trash(file_paths):
                 ['osascript', '-e',
                  'tell application "Finder" to delete (POSIX file "' + safe_path + '")'],
                 capture_output=True, text=True, timeout=15,
-                errors='replace', encoding='utf-8'
+                errors='replace', encoding='utf-8',
+                stdin=subprocess.DEVNULL
             )
             if result.returncode == 0 and not os.path.exists(posix_path):
                 success_count += 1
@@ -198,12 +199,16 @@ def _linux_trash(file_paths):
             continue
         last_err = ''
         trashed = False
+        # 使用绝对路径传给外部命令：以 '-' 开头的相对文件名（如 -foo.jpg）
+        # 若原样传入会被 gio/trash-put 解析成命令行选项而非目标文件
+        fp_arg = os.path.abspath(fp)
         for cmd_name in tools:
-            cmd = ['gio', 'trash', fp] if cmd_name == 'gio' else ['trash-put', fp]
+            cmd = ['gio', 'trash', fp_arg] if cmd_name == 'gio' else ['trash-put', fp_arg]
             try:
                 result = subprocess.run(
                     cmd, capture_output=True, text=True, timeout=15,
-                    errors='replace', encoding='utf-8'
+                    errors='replace', encoding='utf-8',
+                    stdin=subprocess.DEVNULL
                 )
             except Exception as e:
                 last_err = str(e)

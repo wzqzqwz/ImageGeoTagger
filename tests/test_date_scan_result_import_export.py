@@ -294,7 +294,7 @@ class TestDateTabScanResultUi:
 
         assert tab.files_to_process == old
         assert len(errors) == 1
-        assert '失败' in tab.status_var.get()
+        assert dt_mod._('失败: ') in tab.status_var.get()
         assert tab._scanning is False and tab._state_probe['lock_held'] is False
 
     def test_scan_files_routes_igtscan_to_import(self, tmp_path, monkeypatch):

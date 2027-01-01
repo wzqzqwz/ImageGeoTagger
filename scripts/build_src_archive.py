@@ -43,7 +43,7 @@ _ROOT_FILES = {
 }
 
 _INCLUDE_DIRS = ('icons', 'locales', 'models', 'scripts', 'services', 'tests', 'ui', 'utils')
-_REPORT_PREFIXES = ('审核报告_', '修复报告_', '发布说明_')
+_REPORT_PREFIXES = ('审核报告_', '修复报告_', '发布说明_', '发版报告_')
 _SKIP_DIR_NAMES = {'__pycache__', 'backups', 'build', 'dist', 'exiftool'}
 _SKIP_FILE_SUFFIXES = {'.pyc', '.pyo'}
 
@@ -120,6 +120,9 @@ def build_src_archives(root=None, out_dir=None):
         os.close(fd)
         try:
             writer(tmp_path)
+            # mkstemp 固定创建 0600 临时文件，直接 replace 会让源码包权限退化为
+            # 0600（仅属主可读）；统一补齐为常规可读权限 0644
+            os.chmod(tmp_path, 0o644)
             os.replace(tmp_path, target_path)
         except Exception:
             try:

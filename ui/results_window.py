@@ -558,14 +558,19 @@ class ResultsWindow:
         if not self.app.acquire_processing():
             messagebox.showwarning(_("警告"), _("其他任务正在处理中，请等待完成"), parent=self.window)
             return
-        # 去重：同一路径被选中多次时只删除一次，避免重复删除误报失败
-        seen = set()
-        paths = []
-        for i in items:
-            p = i.path if hasattr(i, 'path') else None
-            if p is not None and p not in seen:
-                seen.add(p)
-                paths.append(p)
+        # 去重：同一路径被选中多次时只删除一次，避免重复删除误报失败。
+        # 去重也在保护 try 内完成：若迭代 items 抛异常必须释放全局互斥锁
+        try:
+            seen = set()
+            paths = []
+            for i in items:
+                p = i.path if hasattr(i, 'path') else None
+                if p is not None and p not in seen:
+                    seen.add(p)
+                    paths.append(p)
+        except Exception:
+            self.app.release_processing()
+            raise
 
         def worker():
             skipped_protected = []

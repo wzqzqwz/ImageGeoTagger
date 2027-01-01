@@ -31,7 +31,7 @@ import utils.exif_utils as eu
 import ui.native_dialog as nd
 import ui.date_tab as dt_mod
 import utils.recycle_bin as rb
-from models.media_file import FileStatus
+from models.media_file import FileStatus, status_text
 
 
 # ---------------------------------------------------------------------------
@@ -284,7 +284,8 @@ class TestPkgScriptSourceFreshness:
         pkg.write_bytes(b'OLD_PKG_SENTINEL')
 
         r = subprocess.run(['bash', str(root / 'scripts' / 'build_macos_pkg.sh')],
-                           capture_output=True, text=True, env=env)
+                           capture_output=True, text=True, env=env,
+                           stdin=subprocess.DEVNULL)
         assert r.returncode != 0
         assert ('源码' in (r.stdout + r.stderr)) or ('源文件' in (r.stdout + r.stderr))
         assert pkg.read_bytes() == b'OLD_PKG_SENTINEL'
@@ -297,7 +298,8 @@ class TestPkgScriptSourceFreshness:
             os.utime(root / rel, (base, base))
         os.utime(app_bin, (base + 1000, base + 1000))
         r = subprocess.run(['bash', str(root / 'scripts' / 'build_macos_pkg.sh')],
-                           capture_output=True, text=True, env=env)
+                           capture_output=True, text=True, env=env,
+                           stdin=subprocess.DEVNULL)
         assert r.returncode == 0, (r.stdout + r.stderr)
         pkg = root / 'dist' / 'ImageGeoTagger_v9.9.9_macOS.pkg'
         assert pkg.exists()
@@ -440,7 +442,8 @@ class TestScanImportStateAndMeta:
         monkeypatch.setattr(gt_mod.messagebox, 'showerror', lambda *a, **k: None)
         tab._import_wrapper(str(bad))
         assert tab.status_var.get() != gt_mod._('正在导入扫描结果...')
-        assert '失败' in tab.status_var.get() or '错误' in tab.status_var.get()
+        assert (gt_mod._('失败') in tab.status_var.get()
+                or gt_mod._('错误') in tab.status_var.get())
 
     def test_import_restores_meta_source_and_only_wpd(self, tmp_path):
         from services import scan_result_service as srs
@@ -549,7 +552,7 @@ class TestDateExportCsvFormulaGuard:
             rows = list(csv.reader(f))
         # status_text 自带本地化「失败: 」前缀时单元格不以公式字符开头；
         # 同时验证导出代码对 status 列也显式套用了 csv_safe 防御包装
-        assert rows[1][4] == '失败: =1+1 危险公式'
+        assert rows[1][4] == status_text(FileStatus.FAILED, '=1+1 危险公式')
         src = open(os.path.join(os.path.dirname(dt_mod.__file__), 'date_tab.py'),
                    encoding='utf-8').read()
         exp_src = src[src.index('    def export_results'):]

@@ -101,11 +101,44 @@ def _linearraw_tags(w, h, spp=3, bits=8, compression=1, extra=None):
 
 
 _PROBE_SCRIPT = textwrap.dedent("""
-    import resource, struct, sys, zlib
+    import struct, sys, zlib
     sys.path.insert(0, __ROOT__)
     from utils import image_decoders as idc
 
     def rss_mb():
+        # Windows 无 resource 模块：用 psapi.GetProcessMemoryInfo 取峰值工作集
+        # （字节）。POSIX 继续用 ru_maxrss（Darwin 字节 / 其余平台 KB）。
+        if sys.platform == 'win32':
+            import ctypes
+            from ctypes import wintypes
+
+            class _PMC(ctypes.Structure):
+                _fields_ = [
+                    ('cb', wintypes.DWORD),
+                    ('PageFaultCount', wintypes.DWORD),
+                    ('PeakWorkingSetSize', ctypes.c_size_t),
+                    ('WorkingSetSize', ctypes.c_size_t),
+                    ('QuotaPeakPagedPoolUsage', ctypes.c_size_t),
+                    ('QuotaPagedPoolUsage', ctypes.c_size_t),
+                    ('QuotaPeakNonPagedPoolUsage', ctypes.c_size_t),
+                    ('QuotaNonPagedPoolUsage', ctypes.c_size_t),
+                    ('PagefileUsage', ctypes.c_size_t),
+                    ('PeakPagefileUsage', ctypes.c_size_t),
+                ]
+
+            k32 = ctypes.windll.kernel32
+            psapi = ctypes.windll.psapi
+            k32.GetCurrentProcess.restype = wintypes.HANDLE
+            psapi.GetProcessMemoryInfo.argtypes = [
+                wintypes.HANDLE, ctypes.POINTER(_PMC), wintypes.DWORD]
+            psapi.GetProcessMemoryInfo.restype = wintypes.BOOL
+            pmc = _PMC()
+            pmc.cb = ctypes.sizeof(_PMC)
+            if psapi.GetProcessMemoryInfo(
+                    k32.GetCurrentProcess(), ctypes.byref(pmc), pmc.cb):
+                return pmc.PeakWorkingSetSize / (1024.0 * 1024.0)
+            return -1.0
+        import resource
         v = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
         return v / (1024 * 1024) if sys.platform == 'darwin' else v / 1024.0
 
@@ -198,7 +231,7 @@ def _run_probe(case):
     script = _PROBE_SCRIPT.replace('__ROOT__', repr(ROOT))
     r = subprocess.run([sys.executable, '-c', script, case],
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                       text=True, timeout=60)
+                       text=True, timeout=60, stdin=subprocess.DEVNULL)
     assert r.returncode == 0, r.stderr
     lines = dict(line.split(' ', 1) for line in r.stdout.strip().splitlines())
     return lines

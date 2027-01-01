@@ -36,8 +36,14 @@ import pytest
 
 
 def _fd_count():
-    d = '/proc/self/fd' if os.path.isdir('/proc/self/fd') else '/dev/fd'
-    return len(os.listdir(d))
+    """当前进程打开的 fd 数；平台无 /proc/self/fd 与 /dev/fd（如 Windows）时返回 None。"""
+    for d in ('/proc/self/fd', '/dev/fd'):
+        if os.path.isdir(d):
+            try:
+                return len(os.listdir(d))
+            except OSError:
+                return None
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -64,7 +70,10 @@ class TestExifToolPoolLeak:
             del worker, pool
         assert atexit._ncallbacks() - base_atexit == 0
         # 每轮已关闭 2 个 worker × 3 条管道：修复前 3 轮会 +18 fd
-        assert _fd_count() - base_fd <= 2
+        # Windows 无 /proc/self/fd 与 /dev/fd（_fd_count 返回 None），只校验 atexit
+        after_fd = _fd_count()
+        if base_fd is not None and after_fd is not None:
+            assert after_fd - base_fd <= 2
 
     def test_closed_stream_converted_to_pool_error(self):
         """管道被关闭（看门狗超时）时 I/O 错误应转为执行层故障，便于重启/回退"""

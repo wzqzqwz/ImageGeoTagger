@@ -276,7 +276,8 @@ def open_file_with_system(file_path):
             raise Exception(_("无法打开文件") + f": {e}")
     elif system == "Darwin":
         try:
-            r = subprocess.run(["open", abs_path], check=False, timeout=5)
+            r = subprocess.run(["open", abs_path], stdin=subprocess.DEVNULL,
+                               check=False, timeout=5)
         except subprocess.TimeoutExpired:
             raise Exception(_("打开文件超时"))
         # open 失败（无关联程序/文件不存在等）返回非 0：不检查会静默无反应
@@ -285,7 +286,8 @@ def open_file_with_system(file_path):
             raise Exception(_("无法打开文件") + f": open ({rc})")
     else:
         try:
-            r = subprocess.run(["xdg-open", abs_path], check=False, timeout=5)
+            r = subprocess.run(["xdg-open", abs_path], stdin=subprocess.DEVNULL,
+                               check=False, timeout=5)
         except subprocess.TimeoutExpired:
             raise Exception(_("打开文件超时"))
         except FileNotFoundError:
@@ -320,9 +322,11 @@ def show_file_in_explorer(file_path):
             # 若合并成单个参数（'/select,' + 路径），explorer 会把含空格路径
             # 截断（只取到空格前一段），定位失败并回退到默认位置（文档）。
             # explorer 成功时退出码也可能为 1，不检查退出码。
-            subprocess.run(['explorer', '/select,', abs_path], check=False, timeout=5)
+            subprocess.run(['explorer', '/select,', abs_path],
+                           stdin=subprocess.DEVNULL, check=False, timeout=5)
         elif system == "Darwin":
-            r = subprocess.run(['open', '-R', abs_path], check=False, timeout=5)
+            r = subprocess.run(['open', '-R', abs_path],
+                               stdin=subprocess.DEVNULL, check=False, timeout=5)
             rc = _run_returncode(r)
             if rc != 0:
                 log_warning(
@@ -332,7 +336,8 @@ def show_file_in_explorer(file_path):
         else:
             directory = os.path.dirname(abs_path)
             try:
-                r = subprocess.run(['xdg-open', directory], check=False, timeout=5)
+                r = subprocess.run(['xdg-open', directory],
+                                   stdin=subprocess.DEVNULL, check=False, timeout=5)
             except FileNotFoundError:
                 log_warning("未找到文件管理器命令，无法显示文件位置: xdg-open")
                 return 'unavailable'

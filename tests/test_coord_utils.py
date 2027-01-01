@@ -265,7 +265,8 @@ class TestMapLabel:
 
     def test_falls_back_to_generic_label(self):
         from ui.geo_tab import _location_map_label
-        assert _location_map_label({}) == '图像拍摄位置'
+        from utils.i18n import _
+        assert _location_map_label({}) == _('图像拍摄位置')
         assert _location_map_label({'source_file': 'track.gpx'}) == 'track.gpx'
         assert _location_map_label({'filename': 'a.jpg', 'path': '/x/b.jpg'}) == 'a.jpg'
 

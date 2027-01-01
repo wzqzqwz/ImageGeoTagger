@@ -62,7 +62,8 @@ def _detect_system_lang():
             import re
             out = subprocess.run(
                 ['defaults', 'read', '-g', 'AppleLanguages'],
-                capture_output=True, text=True, timeout=3, errors='replace')
+                capture_output=True, text=True, timeout=3, errors='replace',
+                stdin=subprocess.DEVNULL)
             if out.returncode == 0:
                 m = re.search(r'"([^"]+)"', out.stdout)
                 if m:

@@ -203,11 +203,20 @@ class TestR40_2ExiftoolUtf8:
         monkeypatch.setattr(eu, '_get_pool', lambda tool_path: None)
         sidecar = tmp_path / 'a.NEF.xmp'
         calls = []
+        full_args = []
 
         def fake_run(cmd, **kwargs):
             calls.append((list(cmd), kwargs))
-            out_idx = cmd.index('-o') + 1
-            with open(cmd[out_idx], 'wb') as fh:
+            # Windows 独立进程把参数写入临时 UTF-8 -@ 参数文件（调用结束即删），
+            # 这里在调用当下解析出完整参数列表，保证断言与平台无关。
+            argv = list(cmd)
+            args = argv
+            if '-@' in argv:
+                with open(argv[argv.index('-@') + 1], encoding='utf-8') as fh:
+                    args = argv + fh.read().splitlines()
+            full_args.append(args)
+            out_idx = args.index('-o') + 1
+            with open(args[out_idx], 'wb') as fh:
                 fh.write(b'<x:xmpmeta/>')
             if len(calls) == 1:
                 return types.SimpleNamespace(
@@ -221,7 +230,7 @@ class TestR40_2ExiftoolUtf8:
         assert len(calls) == 2
         assert calls[0][1]['encoding'] == 'utf-8'
         assert calls[1][1]['encoding'] == 'utf-8'
-        assert '-charset' in calls[1][0]
+        assert '-charset' in full_args[1]
 
 
 # ---------------------------------------------------------------------------

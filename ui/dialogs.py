@@ -1198,9 +1198,15 @@ class EditCoordinatesDialog:
                 return
             self.app.post_to_ui(on_success)
 
-        t = threading.Thread(target=_worker, daemon=True)
-        self.app.register_thread(t)
-        t.start()
+        try:
+            t = threading.Thread(target=_worker, daemon=True)
+            self.app.register_thread(t)
+            t.start()
+        except Exception:
+            # 线程启动失败时 worker 未运行，on_success/_show_apply_error 均不会
+            # 执行，必须在这里释放全局互斥锁后向上抛出由调用方记录
+            self._release_if_acquired()
+            raise
 
     def _dialog_alive(self):
         """对话框仍存在则返回 True（写盘期间用户可能已按 Esc/关闭）"""
@@ -1227,16 +1233,18 @@ class EditCoordinatesDialog:
             messagebox.showwarning(_("警告"), _("其他任务正在处理中，请等待完成"), parent=self.window)
             return
         self._processing_acquired = True
-        if has_pending_restore(self.file_info.path):
-            # 该文件上次写入失败、原文件待延迟恢复：稍后的自动重试会用旧备份
-            # 覆盖原路径，此时的手动修改会被无提示覆盖
-            messagebox.showwarning(
-                _("警告"),
-                _("该文件上次写入失败，原文件尚待自动恢复，请等待恢复完成后再操作"),
-                parent=self.window)
-            self._release_if_acquired()
-            return
         try:
+            # 延迟恢复检查与提示弹窗同样放进 try：窗口销毁期 showwarning 抛
+            # TclError 时由下方 except Exception 统一释放全局互斥锁
+            if has_pending_restore(self.file_info.path):
+                # 该文件上次写入失败、原文件待延迟恢复：稍后的自动重试会用旧备份
+                # 覆盖原路径，此时的手动修改会被无提示覆盖
+                messagebox.showwarning(
+                    _("警告"),
+                    _("该文件上次写入失败，原文件尚待自动恢复，请等待恢复完成后再操作"),
+                    parent=self.window)
+                self._release_if_acquired()
+                return
             new_lat = self.lat_var.get().strip()
             new_lon = self.lon_var.get().strip()
             new_alt = self.alt_var.get().strip()
@@ -1607,13 +1615,19 @@ class EditCoordinatesDialog:
                 return
             self._processing_acquired = True
             # 复核：确认框等待/获取互斥锁期间文件可能进入延迟恢复保护，
-            # 此时清空写入会被稍后的旧备份恢复覆盖（与 _save 加锁后检查一致）
-            if has_pending_restore(self.file_info.path):
+            # 此时清空写入会被稍后的旧备份恢复覆盖（与 _save 加锁后检查一致）。
+            # 检查/弹窗本身若抛异常也须保证释放刚获取的全局互斥锁。
+            try:
+                if has_pending_restore(self.file_info.path):
+                    self._release_if_acquired()
+                    messagebox.showwarning(
+                        _("警告"),
+                        _("该文件上次写入失败，原文件尚待自动恢复，请等待恢复完成后再操作"),
+                        parent=self.window)
+                    return
+            except Exception:
+                log_exc()
                 self._release_if_acquired()
-                messagebox.showwarning(
-                    _("警告"),
-                    _("该文件上次写入失败，原文件尚待自动恢复，请等待恢复完成后再操作"),
-                    parent=self.window)
                 return
 
             def _finish_clear():
@@ -1669,7 +1683,11 @@ class EditCoordinatesDialog:
                         + os.path.basename(str(self.file_info.path)))
                 remove_gps_info(self.file_info.path)
 
-            self._async_apply_to_file(_clear_job, _finish_clear)
+            try:
+                self._async_apply_to_file(_clear_job, _finish_clear)
+            except Exception:
+                # _async_apply_to_file 启动失败时已释放锁，这里仅记录避免冒泡
+                log_exc()
 
     def _map_selector(self):
         _open_map_selector_async(self.app, self._open_selected_map)
@@ -1837,9 +1855,15 @@ class EditShootingDateDialog:
                 return
             self.app.post_to_ui(on_success)
 
-        t = threading.Thread(target=_worker, daemon=True)
-        self.app.register_thread(t)
-        t.start()
+        try:
+            t = threading.Thread(target=_worker, daemon=True)
+            self.app.register_thread(t)
+            t.start()
+        except Exception:
+            # 线程启动失败时 worker 未运行，on_success/_show_apply_error 均不会
+            # 执行，必须在这里释放全局互斥锁后向上抛出由调用方记录
+            self._release_if_acquired()
+            raise
 
     def _dialog_alive(self):
         """对话框仍存在则返回 True（写盘期间用户可能已按 Esc/关闭）"""
@@ -1871,14 +1895,14 @@ class EditShootingDateDialog:
             messagebox.showwarning(_("警告"), _("其他任务正在处理中，请等待完成"), parent=self.window)
             return
         self._processing_acquired = True
-        if has_pending_restore(self.file_path):
-            messagebox.showwarning(
-                _("警告"),
-                _("该文件上次写入失败，原文件尚待自动恢复，请等待恢复完成后再操作"),
-                parent=self.window)
-            self._release_if_acquired()
-            return
         try:
+            if has_pending_restore(self.file_path):
+                messagebox.showwarning(
+                    _("警告"),
+                    _("该文件上次写入失败，原文件尚待自动恢复，请等待恢复完成后再操作"),
+                    parent=self.window)
+                self._release_if_acquired()
+                return
             date_str = self.date_entry.get().strip()
             time_str = self.time_entry.get().strip()
 

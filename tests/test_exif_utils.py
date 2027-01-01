@@ -450,7 +450,8 @@ class TestRawSidecarIntegration:
         et = eu.get_exiftool_cached()[1]
         subprocess.run([et, '-overwrite_original', '-P',
                         '-XMP:Rating=4', '-XMP:Subject=keepme', side],
-                       check=True, capture_output=True)
+                       check=True, capture_output=True,
+                       stdin=subprocess.DEVNULL)
 
         eu.remove_gps_info(str(raw))
         assert os.path.isfile(side)

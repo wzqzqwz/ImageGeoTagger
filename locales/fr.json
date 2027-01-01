@@ -611,5 +611,8 @@
   "此文件是「{0}」的扫描结果，请在「{0}」标签页导入": "Ce fichier est un résultat d'analyse de « {0} ». Veuillez l'importer dans l'onglet « {0} ».",
   "当前正在导入扫描结果（仅读取文件，不会修改文件）。\n确定要退出吗？": "Importation des résultats d'analyse en cours (lecture seule, aucun fichier modifié).\nVoulez-vous quitter ?",
   "没有读取权限": "pas d’autorisation de lecture",
-  "读取失败（详情见日志）": "Échec de la lecture (voir le journal pour plus de détails)"
+  "读取失败（详情见日志）": "Échec de la lecture (voir le journal pour plus de détails)",
+  "参数不适合常驻进程按行传输，已回退独立进程模式": "Paramètre inadapté au transfert ligne par ligne du processus persistant ; retour au processus indépendant",
+  "导入时已按新目录重定位 {0} 条文件路径，目标目录: ": "Chemins de {0} fichiers redirigés vers le nouveau dossier lors de l'importation, dossier cible : ",
+  "注意：原扫描文件夹不存在，仍有 {0} 条记录沿用原路径，写入前请确认目录是否正确": "Attention : le dossier d'analyse d'origine n'existe plus ; {0} enregistrements utilisent encore leur ancien chemin. Vérifiez le dossier avant d'écrire"
 }

@@ -113,7 +113,8 @@ def test_ffmpeg_filter_real_binary_preserves_small_size(tmp_path):
         [real, '-nostdin', '-v', 'error', '-i', str(src), '-frames:v', '1',
          '-vf', f"scale='min(iw,{1280})':'min(ih,{960})':force_original_aspect_ratio=decrease",
          '-f', 'image2pipe', '-vcodec', 'png', '-'],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20,
+        stdin=subprocess.DEVNULL)
     assert r.returncode == 0
     with Image.open(io.BytesIO(r.stdout)) as im:
         assert im.size == (64, 48)

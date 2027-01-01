@@ -55,7 +55,8 @@ def _apply_macos_system_dialog_language():
             ['defaults', 'write', _MACOS_BUNDLE_ID,
              'AppleLanguages', '-array', apple_lang],
             check=False, timeout=5,
-            capture_output=True, text=True, errors='replace')
+            capture_output=True, text=True, errors='replace',
+            stdin=subprocess.DEVNULL)
         if result.returncode != 0:
             # 写入失败（如 bundle id 不匹配）时系统对话框仍会按系统语言显示，
             # 记录日志便于排查，但不阻断启动
@@ -247,7 +248,8 @@ def _ensure_macos_localized_source_bundle():
                 plistlib.dump(tmp_info, f)
             sign = subprocess.run(
                 ['codesign', '--force', '--deep', '--sign', '-', tmp_app],
-                capture_output=True, text=True, timeout=30)
+                capture_output=True, text=True, timeout=30,
+                errors='replace', stdin=subprocess.DEVNULL)
             if sign.returncode != 0:
                 shutil.rmtree(tmp_app, ignore_errors=True)
                 return

@@ -211,6 +211,7 @@ def _decode_via_exiftool_preview(path, max_width, max_height):
             r = subprocess.run(
                 exiftool_command(tool, ['-b', f'-{tag}', preview_path_arg]),
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                stdin=subprocess.DEVNULL,
                 timeout=_stage_timeout(_EXIFTOOL_PREVIEW_TIMEOUT), startupinfo=si)
         except subprocess.TimeoutExpired:
             raise
@@ -248,8 +249,9 @@ def _decode_via_sips(path, max_width, max_height):
     with tempfile.TemporaryDirectory(prefix='igt-slideshow-') as tmpdir:
         out = os.path.join(tmpdir, 'preview.jpg')
         r = subprocess.run(
-            [sips, '-s', 'format', 'jpeg', path, '--out', out],
+            [sips, '-s', 'format', 'jpeg', os.path.abspath(path), '--out', out],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            stdin=subprocess.DEVNULL,
             timeout=_stage_timeout(_EXTERNAL_DECODE_TIMEOUT),
             startupinfo=get_startupinfo())
         if not os.path.isfile(out):
@@ -308,10 +310,11 @@ def _decode_via_imagemagick(path, max_width, max_height):
     if not tool:
         raise RuntimeError('未找到 ImageMagick')
     r = subprocess.run(
-        [tool, f'{path}[0]', '-auto-orient', '-resize',
+        [tool, f'{os.path.abspath(path)}[0]', '-auto-orient', '-resize',
          f'{max(int(max_width), 1)}x{max(int(max_height), 1)}>',
          '-quality', '92', 'jpg:-'],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        stdin=subprocess.DEVNULL,
         timeout=_stage_timeout(_EXTERNAL_DECODE_TIMEOUT),
         startupinfo=get_startupinfo())
     data = getattr(r, 'stdout', b'') or b''
@@ -333,6 +336,7 @@ def _decode_via_ffmpeg(path, max_width, max_height):
          '-vf', f"scale='min(iw,{w})':'min(ih,{h})':force_original_aspect_ratio=decrease",
          '-f', 'image2pipe', '-vcodec', 'png', '-'],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        stdin=subprocess.DEVNULL,
         timeout=_stage_timeout(_EXTERNAL_DECODE_TIMEOUT),
         startupinfo=get_startupinfo())
     data = getattr(r, 'stdout', b'') or b''

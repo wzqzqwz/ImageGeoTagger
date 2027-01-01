@@ -44,6 +44,7 @@ from services.export_service import csv_safe
 from services.scan_result_service import (
     export_date_scan_result, load_date_scan_result,
     detect_scan_result_kind, SCAN_KIND_GEO,
+    relocate_scan_result_paths, format_relocation_notice,
 )
 from models.media_file import FileStatus, status_text, status_sort_key
 try:
@@ -1746,10 +1747,13 @@ class DateTab:
             if getattr(self.app, '_closing', False):
                 return
             records, meta = load_date_scan_result(filepath)
+            source_folder = meta.get('source_folder') or ''
+            resolved_paths, loc_info = relocate_scan_result_paths(
+                [r['path'] for r in records], source_folder, filepath)
             parent_dirs = set()
             rows = []
-            for rec in records:
-                path = rec['path']
+            for rec_idx, rec in enumerate(records):
+                path = resolved_paths[rec_idx]
                 filename = rec['filename']
                 original_date = rec['original_date']
                 new_date = rec['new_date']
@@ -1834,7 +1838,8 @@ class DateTab:
                         lambda d=done_idx, n=total_dirs:
                         self._update_import_progress(d, n))
 
-            source_folder = meta.get('source_folder') or ''
+            effective_source = (loc_info.get('new_root')
+                                if loc_info.get('rebased_count') else source_folder)
             total = len(rows)
             status_msg = (
                 _("导入完成: ") + str(total) + _(" 个文件"))
@@ -1843,11 +1848,12 @@ class DateTab:
             if source_folder:
                 summary += _("原扫描文件夹") + ": " + source_folder + "\n"
             summary += _("导入完成: ") + str(total) + _(" 个文件") + "\n\n"
+            summary += format_relocation_notice(loc_info)
 
             if getattr(self.app, '_closing', False):
                 return
             self.app.post_to_ui(
-                lambda r=rows, de=dir_entries, sf=source_folder, sm=status_msg, s=summary:
+                lambda r=rows, de=dir_entries, sf=effective_source, sm=status_msg, s=summary:
                 self._apply_import_results(r, de, sf, sm, s))
         except Exception as e:
             log_exc()

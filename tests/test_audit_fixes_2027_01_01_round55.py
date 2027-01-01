@@ -44,6 +44,19 @@ def test_get_bundled_perl_ignores_non_executable_and_missing(
     from utils import exif_utils as eu
     monkeypatch.setattr(eu.platform, 'system', lambda: 'Darwin')
     tool, perl = _make_layout(tmp_path, perl_exec=False)
+    # Windows 没有 POSIX 可执行位语义：os.chmod(0o644) 不改变任何东西，
+    # os.access(path, os.X_OK) 对存在的文件恒为 True。这里显式模拟 POSIX
+    # 语义（仅该 perl 不可执行），使用例在 Windows CI 上同样有效。
+    real_access = os.access
+    perl_key = os.path.normcase(os.path.abspath(perl))
+
+    def fake_access(path, mode, *args, **kwargs):
+        if mode == os.X_OK and \
+                os.path.normcase(os.path.abspath(os.fspath(path))) == perl_key:
+            return False
+        return real_access(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(eu.os, 'access', fake_access)
     assert eu.get_bundled_perl(tool) is None
     os.remove(perl)
     assert eu.get_bundled_perl(tool) is None
@@ -98,14 +111,29 @@ def test_execute_exiftool_independent_uses_bundled_perl(tmp_path, monkeypatch):
     monkeypatch.setattr(eu.platform, 'system', lambda: 'Darwin')
     tool, perl = _make_layout(tmp_path, perl_exec=True)
     monkeypatch.setattr(eu, '_get_pool', lambda tool_path: None)
-    calls = _capture_run(monkeypatch, eu)
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        # Windows 下参数经 UTF-8 临时 -@ 参数文件传递（在 finally 中删除），
+        # 因此在调用当下把参数文件内容读出，与 argv 合并后再断言。
+        argv = list(cmd)
+        argfile = []
+        if '-@' in argv:
+            with open(argv[argv.index('-@') + 1], encoding='utf-8') as fh:
+                argfile = fh.read().splitlines()
+        calls.append((argv, argfile, kwargs))
+        return types.SimpleNamespace(returncode=0, stdout='', stderr='')
+
+    monkeypatch.setattr(eu.subprocess, 'run', fake_run)
     target = tmp_path / 'a.jpg'
     target.write_bytes(b'x')
     eu._execute_exiftool(tool, ['-XMP:Title=x'], str(target))
     assert calls
-    assert calls[0][0][0] == perl
-    assert calls[0][0][1] == tool
-    assert '-overwrite_original' in calls[0][0]
+    argv, argfile, _kwargs = calls[0]
+    assert argv[0] == perl
+    assert argv[1] == tool
+    all_args = argv + argfile
+    assert '-overwrite_original' in all_args
 
 
 def test_stay_open_worker_uses_bundled_perl(tmp_path, monkeypatch):
@@ -141,8 +169,12 @@ def test_stay_open_worker_uses_bundled_perl(tmp_path, monkeypatch):
     w._stderr_lock = __import__('threading').Lock()
     w._stderr_trimmed = 0
     w._start()
-    assert captured and captured[0] == [
-        perl, tool, '-stay_open', 'True', '-@', '-']
+    expected = [perl, tool]
+    if os.name == 'nt':
+        # Windows 常驻池在 -@ 之前追加文件名编码声明（见 round67 覆盖）
+        expected += ['-charset', 'filename=utf8']
+    expected += ['-stay_open', 'True', '-@', '-']
+    assert captured and captured[0] == expected
     w._stderr_thread.join(timeout=2)
 
 
@@ -176,11 +208,13 @@ def test_bundled_perl_runtime_works_with_clean_env():
         [perl, '-e',
          'use strict; use warnings; use Encode; use Fcntl; use POSIX; '
          'use Time::Local; print "core-ok"'],
-        capture_output=True, text=True, timeout=30, env={})
+        capture_output=True, text=True, timeout=30, env={},
+        stdin=subprocess.DEVNULL)
     assert r.returncode == 0, r.stderr
     assert r.stdout == 'core-ok'
     r2 = subprocess.run(
         [perl, tool, '-ver'],
-        capture_output=True, text=True, timeout=60, env={})
+        capture_output=True, text=True, timeout=60, env={},
+        stdin=subprocess.DEVNULL)
     assert r2.returncode == 0, r2.stderr
     assert r2.stdout.strip().startswith('13.')

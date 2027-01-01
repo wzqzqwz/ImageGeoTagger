@@ -611,5 +611,8 @@
   "此文件是「{0}」的扫描结果，请在「{0}」标签页导入": "This file is a scan result for \"{0}\". Please import it in the \"{0}\" tab.",
   "当前正在导入扫描结果（仅读取文件，不会修改文件）。\n确定要退出吗？": "Currently importing scan results (read-only; no files are modified).\nDo you want to quit?",
   "没有读取权限": "no read permission",
-  "读取失败（详情见日志）": "Read failed (see log for details)"
+  "读取失败（详情见日志）": "Read failed (see log for details)",
+  "参数不适合常驻进程按行传输，已回退独立进程模式": "Argument cannot be sent over the persistent process line protocol; falling back to a standalone process",
+  "导入时已按新目录重定位 {0} 条文件路径，目标目录: ": "Relocated {0} file paths to the new directory during import, target folder: ",
+  "注意：原扫描文件夹不存在，仍有 {0} 条记录沿用原路径，写入前请确认目录是否正确": "Note: The original scan folder no longer exists; {0} records still use their old paths. Verify the folder before writing"
 }

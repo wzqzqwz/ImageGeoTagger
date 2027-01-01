@@ -16,6 +16,7 @@ from services.geo_processor import process_location_info
 from services.scan_result_service import (
     export_scan_result, load_scan_result,
     detect_scan_result_kind, SCAN_KIND_DATE,
+    relocate_scan_result_paths, format_relocation_notice,
 )
 from services.export_service import (
     export_to_txt, export_to_csv, export_to_json, export_to_gpx,
@@ -391,47 +392,55 @@ class GeoTab:
             self.status_var.set(_("就绪：请选择文件夹"))
 
     def update_ui_state(self, processing, thread=None):
-        state = "disabled" if processing else "normal"
-        stoppable = bool(processing and getattr(self, '_geo_process_active', False))
-        self.extract_btn.config(state=state)
-        if stoppable:
-            self.process_btn.config(text=_("停止"), state="normal",
-                                    command=self.stop_processing)
-        else:
-            self.process_btn.config(text=_("处理位置信息"), state=state,
-                                    command=self.start_process_thread)
-        self._btn_show.config(state=state)
-        self._btn_export.config(state=state)
-        # 处理期间禁用 RAW 写入方式下拉框：切换会让同一批次混用
-        # sidecar/直接写入两种策略，导致部分 RAW 写入方式与预期不符
-        self._raw_write_combo.config(state="disabled" if processing else "readonly")
-        if processing:
-            return
-        self._geo_process_active = False
-        self._importing = False
+        # 先复位内部标志并在锁内清理「自己」的全局互斥状态，再操作控件：
+        # 旧实现先做 6 处控件 .config() 才清 is_processing，任一控件在重建/
+        # 销毁期抛 TclError 被 _drain_ui_queue 吞掉后，锁与 current_thread
+        # 永不清理，后续所有任务都会被「其他任务正在处理中」永久拒绝。
         # 只清除"自己"的线程状态，避免旧线程的结束回调误清新线程状态。
         # 迟到回调（thread 非 None 且不等于当前线程）一律不清理：
         # 此时锁可能属于日期页/编辑对话框任务（它们不注册 current_thread），
         # 误清 is_processing 会让两个任务并发写同一批文件导致损坏。
         cleared = False
-        with self.app.lock:
-            if thread is None:
-                if self.app.current_thread is None:
+        if not processing:
+            self._geo_process_active = False
+            self._importing = False
+            with self.app.lock:
+                if thread is None:
+                    if self.app.current_thread is None:
+                        self.app.is_processing = False
+                        cleared = True
+                elif self.app.current_thread is thread:
+                    self.app.current_thread = None
                     self.app.is_processing = False
                     cleared = True
-            elif self.app.current_thread is thread:
-                self.app.current_thread = None
-                self.app.is_processing = False
-                cleared = True
-        if not cleared:
+
+        state = "disabled" if processing else "normal"
+        stoppable = bool(processing and getattr(self, '_geo_process_active', False))
+        if not processing and not cleared:
             # 锁仍被其它任务持有（本回调未清理任何状态）：
             # 按钮保持禁用，避免 UI 显示可用而实际被互斥拒绝
-            self._geo_process_active = False
-            self.extract_btn.config(state="disabled")
-            self.process_btn.config(text=_("处理位置信息"), state="disabled",
-                                    command=self.start_process_thread)
-            self._btn_show.config(state="disabled")
-            self._btn_export.config(state="disabled")
+            state = "disabled"
+
+        # 每个控件独立 try/except：任一控件已销毁抛 TclError 也不影响
+        # 其余按钮恢复正常状态（锁已在上方安全处理完毕）
+        def _cfg(widget, **kw):
+            try:
+                widget.config(**kw)
+            except Exception:
+                log_exc()
+
+        _cfg(self.extract_btn, state=state)
+        if stoppable:
+            _cfg(self.process_btn, text=_("停止"), state="normal",
+                 command=self.stop_processing)
+        else:
+            _cfg(self.process_btn, text=_("处理位置信息"), state=state,
+                 command=self.start_process_thread)
+        _cfg(self._btn_show, state=state)
+        _cfg(self._btn_export, state=state)
+        # 处理期间禁用 RAW 写入方式下拉框：切换会让同一批次混用
+        # sidecar/直接写入两种策略，导致部分 RAW 写入方式与预期不符
+        _cfg(self._raw_write_combo, state="disabled" if processing else "readonly")
 
     def is_thread_running(self):
         with self.app.lock:
@@ -642,6 +651,14 @@ class GeoTab:
     def _import_wrapper(self, filepath):
         try:
             a_list, b_list, gps_data, meta = load_scan_result(filepath)
+            orig_source = meta.get('source_folder') or ''
+            combined = a_list + b_list
+            new_paths, loc_info = relocate_scan_result_paths(
+                [info.path for info in combined], orig_source, filepath)
+            for info, np in zip(combined, new_paths):
+                info.path = np
+            effective_source = (loc_info.get('new_root')
+                                if loc_info.get('rebased_count') else orig_source)
             with self.app.lock:
                 self.app.a.clear()
                 self.app.a.extend(a_list)
@@ -652,7 +669,9 @@ class GeoTab:
                 self.app.initial_a_count = len(a_list)
                 self.app.initial_b_count = len(b_list)
                 self.app.processed_count = len(a_list) + len(b_list)
-            self._scan_source_folder = meta.get('source_folder') or ''
+            self._scan_source_folder = effective_source
+            if effective_source:
+                self._last_scan_folder = effective_source
             wpd_meta = meta.get('only_process_with_date')
             if wpd_meta is not None:
                 # 导入时同步恢复导出时的「只处理有原始日期的文件」选项，
@@ -665,7 +684,7 @@ class GeoTab:
                         lambda v=wpd_val, var=cb_var: var.set(v))
             total = len(a_list) + len(b_list)
             summary = self._build_import_summary(
-                filepath, a_list, b_list, gps_data, meta)
+                filepath, a_list, b_list, gps_data, meta, loc_info=loc_info)
             self.root_after(lambda: self.progress_var.set(100))
             self.root_after(lambda: self.status_var.set(
                 _("导入完成: ") + str(total) + _(" 个文件")))
@@ -686,11 +705,13 @@ class GeoTab:
             self.root_after(
                 lambda t=threading.current_thread(): self.update_ui_state(False, t))
 
-    def _build_import_summary(self, filepath, a_list, b_list, gps_data, meta):
+    def _build_import_summary(self, filepath, a_list, b_list, gps_data, meta,
+                              loc_info=None):
         summary = _("===== 扫描结果导入摘要 =====") + "\n"
         summary += _("来源文件") + ": " + os.path.basename(filepath) + "\n"
         if meta.get('source_folder'):
             summary += _("原扫描文件夹") + ": " + meta['source_folder'] + "\n"
+        summary += format_relocation_notice(loc_info)
         summary += _("处理的图像总数: ") + str(len(a_list) + len(b_list)) + "\n"
         summary += _("有位置信息的图像: ") + str(len(a_list)) + "\n"
         summary += _("没有位置信息的图像: ") + str(len(b_list)) + "\n"

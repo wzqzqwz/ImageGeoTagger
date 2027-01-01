@@ -694,6 +694,15 @@ class _StayOpenWorker:
                 if any(ch in a for ch in ('\n', '\r')):
                     raise _PoolExecutionError(
                         _("参数包含换行符，已回退独立进程模式"))
+                # ExifTool ReadStayOpen 对 stdin（-@ -）每行同样调用
+                # FilterArgfileLine：'#' 开头视为注释丢弃、剥除前导空白、
+                # 空行直接丢弃（会让后续参数位置前移错位）。这类参数若在池内
+                # 传输会被静默改写（例如 ' normal.jpg' 被写成 'normal.jpg'），
+                # 必须在进入读写循环前抛 _PoolExecutionError 回退独立进程 argv。
+                # 此处不标记 worker.dead：进程本身完好，直接交调用方回退即可。
+                if a == '' or a.startswith('#') or a[0].isspace():
+                    raise _PoolExecutionError(
+                        _("参数不适合常驻进程按行传输，已回退独立进程模式"))
                 try:
                     a.encode(enc)
                 except UnicodeEncodeError:
@@ -1545,17 +1554,21 @@ def exiftool_command(exiftool_path, args=None):
 
 
 def _exiftool_path_arg(path):
-    """把传给 ExifTool 的文件路径转为不会以 ``-`` 开头的安全参数。
+    """把传给 ExifTool 的文件路径转为不会被选项/argfile 解析误读的安全参数。
 
     ExifTool 会把以 ``-`` 开头的命令行参数当作标签名/选项解析（例如路径栏输入
-    相对目录 ``-backup`` 产生的 ``-backup/a.png``，或外部 .igtscan 里的 ``-foo``）。
-    仅在路径以 ``-`` 开头时转为绝对路径（以 ``/`` 或盘符开头），普通相对/绝对路径
-    原样保留以兼容既有参数形式；不使用裸 ``--``（实测在 stay_open 协议下会卡死超时）。
+    相对目录 ``-backup`` 产生的 ``-backup/a.png``，或外部 .igtscan 里的 ``-foo``）；
+    而 ``-stay_open`` 的 stdin 行过滤（``FilterArgfileLine``）会把 ``#`` 开头的行
+    当注释丢弃、并剥除前导空白，使 ``'#foo'`` / ``' foo'`` 指向错误或同名文件。
+    这三类非空路径统一转为绝对路径（以 ``/`` 或盘符开头，避开上述特殊行首），
+    普通相对/绝对路径原样保留以兼容既有参数形式；不使用裸 ``--``（实测在
+    stay_open 协议下会卡死超时）。空串保持原样，由池入口回退独立进程处理，
+    避免 ``abspath('')`` 把空路径变成当前工作目录导致误扫整个目录。
     """
     s = os.fspath(path)
     if isinstance(s, bytes):
         s = os.fsdecode(s)
-    if s.startswith('-'):
+    if s and (s.startswith(('-', '#')) or s[0].isspace()):
         return os.path.abspath(s)
     return s
 

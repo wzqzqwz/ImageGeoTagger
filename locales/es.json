@@ -611,5 +611,8 @@
   "此文件是「{0}」的扫描结果，请在「{0}」标签页导入": "Este archivo es un resultado de escaneo de «{0}». Impórtelo en la pestaña «{0}».",
   "当前正在导入扫描结果（仅读取文件，不会修改文件）。\n确定要退出吗？": "Importando resultados de escaneo (solo lectura, no se modifican archivos).\n¿Desea salir?",
   "没有读取权限": "sin permiso de lectura",
-  "读取失败（详情见日志）": "Error de lectura (consulte el registro para más detalles)"
+  "读取失败（详情见日志）": "Error de lectura (consulte el registro para más detalles)",
+  "参数不适合常驻进程按行传输，已回退独立进程模式": "El argumento no es adecuado para la transmisión por líneas del proceso persistente; se vuelve al proceso independiente",
+  "导入时已按新目录重定位 {0} 条文件路径，目标目录: ": "Se reubicaron {0} rutas de archivos a la nueva carpeta durante la importación, carpeta de destino: ",
+  "注意：原扫描文件夹不存在，仍有 {0} 条记录沿用原路径，写入前请确认目录是否正确": "Aviso: la carpeta de escaneo original ya no existe; {0} registros aún usan sus rutas antiguas. Verifique la carpeta antes de escribir"
 }

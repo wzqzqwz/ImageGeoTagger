@@ -32,3 +32,28 @@ def _reset_pending_restores():
         exif_utils.clear_pending_restores()
     except Exception:
         pass
+
+
+@pytest.fixture(autouse=True)
+def _isolate_i18n():
+    """隔离全局界面语言状态，避免跨用例污染（第七十轮 R70-1）。
+
+    ``utils.i18n`` 用模块级全局 ``_CURRENT_LANG`` / ``_TRANSLATIONS`` 保存当前
+    语言包；``ui.main_window.MainWindow.__init__`` 会调用 ``load_lang()``，在
+    系统语言为英文（如 GitHub Actions 的 windows-latest / macos-latest）时把
+    语言从默认的 ``('zh', {})`` 永久切到 ``('en', en.json)``。若不恢复，字母序
+    位于该用例之后的测试会拿到英文文案，导致断言中文 UI 文案的用例在非中文
+    runner 上失败（本地中文系统无法暴露）。此处每个用例结束后恢复进入前的状态。
+    """
+    try:
+        from utils import i18n
+    except Exception:
+        yield
+        return
+    lang = i18n._CURRENT_LANG
+    translations = i18n._TRANSLATIONS
+    try:
+        yield
+    finally:
+        i18n._CURRENT_LANG = lang
+        i18n._TRANSLATIONS = translations

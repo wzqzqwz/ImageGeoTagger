@@ -486,12 +486,20 @@ def test_build_bundled_perl_checksum_and_atomic_replace():
 
 
 @pytest.mark.skipif(shutil.which('bash') is None, reason='无 bash')
-def test_shell_scripts_pass_bash_syntax_check():
+def test_shell_scripts_pass_bash_syntax_check(tmp_path):
+    # 先按 LF 规范化再校验：Windows 检出若把 .sh 转成 CRLF（autocrlf），
+    # bash -n 会因行尾 \r 误报语法错误，与脚本本身无关（仓库另配
+    # .gitattributes 保证 *.sh 始终以 LF 检出）。
     for rel in ('scripts/build_macos_pkg.sh', 'scripts/build_bundled_perl.sh'):
+        text = _read(rel).replace('\r\n', '\n')
+        probe = tmp_path / os.path.basename(rel)
+        with open(probe, 'w', encoding='utf-8', newline='\n') as fh:
+            fh.write(text)
         r = subprocess.run(
-            ['bash', '-n', os.path.join(ROOT, rel)],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        assert r.returncode == 0, r.stderr
+            ['bash', '-n', str(probe)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            stdin=subprocess.DEVNULL)
+        assert r.returncode == 0, f'{rel}: {r.stderr}'
 
 
 def test_shell_scripts_brace_vars_before_non_ascii():

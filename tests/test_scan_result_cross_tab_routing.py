@@ -135,7 +135,7 @@ class TestServiceCrossFormatMessageExplainsUsage:
             srs.load_scan_result(date_scan_file)
         msg = str(ei.value)
         assert dt._('日期处理') in msg
-        assert '导入' in msg
+        assert msg == dt._(USAGE_KEY).format(dt._('日期处理'))
         assert dt._('扫描结果文件格式无效或已损坏') not in msg
 
     def test_date_loader_rejects_geo_file_with_usage_not_corruption(
@@ -144,7 +144,7 @@ class TestServiceCrossFormatMessageExplainsUsage:
             srs.load_date_scan_result(geo_scan_file)
         msg = str(ei.value)
         assert gt._('地理位置处理') in msg
-        assert '导入' in msg
+        assert msg == gt._(USAGE_KEY).format(gt._('地理位置处理'))
         assert dt._('扫描结果文件格式无效或已损坏') not in msg
 
 
@@ -245,7 +245,8 @@ class TestAutoSwitchFallbackPrompt:
         tab.start_scan_import(geo_scan_file)
         assert len(_msgbox_rec['info']) == 1
         text = _msgbox_rec['info'][0][1]
-        assert gt._('地理位置处理') in text and '导入' in text
+        assert gt._('地理位置处理') in text
+        assert text == gt._(USAGE_KEY).format(gt._('地理位置处理'))
         assert dt._('扫描结果文件格式无效或已损坏') not in text
         assert sels == []
 

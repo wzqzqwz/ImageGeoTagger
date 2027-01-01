@@ -44,6 +44,7 @@ from models.media_file import FileStatus, MediaFileInfo
 from services.media_scanner import _sort_key
 from utils.datetime_utils import parse_any_datetime
 from utils.i18n import _
+from utils.logging_utils import log_warning
 
 SCAN_RESULT_FORMAT = 'imagegeotagger-scan-result'
 DATE_SCAN_RESULT_FORMAT = 'imagegeotagger-date-scan-result'
@@ -539,3 +540,135 @@ def load_date_scan_result(filepath):
             data.get('created_at'), str) else '',
     }
     return records, meta
+
+
+def _listing_has(listing_cache, directory, filename):
+    """按目录级 listdir 缓存判断文件名是否存在（不逐文件 stat）。
+
+    返回 (exists, actual_name)：命中时给出目录中的实际大小写文件名，
+    避免大小写不敏感文件系统上大小写略有差异时误判为文件不存在。
+    """
+    if directory not in listing_cache:
+        try:
+            names = os.listdir(directory)
+        except OSError:
+            listing_cache[directory] = None
+        else:
+            exact = {n: n for n in names}
+            lower = {}
+            for n in names:
+                lower.setdefault(n.lower(), n)
+            listing_cache[directory] = (exact, lower)
+    entry = listing_cache.get(directory)
+    if entry is None:
+        return False, None
+    exact, lower = entry
+    if filename in exact:
+        return True, exact[filename]
+    hit = lower.get(filename.lower())
+    if hit is not None:
+        return True, hit
+    return False, None
+
+
+def relocate_scan_result_paths(paths, source_folder, filepath):
+    """当 ``source_folder`` 原目录已不存在时，尝试把记录路径重定位到 ``.igtscan`` 旁的新目录。
+
+    只处理 ``source_folder`` 非空且当前已不存在（被移动/重命名/卸载卷）的场景；
+    原目录仍存在时不做任何改动（避免用户只是复制了照片目录时误切目标）。
+    重定位只做目录级 ``os.listdir``（按目录缓存），不做逐文件 ``stat``，保持
+    大规模目录快速导入。仅当记录原路径位于 ``source_folder`` 下、且候选新目录中
+    确实存在同名文件条目时才改写该条路径，绝不拼出指向不存在文件的臆测路径。
+
+    Returns:
+        (new_paths, info)：``new_paths`` 与输入 ``paths`` 等长同序；
+        ``info`` 含 ``rebased_count``、``stale_count``、``new_root``、``source_folder``。
+    """
+    src = source_folder or ''
+    paths = list(paths or [])
+    info = {
+        'rebased_count': 0, 'stale_count': 0, 'new_root': '',
+        'source_folder': src,
+    }
+    if not src or not paths or os.path.isdir(src):
+        return paths, info
+
+    # 找出位于原扫描文件夹下且为绝对路径的记录索引与相对路径
+    rel_map = {}
+    for i, p in enumerate(paths):
+        if not isinstance(p, str) or not p or not os.path.isabs(p):
+            continue
+        try:
+            rel = os.path.relpath(p, src)
+        except ValueError:
+            # Windows：记录路径与 source_folder 位于不同挂载点（不同盘符、
+            # 盘符与 UNC 共享互跨、或 source_folder 为相对路径）时
+            # ntpath.relpath 抛 ValueError；此类记录本就不在原扫描文件夹下，
+            # 安全跳过（不重定位、不计入 stale_count），避免整份导入失败。
+            continue
+        if rel != '..' and not rel.startswith('..' + os.sep) and not os.path.isabs(rel):
+            rel_map[i] = rel
+
+    scan_dir = os.path.dirname(os.path.abspath(filepath))
+    candidates = []
+    for root in (scan_dir,
+                 os.path.join(scan_dir, os.path.basename(os.path.normpath(src)))):
+        if root and root not in candidates:
+            candidates.append(root)
+
+    listing_cache = {}
+    best_hits = 0
+    best_root = ''
+    best_map = {}
+    for root in candidates:
+        if not os.path.isdir(root):
+            continue
+        cur_map = {}
+        for i, rel in rel_map.items():
+            np = os.path.normpath(os.path.join(root, rel))
+            nd, nb = os.path.dirname(np), os.path.basename(np)
+            ok, actual = _listing_has(listing_cache, nd, nb)
+            if ok:
+                # 采用目录 listdir 返回的真实文件名，保持大小写精确
+                cur_map[i] = os.path.join(nd, actual)
+        if len(cur_map) > best_hits:
+            best_hits = len(cur_map)
+            best_root = root
+            best_map = cur_map
+
+    if best_hits > 0:
+        out = list(paths)
+        for i, np in best_map.items():
+            out[i] = np
+        info['rebased_count'] = best_hits
+        info['new_root'] = best_root
+        paths = out
+
+    # 仍未重定位、仍指向已不存在的 source_folder 下的记录数
+    info['stale_count'] = sum(1 for i in rel_map if i not in best_map)
+    if info['rebased_count'] or info['stale_count']:
+        try:
+            log_warning(
+                f"扫描结果导入路径检查: source_folder={src} 不存在, "
+                f"重定位 {info['rebased_count']} 条到 {info['new_root'] or '(无)'}, "
+                f"仍沿用旧路径 {info['stale_count']} 条 (文件: {filepath})")
+        except Exception:
+            pass
+    return paths, info
+
+
+def format_relocation_notice(loc_info):
+    """把 ``relocate_scan_result_paths`` 的结果格式化为导入摘要附加说明文本"""
+    if not loc_info:
+        return ''
+    lines = []
+    if loc_info.get('rebased_count'):
+        lines.append(
+            _('导入时已按新目录重定位 {0} 条文件路径，目标目录: ').format(
+                loc_info['rebased_count'])
+            + str(loc_info.get('new_root') or ''))
+    if loc_info.get('stale_count'):
+        lines.append(
+            _('注意：原扫描文件夹不存在，仍有 {0} 条记录沿用原路径，写入前请确认目录是否正确').format(
+                loc_info['stale_count']))
+    return ('\n'.join(lines) + '\n') if lines else ''
