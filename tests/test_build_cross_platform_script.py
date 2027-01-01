@@ -157,6 +157,7 @@ def test_build_linux_packages_with_fake_dpkg(mod, tmp_path, monkeypatch):
     assert open(outs[1], 'rb').read().startswith(b'!<arch>\n')
 
 
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX Perl 脚本与 shebang 直接执行测试；Windows ExifTool 准备由 Windows 用例覆盖')
 def test_prepare_exiftool_posix_from_fake_system(mod, tmp_path, monkeypatch):
     import shutil as _shutil
     perl_bin = _shutil.which('perl') or '/usr/bin/perl'
