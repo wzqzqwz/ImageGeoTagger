@@ -220,6 +220,9 @@ _PROBE_SCRIPT = textwrap.dedent("""
                       + ('-Y %d +X %d\\n' % (h, w)).encode())
             minrow = 4 + 8 * ((w + 127) // 128)
             idc.decode_radiance_hdr(header + b'\\0' * (h * minrow))
+        elif case == 'baseline':
+            # 只导入被测模块、不做任何解码：用于取当前平台/依赖版本的 RSS 基线
+            pass
         print('RESULT decoded')
     except Exception as e:
         print('RESULT', type(e).__name__, str(e)[:80])
@@ -248,8 +251,11 @@ def test_malformed_compressed_inputs_rejected_before_large_allocation(
     assert out['RESULT'].startswith('ValueError'), out
     assert expect_kw in out['RESULT'], out
     rss = float(out['RSS'])
-    # 修复前：TIFF 221~603MB、EXR 317MB、HDR 329MB；修复后保持 Python 基线
-    assert rss < 100.0, (case, rss)
+    baseline = float(_run_probe('baseline')['RSS'])
+    # 修复前：TIFF 221~603MB、EXR 317MB、HDR 329MB（相对基线增长数百 MB）；
+    # 修复后不再分配整块像素缓冲，仅剩 Python 与依赖导入基线。不同平台/依赖版本
+    # 的绝对基线差异较大（Linux glibc + Pillow 可达 180MB+），故断言相对基线的增量。
+    assert rss - baseline < 100.0, (case, rss, baseline)
 
 
 def test_tiff_pixel_budget_counts_samples_per_pixel():

@@ -245,6 +245,6 @@ def test_r69_5_source_has_no_platform_subprocess_without_devnull():
 def test_r69_6_ci_matrix_covers_linux_and_installs_exiftool():
     wf = _read_repo('.github/workflows/tests.yml')
     assert 'windows-latest' in wf and 'macos-latest' in wf
-    assert 'ubuntu-latest' in wf
+    assert 'ubuntu-22.04' in wf
     assert 'libimage-exiftool-perl' in wf
     assert "runner.os == 'Linux'" in wf

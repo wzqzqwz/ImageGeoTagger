@@ -16,7 +16,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest, ubuntu-latest]
+        # 显式固定 ubuntu-22.04：ubuntu-latest 已切到 26.04，actions/python-versions
+        # 尚未提供该发行版的 Python 3.9 预编译包（setup-python 会直接报错）。
+        os: [windows-latest, macos-latest, ubuntu-22.04]
         python-version: ['3.9', '3.13']
 
     steps:

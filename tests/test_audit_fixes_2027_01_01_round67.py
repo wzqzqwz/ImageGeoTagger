@@ -264,6 +264,10 @@ class TestSpecUsesSpecpath:
         spec_path = os.path.join(ROOT, 'ImageGeoTagger.spec')
         code = open(spec_path, 'rb').read()
 
+        # 干净检出（CI 等未放置 exiftool/ 的环境）下 spec 会按设计中止构建；
+        # 本用例只验证 SPECPATH 解析与 datas 组装，允许无 ExifTool 继续执行。
+        monkeypatch.setenv('IGT_ALLOW_NO_EXIFTOOL', '1')
+
         captured = {}
 
         class _FakeAnalysis:

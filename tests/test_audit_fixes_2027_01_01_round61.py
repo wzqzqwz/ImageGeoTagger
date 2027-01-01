@@ -138,8 +138,14 @@ class TestStayOpenStderrSync:
         w.dead = False
         w._timeout_hit = False
         w._stderr_lines = collections.deque()
-        w._stderr_lock = threading.Lock()
+        # 与真实 worker 一致：RLock + Condition，_run_command 才会启用 -echo4
+        # 结束标记并基于 Condition 精确等待（2 秒兜底）；若缺 Condition 会退化到
+        # 50ms 静默兜底窗口，与假进程 0.04s 延迟在较慢的 CI runner 上存在竞态。
+        w._stderr_lock = threading.RLock()
+        w._stderr_cond = threading.Condition(w._stderr_lock)
         w._stderr_trimmed = 0
+        w._stderr_eof = False
+        w._echo_seq = 0
         proc = _SlowStderrFakeProc(delay=0.04)
         w.proc = proc
         w._stderr_thread = threading.Thread(target=w._read_stderr, daemon=True)
