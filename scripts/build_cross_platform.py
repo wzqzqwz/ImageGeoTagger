@@ -305,13 +305,19 @@ def _resolve_real_exiftool_script(exiftool_src, img_dir):
 
 
 def prepare_exiftool_posix(root, run=None):
-    """在 macOS / Linux 上把系统 exiftool 真实 Perl 脚本 + Image 库放进 exiftool/"""
+    """在 macOS / Linux 上把系统 exiftool 真实 Perl 脚本 + ExifTool 库（Image/ 与 File/）放进 exiftool/"""
     dst = os.path.join(root, 'exiftool')
     script = os.path.join(dst, 'exiftool')
-    img_dst = os.path.join(dst, 'lib', 'Image')
+    lib_dst = os.path.join(dst, 'lib')
+    img_dst = os.path.join(lib_dst, 'Image')
+    file_dst = os.path.join(lib_dst, 'File')
     src = shutil.which('exiftool') or '/usr/bin/exiftool'
 
-    if not os.path.isfile(script) or not os.path.isdir(img_dst):
+    # Image/ExifTool.pm 内部 use File::RandomAccess，必须与 Image 同源的 lib 根一起复制 File/，
+    # 不能依赖宿主系统 @INC 里恰好有 File/RandomAccess.pm；缺任一组件时幂等同步以自愈旧的不完整复制。
+    need_sync = (not os.path.isfile(script) or not os.path.isdir(img_dst)
+                 or not os.path.isfile(os.path.join(file_dst, 'RandomAccess.pm')))
+    if need_sync:
         if not os.path.isfile(src):
             raise RuntimeError(
                 '未找到系统 exiftool：请先安装 ExifTool（如 Ubuntu: '
@@ -322,12 +328,14 @@ def prepare_exiftool_posix(root, run=None):
         real_script = _resolve_real_exiftool_script(src, img_src)
         if not real_script:
             raise RuntimeError('未能定位到真实的 exiftool Perl 脚本（找到的可能只是 shell 包装器）')
-        os.makedirs(os.path.join(dst, 'lib'), exist_ok=True)
+        lib_src = os.path.dirname(img_src)
+        os.makedirs(lib_dst, exist_ok=True)
         if not os.path.isfile(script):
             shutil.copy2(real_script, script)
-            os.chmod(script, 0o755)
-        if not os.path.isdir(img_dst):
-            shutil.copytree(img_src, img_dst, dirs_exist_ok=True)
+        shutil.copytree(img_src, img_dst, dirs_exist_ok=True)
+        file_src = os.path.join(lib_src, 'File')
+        if os.path.isdir(file_src):
+            shutil.copytree(file_src, file_dst, dirs_exist_ok=True)
     os.chmod(script, 0o755)
     _check_exe_ver([script, '-ver'], 'bundled exiftool')
 

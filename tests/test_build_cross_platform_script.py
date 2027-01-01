@@ -168,6 +168,7 @@ def test_prepare_exiftool_posix_from_fake_system(mod, tmp_path, monkeypatch):
                     f'#!{perl_bin}\nmy $version = "13.45";\nprint "$version\\n";\nexit 0;\n')
     img_dir = prefix / 'lib' / 'perl5' / 'Image'
     _write(str(img_dir / 'ExifTool.pm'), 'package Image::ExifTool;\n1;\n', mode=0o644)
+    _write(str(prefix / 'lib' / 'perl5' / 'File' / 'RandomAccess.pm'), 'package File::RandomAccess;\n1;\n', mode=0o644)
     monkeypatch.setattr(mod.shutil, 'which',
                         lambda name: ex_src if name == 'exiftool' else (perl_bin if name == 'perl' else None))
 
@@ -176,6 +177,8 @@ def test_prepare_exiftool_posix_from_fake_system(mod, tmp_path, monkeypatch):
     dst_ex = os.path.join(root, 'exiftool', 'exiftool')
     assert os.path.isfile(dst_ex)
     assert os.path.isfile(os.path.join(root, 'exiftool', 'lib', 'Image', 'ExifTool.pm'))
+    # File/RandomAccess.pm 必须同源复制，不能依赖宿主系统 @INC
+    assert os.path.isfile(os.path.join(root, 'exiftool', 'lib', 'File', 'RandomAccess.pm'))
     assert stat.S_IMODE(os.stat(dst_ex).st_mode) == 0o755
 
 

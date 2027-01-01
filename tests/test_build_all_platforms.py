@@ -243,6 +243,8 @@ def test_find_perl_image_dir_homebrew_cellar(mod, tmp_path, monkeypatch):
     wrapper.write_text(f'#!/bin/sh\nPERL5LIB={cellar}/libexec/lib/perl5 exec {real_ex} "$@"\n')
     real_ex.write_text("#!/usr/bin/env perl\nmy $version = '13.68';\nuse Image::ExifTool;\n")
     (img / 'ExifTool.pm').write_text('package Image::ExifTool;\n1;\n')
+    (cellar / 'libexec' / 'lib' / 'perl5' / 'File').mkdir(parents=True)
+    (cellar / 'libexec' / 'lib' / 'perl5' / 'File' / 'RandomAccess.pm').write_text('1;\n')
     monkeypatch.setattr(mod.shutil, 'which', lambda name: None)  # 强制不走 PATH perl
 
     found = mod._find_perl_image_dir(str(wrapper))
@@ -259,6 +261,7 @@ def test_find_perl_image_dir_homebrew_cellar(mod, tmp_path, monkeypatch):
     dst_ex = root / 'exiftool' / 'exiftool'
     assert dst_ex.read_text(encoding='utf-8').startswith('#!/usr/bin/env perl')
     assert (root / 'exiftool' / 'lib' / 'Image' / 'ExifTool.pm').is_file()
+    assert (root / 'exiftool' / 'lib' / 'File' / 'RandomAccess.pm').is_file()
 
 
 def test_cli_platform_all_routes_to_run_all(mod, monkeypatch):
