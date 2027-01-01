@@ -307,6 +307,9 @@ class TestPathExistsCaseSensitivity:
         names = ['IMG_1.JPG', 'IMG_2.jpg']
         # 磁盘上仅精确名存在（大小写敏感卷语义）
         monkeypatch.setattr(dt.platform, 'system', lambda: 'Linux')
+        # _dir_entries_case_insensitive 在 Windows 宿主上由 os.name == 'nt'
+        # 直接判为大小写不敏感，模拟 Linux 需同时把宿主 os.name 置为 posix
+        monkeypatch.setattr(dt.os, 'name', 'posix')
         monkeypatch.setattr(dt.os, 'listdir', lambda d: list(names))
         monkeypatch.setattr(dt.os.path, 'exists', lambda p: os.path.basename(p) in names)
 

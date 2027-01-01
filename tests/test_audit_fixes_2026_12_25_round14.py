@@ -13,6 +13,7 @@
   P4-5  _write_raw_gps_sidecar 注释修正（无行为变化，不单独测试）
 """
 
+import os
 from datetime import datetime
 
 import pytest
@@ -83,7 +84,7 @@ class TestOnlyProcessWithDateSkipsBlankSentinel:
 
         def fake_extract(path, only_process_with_date=False):
             info = ms.MediaFileInfo(path)
-            info.dt = dates[path.rsplit('/', 1)[-1]]
+            info.dt = dates[os.path.basename(path)]
             return info
 
         monkeypatch.setattr(ms, '_extract_file_info', fake_extract)
@@ -92,7 +93,7 @@ class TestOnlyProcessWithDateSkipsBlankSentinel:
         assert total == 3
         assert skipped == 2
         assert a_list == []
-        assert [i.path.rsplit('/', 1)[-1] for i in b_list] == ['dated.jpg']
+        assert [os.path.basename(i.path) for i in b_list] == ['dated.jpg']
         assert gps == []
 
     def test_scan_folder_without_filter_keeps_all(self, tmp_path, monkeypatch):

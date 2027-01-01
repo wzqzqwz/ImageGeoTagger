@@ -15,6 +15,8 @@ class TestProgramDir:
         assert app_paths.program_dir() == root
         assert os.path.isfile(os.path.join(root, 'main.py'))
 
+    @pytest.mark.skipif(sys.platform == 'win32',
+                        reason='模拟 POSIX 冻结路径，Windows 上 ntpath 语义不同')
     def test_frozen_macos_app_returns_bundle_parent(self, monkeypatch):
         monkeypatch.setattr(sys, 'frozen', True, raising=False)
         monkeypatch.setattr(
@@ -25,6 +27,8 @@ class TestProgramDir:
             '/Applications/ImageGeoTagger.app/Contents/Frameworks', raising=False)
         assert app_paths.program_dir() == '/Applications'
 
+    @pytest.mark.skipif(sys.platform == 'win32',
+                        reason='模拟 POSIX 冻结路径，Windows 上 ntpath 语义不同')
     def test_frozen_standalone_exe_returns_exe_dir(self, monkeypatch):
         monkeypatch.setattr(sys, 'frozen', True, raising=False)
         monkeypatch.setattr(sys, 'executable', '/opt/igt/ImageGeoTagger')

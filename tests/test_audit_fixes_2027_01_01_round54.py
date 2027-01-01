@@ -451,6 +451,21 @@ def test_validate_new_filename_platform_rules():
     assert dt._validate_new_filename('', system='Linux') == illegal
 
 
+def test_validate_new_filename_does_not_depend_on_host_basename(monkeypatch):
+    """分隔符判断按目标平台语义而非宿主 os.path.basename。
+
+    Windows 宿主上 ntpath.basename('a:b.jpg') 会把 ':' 当盘符分隔符剥掉，
+    导致按 Linux 规则校验时误报路径分隔符；这里固定宿主 basename 返回
+    固定值，验证实现不依赖宿主路径模块语义。
+    """
+    from ui import date_tab as dt
+    monkeypatch.setattr(dt.os.path, 'basename', lambda p: 'b.jpg')
+    assert dt._validate_new_filename('a:b.jpg', system='Linux') == ''
+    assert dt._validate_new_filename('a:b.jpg', system='Darwin') == dt._('文件名包含非法字符')
+    assert dt._validate_new_filename('a/b.jpg', system='Linux') == dt._('文件名不能包含路径分隔符')
+    assert dt._validate_new_filename('a\\b.jpg', system='Windows') == dt._('文件名不能包含路径分隔符')
+
+
 def _make_rename_tab(prefix='', suffix=''):
     from ui import date_tab as dt
     tab = dt.DateTab.__new__(dt.DateTab)

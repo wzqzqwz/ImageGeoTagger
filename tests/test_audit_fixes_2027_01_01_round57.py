@@ -15,7 +15,6 @@
 
 import os
 import queue
-import shutil
 import struct
 import subprocess
 import time
@@ -485,7 +484,8 @@ def test_build_bundled_perl_checksum_and_atomic_replace():
     assert 'rm -rf "$DEST"\n' not in text
 
 
-@pytest.mark.skipif(shutil.which('bash') is None, reason='无 bash')
+@pytest.mark.skipif(os.name == 'nt',
+                    reason='Windows 上 PATH 中的 bash 常为 WSL 存根，无法用于 bash -n 校验')
 def test_shell_scripts_pass_bash_syntax_check(tmp_path):
     # 先按 LF 规范化再校验：Windows 检出若把 .sh 转成 CRLF（autocrlf），
     # bash -n 会因行尾 \r 误报语法错误，与脚本本身无关（仓库另配

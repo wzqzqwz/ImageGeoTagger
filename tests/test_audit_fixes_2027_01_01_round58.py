@@ -225,7 +225,8 @@ _PROBE_SCRIPT = textwrap.dedent("""
             pass
         print('RESULT decoded')
     except Exception as e:
-        print('RESULT', type(e).__name__, str(e)[:80])
+        msg = str(e)[:80].encode('ascii', 'backslashreplace').decode('ascii')
+        print('RESULT', type(e).__name__, msg)
     print('RSS', round(rss_mb(), 1))
 """)
 

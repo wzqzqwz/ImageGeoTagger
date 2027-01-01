@@ -13,7 +13,6 @@
 
 import ntpath
 import os
-import shutil
 import subprocess
 import types
 
@@ -124,7 +123,8 @@ def test_r69_4_gitattributes_forces_lf_for_shell_scripts():
     assert '*.png binary' in ga
 
 
-@pytest.mark.skipif(shutil.which('bash') is None, reason='无 bash')
+@pytest.mark.skipif(os.name == 'nt',
+                    reason='Windows 上 PATH 中的 bash 常为 WSL 存根，无法用于 bash -n 校验')
 def test_r69_4_crlf_script_fails_but_normalized_passes(tmp_path):
     text = _read_repo('scripts/build_macos_pkg.sh').replace('\r\n', '\n')
     crlf = text.replace('\n', '\r\n')

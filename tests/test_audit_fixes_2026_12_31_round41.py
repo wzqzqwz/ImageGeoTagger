@@ -13,6 +13,8 @@
 import ctypes
 import os
 import subprocess
+
+import pytest
 import types
 from unittest import mock
 
@@ -85,6 +87,8 @@ class TestR41_1ParseDroppedPathsMixed:
 # R41-2：系统语言检测环境变量回退
 # ---------------------------------------------------------------------------
 
+@pytest.mark.skipif(os.name == 'nt',
+                    reason='Windows 走 GetUserDefaultUILanguage，不读 POSIX locale 环境变量')
 class TestR41_2I18nEnvFallback:
     @staticmethod
     def _detect(env):

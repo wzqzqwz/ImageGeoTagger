@@ -182,10 +182,17 @@ def _validate_new_filename(name, system=None):
     """
     if not name:
         return _("文件名包含非法字符")
-    if name != os.path.basename(name):
-        return _("文件名不能包含路径分隔符")
     if system is None:
         system = platform.system()
+    # 分隔符按目标平台语义判断，而不是宿主 os.path.basename：Windows 宿主上
+    # ntpath.basename('a:b.jpg') 会把 ':' 当盘符分隔符剥掉，导致按 Linux 规则
+    # 校验时误报路径分隔符；POSIX 宿主上 'a\b.jpg' 在 Windows 规则下也按
+    # 分隔符处理，两种宿主结论一致。
+    if system == 'Windows':
+        if '/' in name or '\\' in name:
+            return _("文件名不能包含路径分隔符")
+    elif '/' in name:
+        return _("文件名不能包含路径分隔符")
     if system == 'Windows':
         if not re.match(r'^[^<>:"/\\|?*]+$', name):
             return _("文件名包含非法字符")

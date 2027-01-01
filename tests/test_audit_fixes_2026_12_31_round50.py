@@ -363,7 +363,9 @@ def test_real_window_display_fills_client_area_and_hint_is_overlay(
         monkeypatch.setattr(
             sw.SlideshowWindow, '_show_index', lambda self, idx: None)
         win = sw.SlideshowWindow(root, [str(f)], 0)
-        root.update_idletasks()
+        root.update()
+        if win.display.winfo_width() <= 1:
+            pytest.skip('窗口未完成映射/布局（无桌面会话），跳过几何断言')
         # 启动时不自动最大化/全屏
         assert win.window.state() != 'zoomed'
         assert win.window.winfo_width() <= 1000

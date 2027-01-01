@@ -575,7 +575,7 @@ class TestPathInputsAndAtomicRestore:
         monkeypatch.setattr(eu, '_run_exiftool_json', fake_json)
         dt = eu.extract_media_datetime_exiftool(Path('/tmp/clip.mov'))
         assert dt == datetime(2021, 5, 6, 7, 8, 9)
-        assert seen == [['/tmp/clip.mov']]
+        assert seen == [[os.fspath(Path('/tmp/clip.mov'))]]
         assert all(isinstance(t, str) for t in seen[0])
 
     def test_update_raw_date_accepts_path(self, tmp_path, monkeypatch):
