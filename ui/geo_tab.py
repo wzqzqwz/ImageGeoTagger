@@ -1,7 +1,7 @@
 """地理位置处理标签页"""
 
 import tkinter as tk
-from tkinter import ttk, filedialog
+from tkinter import ttk
 from ui import custom_msgbox as messagebox
 import copy
 import os
@@ -10,9 +10,12 @@ import urllib.parse
 import json
 from datetime import datetime
 
-from config import DEFAULT_TIME_THRESHOLD_MINUTES, RAW_XMP_SIDECAR
+from config import DEFAULT_TIME_THRESHOLD_MINUTES, RAW_XMP_SIDECAR, SCAN_RESULT_EXTENSION
 from services.media_scanner import scan_folder
 from services.geo_processor import process_location_info
+from services.scan_result_service import (
+    export_scan_result, load_scan_result,
+)
 from services.export_service import (
     export_to_txt, export_to_csv, export_to_json, export_to_gpx,
     generate_statistics,
@@ -313,7 +316,7 @@ class GeoTab:
             _("=== 图像地理位置信息处理工具使用说明 ==="),
             "",
             _("第一步：选择文件夹"),
-            _("   • 点击\"浏览...\"按钮选择包含图像文件的文件夹"),
+            _("   • 点击\"浏览...\"按钮选择包含图像文件的文件夹或之前导出的扫描结果文件（.igtscan）"),
             _("   • 程序支持多层及子文件夹，会自动递归扫描所有子目录"),
             _("   • 支持 .jpg, .jpeg, .png, .tiff, .nef, .cr2, .arw 等图像文件（不处理音频、视频文件）"),
             _("   • 可以同时包含 .gpx 轨迹文件用于位置匹配"),
@@ -327,6 +330,7 @@ class GeoTab:
             _("   • 点击\"提取图像信息\"按钮开始分析文件"),
             _("   • 程序会扫描所有图像文件，提取EXIF信息"),
             _("   • 包括拍摄时间、GPS坐标、文件大小等信息"),
+            _("   • 将之前导出的扫描结果文件（.igtscan）路径填入文件夹路径（或直接拖入该文件），点击\"提取图像信息\"即可直接导入，跳过重复扫描"),
             "",
             _("第四步：处理位置信息"),
             _("   • 点击\"处理位置信息\"，为没有GPS数据的文件智能匹配GPS坐标"),
@@ -340,6 +344,7 @@ class GeoTab:
             _("第六步：导出结果"),
             _("   • 点击\"导出结果\"按钮保存处理结果"),
             _("   • 可以导出为CSV格式，包含所有文件信息"),
+            _("   • 选择\"扫描结果\"文件类型保存提取/处理结果，之后可在提取图像信息时导入以节省时间"),
             "",
             _("注意事项："),
             _("   • 处理前请备份重要文件"),
@@ -355,16 +360,25 @@ class GeoTab:
         self.result_text.config(state='disabled')
 
     def browse_folder(self):
-        from ui.native_dialog import askdirectory
-        folder = askdirectory(parent=self.app.root,
-                              initialdir=self.geo_selected_directory.get() or None,
-                              title=_("选择文件夹"))
+        from ui.native_dialog import ask_path
+        current = self.geo_selected_directory.get()
+        # 路径栏填的是扫描结果文件时，以其所在目录作为起始目录
+        if current and not os.path.isdir(current):
+            current = os.path.dirname(current)
+        folder = ask_path(parent=self.app.root,
+                          initialdir=current or None,
+                          title=_("选择文件夹或扫描结果文件"),
+                          file_extensions=[SCAN_RESULT_EXTENSION])
         if folder:
             self.geo_selected_directory.set(folder)
 
     def _on_folder_drop(self, event):
         for p in parse_dropped_paths(getattr(event, 'data', '')):
             if os.path.isdir(p):
+                self.geo_selected_directory.set(p)
+                return
+            if (os.path.isfile(p)
+                    and p.lower().endswith(SCAN_RESULT_EXTENSION)):
                 self.geo_selected_directory.set(p)
                 return
 
@@ -446,6 +460,11 @@ class GeoTab:
         if not folder:
             messagebox.showwarning(_("提示"), _("请先选择一个文件夹"))
             return
+        # 文件夹路径填的是扫描结果文件时，直接按导入处理（跳过扫描）
+        if (os.path.isfile(folder)
+                and folder.lower().endswith(SCAN_RESULT_EXTENSION)):
+            self.start_scan_import(folder)
+            return
         if not os.path.isdir(folder):
             # 目录不存在/不可访问时直接拦截：避免扫描返回空结果后
             # 在 extract_image_info 里把已提取的旧数据静默清空
@@ -476,6 +495,82 @@ class GeoTab:
             self.app.current_thread = t
         self.app.register_thread(t)
         t.start()
+
+    def start_scan_import(self, filepath):
+        """启动后台线程导入扫描结果文件"""
+        if self.is_thread_running():
+            messagebox.showwarning(_("处理中"), _("请等待当前任务完成"))
+            return
+        if not filepath or not os.path.isfile(filepath):
+            messagebox.showwarning(_("提示"), _("文件不存在: ") + str(filepath))
+            return
+        if not self.app.acquire_processing():
+            messagebox.showwarning(_("处理中"), _("其他任务正在处理中，请等待完成"))
+            return
+        self.progress_var.set(0)
+        self.status_var.set(_("正在导入扫描结果..."))
+        self._geo_process_active = False
+        self._stop_event = threading.Event()
+        self.update_ui_state(True)
+        self.result_text.config(state='normal')
+        self.result_text.delete(1.0, tk.END)
+        self.result_text.insert(tk.END, _("正在导入扫描结果...") + "\n")
+        self.result_text.see(tk.END)
+        self.result_text.config(state='disabled')
+        with self.app.lock:
+            t = threading.Thread(target=self._import_wrapper, args=(filepath,), daemon=True)
+            self.app.current_thread = t
+        self.app.register_thread(t)
+        t.start()
+
+    def _import_wrapper(self, filepath):
+        try:
+            a_list, b_list, gps_data, meta = load_scan_result(filepath)
+            with self.app.lock:
+                self.app.a.clear()
+                self.app.a.extend(a_list)
+                self.app.b.clear()
+                self.app.b.extend(b_list)
+                self.app.gps_data.clear()
+                self.app.gps_data.extend(gps_data)
+                self.app.initial_a_count = len(a_list)
+                self.app.initial_b_count = len(b_list)
+                self.app.processed_count = len(a_list) + len(b_list)
+            if meta.get('source_folder'):
+                self._scan_source_folder = meta['source_folder']
+            total = len(a_list) + len(b_list)
+            summary = self._build_import_summary(
+                filepath, a_list, b_list, gps_data, meta)
+            self.root_after(lambda: self.progress_var.set(100))
+            self.root_after(lambda: self.status_var.set(
+                _("导入完成: ") + str(total) + _(" 个文件")))
+            self.root_after(lambda: self.result_text.config(state='normal'))
+            self.root_after(lambda s=summary: self.result_text.insert(
+                tk.END, "\n\n" + s))
+            self.root_after(lambda: self.result_text.see(tk.END))
+            self.root_after(lambda: self.result_text.config(state='disabled'))
+        except Exception as e:
+            log_exc()
+            reason = format_write_error(e, filepath)
+            self.root_after(lambda reason=reason: messagebox.showerror(
+                _("错误"), _("导入扫描结果时出错: ") + reason))
+        finally:
+            self.root_after(
+                lambda t=threading.current_thread(): self.update_ui_state(False, t))
+
+    def _build_import_summary(self, filepath, a_list, b_list, gps_data, meta):
+        summary = _("===== 扫描结果导入摘要 =====") + "\n"
+        summary += _("来源文件") + ": " + os.path.basename(filepath) + "\n"
+        if meta.get('source_folder'):
+            summary += _("原扫描文件夹") + ": " + meta['source_folder'] + "\n"
+        summary += _("处理的图像总数: ") + str(len(a_list) + len(b_list)) + "\n"
+        summary += _("有位置信息的图像: ") + str(len(a_list)) + "\n"
+        summary += _("没有位置信息的图像: ") + str(len(b_list)) + "\n"
+        if gps_data:
+            summary += _("GPX轨迹点数: ") + str(len(gps_data)) + "\n"
+        summary += "\n" + _("提示: 点击\"处理位置信息\"按钮为没有GPS坐标的图像分配位置信息。\n")
+        summary += _("      点击\"显示结果\"按钮可查看或手动修改日期及GPS数据。\n")
+        return summary
 
     def start_process_thread(self):
         if self.is_thread_running():
@@ -566,6 +661,7 @@ class GeoTab:
             return
         # 记录当前扫描目录：处理线程收尾时据此自动清理写入残留
         self._last_scan_folder = folder
+        self._scan_source_folder = folder
         self.root_after(lambda: self.result_text.config(state='normal'))
         self.root_after(lambda: self.result_text.insert(tk.END, "\n" + _("提取信息中...") + "\n"))
         self.root_after(lambda: self.result_text.see(tk.END))
@@ -868,13 +964,15 @@ class GeoTab:
             self.show_messagebox("info", _("提示"), _("没有可导出的数据，请先提取图像信息"))
             return
 
-        export_file = filedialog.asksaveasfilename(
+        from ui.native_dialog import asksavefilename
+        export_file = asksavefilename(
             title=_("导出结果"),
             defaultextension=".gpx",
             filetypes=[
                 (_("GPX文件"), "*.gpx"),
                 (_("文本文件"), "*.txt"), (_("CSV文件"), "*.csv"),
                 (_("JSON文件"), "*.json"),
+                (_("扫描结果"), "*" + SCAN_RESULT_EXTENSION),
                 (_("所有文件"), "*.*"),
             ],
             parent=self.app.root
@@ -900,7 +998,13 @@ class GeoTab:
 
         def worker():
             try:
-                if ext == '.csv':
+                if ext == SCAN_RESULT_EXTENSION:
+                    export_scan_result(
+                        export_file, a_snap, b_snap, gps_data_list,
+                        source_folder=(getattr(self, '_scan_source_folder', None)
+                                       or getattr(self, '_last_scan_folder', None)),
+                        only_process_with_date=getattr(self, '_only_wpd_cache', None))
+                elif ext == '.csv':
                     export_to_csv(export_file, a_snap, b_snap)
                 elif ext == '.json':
                     export_to_json(export_file, a_snap, b_snap, gps_data_list)

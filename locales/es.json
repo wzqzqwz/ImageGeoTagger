@@ -41,7 +41,6 @@
   "   • 点击\"导出结果\"按钮保存处理结果": "   • Haga clic en 'Exportar' para guardar",
   "   • 点击\"提取图像信息\"按钮开始分析文件": "   • Haga clic en 'Extraer' para analizar",
   "   • 点击\"显示结果\"按钮查看详细处理结果": "   • Haga clic en 'Mostrar' para ver resultados",
-  "   • 点击\"浏览...\"按钮选择包含图像文件的文件夹": "   • Haga clic en 'Examinar...' para seleccionar una carpeta con archivos de imagen",
   "   • 确保有足够的磁盘空间": "   • Asegure espacio en disco suficiente",
   "   • 程序会扫描所有图像文件，提取EXIF信息": "   • Escanea todos los archivos de imagen y extrae los datos EXIF",
   "   • 程序支持多层及子文件夹，会自动递归扫描所有子目录": "   • Escanea subcarpetas recursivamente",
@@ -592,5 +591,19 @@
   "←/→ 切换  空格 暂停/继续  回车 用系统程序打开  Esc 退出": "←/→ Cambiar  Espacio Pausa/Reanudar  Intro Abrir con la aplicación del sistema  Esc Salir",
   "无法在程序内显示该文件，请按回车使用系统默认程序打开": "No se puede mostrar este archivo en la aplicación. Pulse Intro para abrirlo con la aplicación predeterminada del sistema",
   "复制到剪贴板失败": "Error al copiar al portapapeles",
-  "+/- 调整显示时间: ": "+/- Ajustar tiempo de visualización: "
+  "+/- 调整显示时间: ": "+/- Ajustar tiempo de visualización: ",
+  "扫描结果": "Resultado del escaneo",
+  "正在导入扫描结果...": "Importando resultado del escaneo...",
+  "导入扫描结果时出错: ": "Error al importar el resultado del escaneo: ",
+  "扫描结果文件格式无效或已损坏": "El archivo de resultado del escaneo no es válido o está dañado",
+  "扫描结果文件版本不受支持: ": "Versión de archivo de resultado del escaneo no compatible: ",
+  "扫描结果文件中没有可导入的数据": "No se encontraron datos importables en el archivo de resultado del escaneo",
+  "===== 扫描结果导入摘要 =====": "===== Resumen de importación del resultado del escaneo =====",
+  "导入完成: ": "Importación completada: ",
+  "原扫描文件夹": "Carpeta de escaneo original",
+  "   • 选择\"扫描结果\"文件类型保存提取/处理结果，之后可在提取图像信息时导入以节省时间": "   • Elija el tipo de archivo «Resultado del escaneo» para guardar los resultados extraídos/procesados y luego impórtelos al extraer información de la imagen para ahorrar tiempo",
+  "   • 将之前导出的扫描结果文件（.igtscan）路径填入文件夹路径（或直接拖入该文件），点击\"提取图像信息\"即可直接导入，跳过重复扫描": "   • Escriba la ruta de un archivo de resultado de escaneo (.igtscan) exportado anteriormente en el campo de carpeta (o arrastre el archivo) y haga clic en «Extraer información» para importarlo directamente sin volver a escanear",
+  "   • 点击\"浏览...\"按钮选择包含图像文件的文件夹或之前导出的扫描结果文件（.igtscan）": "   • Haga clic en «Examinar...» para elegir una carpeta con imágenes o un archivo de resultado de escaneo exportado anteriormente (.igtscan)",
+  "选择文件夹或扫描结果文件": "Elegir una carpeta o un archivo de resultado de escaneo",
+  "格式:": "Formato:"
 }

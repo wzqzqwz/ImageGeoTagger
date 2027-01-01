@@ -1041,8 +1041,8 @@ class ResultsWindow:
                             parent=self.window)
 
     def _export_gpx_point(self, point):
-        from tkinter import filedialog
-        fp = filedialog.asksaveasfilename(
+        from ui.native_dialog import asksavefilename
+        fp = asksavefilename(
             title=_("导出轨迹点为GPX航点"),
             defaultextension=".gpx",
             filetypes=[(_("GPX文件"), "*.gpx"), (_("所有文件"), "*.*")],

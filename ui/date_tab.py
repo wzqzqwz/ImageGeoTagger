@@ -1,7 +1,7 @@
 """日期处理标签页"""
 
 import tkinter as tk
-from tkinter import ttk, filedialog
+from tkinter import ttk
 from ui import custom_msgbox as messagebox
 import os
 import platform
@@ -2891,7 +2891,8 @@ class DateTab:
             return
 
         import csv
-        filename = filedialog.asksaveasfilename(
+        from ui.native_dialog import asksavefilename
+        filename = asksavefilename(
             title=_("保存文件"),
             defaultextension=".csv",
             filetypes=[(_("CSV文件"), "*.csv"), (_("文本文件"), "*.txt"), (_("所有文件"), "*.*")],

@@ -45,6 +45,10 @@ ALL_MEDIA_EXTENSIONS = IMAGE_EXTENSIONS | VIDEO_EXTENSIONS | AUDIO_EXTENSIONS
 # 地理位置处理页扫描/处理的扩展名：仅图像文件（不包含音频、视频）
 GEO_SCAN_EXTENSIONS = IMAGE_EXTENSIONS
 
+# 扫描结果文件扩展名（地理位置处理页「导出结果」中的「扫描结果」格式，
+# 保存「提取图像信息」的结果；再次导入可跳过重复扫描）
+SCAN_RESULT_EXTENSION = '.igtscan'
+
 # 可直接用 piexif 库写入 EXIF 的图像扩展名。
 # piexif 的 insert() 只支持 JPEG/WebP，对 TIFF/PNG 会抛 InvalidImageDataError；
 # 且无 EXIF 的 WebP 在 piexif.load() 阶段就会抛 ValueError，无法作为统一入口。

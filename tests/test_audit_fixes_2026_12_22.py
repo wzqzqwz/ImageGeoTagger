@@ -870,8 +870,9 @@ class TestRound7GpxExportWaypointName:
         from models.gps_data import GpsPoint
 
         out = tmp_path / 'out.gpx'
+        import ui.native_dialog as native_dialog
         monkeypatch.setattr(
-            filedialog, 'asksaveasfilename', lambda **kw: str(out))
+            native_dialog, 'asksavefilename', lambda **kw: str(out))
         info_calls = []
         monkeypatch.setattr(
             rw.messagebox, 'showinfo',
@@ -905,8 +906,9 @@ class TestRound7GpxExportWaypointName:
         from models.gps_data import GpsPoint
 
         out = tmp_path / 'one.gpx'
+        import ui.native_dialog as native_dialog
         monkeypatch.setattr(
-            filedialog, 'asksaveasfilename', lambda **kw: str(out))
+            native_dialog, 'asksavefilename', lambda **kw: str(out))
         monkeypatch.setattr(rw.messagebox, 'showinfo', lambda *a, **k: None)
 
         obj = ResultsWindow.__new__(ResultsWindow)
