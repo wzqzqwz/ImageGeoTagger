@@ -1,9 +1,9 @@
 """第五十轮回归测试：播放显示区在窗口中最大化显示。
 
 覆盖：
-- `_resize_to_fit` 铺满缩放（小图放大、大图缩小、保持宽高比、至少一边贴边、
+- `_resize_to_fit` 适应显示区（只缩小不放大：小图保持原尺寸、大图等比缩小、
   不超过显示区、极小显示区不崩溃）
-- `load_slideshow_image` 非 RAW / RAW 小图放大铺满显示区
+- `load_slideshow_image` 非 RAW / RAW 小图按实际尺寸显示
 - `SlideshowWindow._maximize_window` 优先 state('zoomed')、失败回退整屏几何
 - `_initial_geometry` / `_display_size` 基本几何计算与回退
 """
@@ -77,18 +77,20 @@ def _new_slideshow(window=None, parent=None, display=None):
 
 def test_resize_to_fit_upscales_small_image_to_fill():
     out = sw._resize_to_fit(Image.new('RGB', (80, 40)), 400, 400)
-    assert out.size == (400, 200)
+    assert out.size == (80, 40)
     assert out.mode == 'RGB'
 
 
 def test_resize_to_fit_wide_image_fills_width():
+    # 宽 100 < 800 且高 25 < 600：不放大，保持原尺寸
     out = sw._resize_to_fit(Image.new('RGB', (100, 25)), 800, 600)
-    assert out.size == (800, 200)
+    assert out.size == (100, 25)
 
 
 def test_resize_to_fit_tall_image_fills_height():
+    # 高 400 < 600 且宽 100 < 800：不放大，保持原尺寸
     out = sw._resize_to_fit(Image.new('RGB', (100, 400)), 800, 600)
-    assert out.size == (150, 600)
+    assert out.size == (100, 400)
 
 
 def test_resize_to_fit_downscales_large_image_to_fill():
@@ -108,7 +110,12 @@ def test_resize_to_fit_never_exceeds_display_and_touches_an_edge(size):
     w, h = 320, 240
     out = sw._resize_to_fit(Image.new('RGB', size), w, h)
     assert out.width <= w and out.height <= h
-    assert out.width == w or out.height == h
+    if size[0] <= w and size[1] <= h:
+        # 小于显示区的图按实际尺寸显示（不放大）
+        assert (out.width, out.height) == size
+    else:
+        # 超出显示区的图等比缩小并至少一边贴边
+        assert out.width == w or out.height == h
 
 
 def test_resize_to_fit_handles_tiny_display_size():
@@ -117,7 +124,7 @@ def test_resize_to_fit_handles_tiny_display_size():
 
 
 # ---------------------------------------------------------------------------
-# load_slideshow_image：整条链输出已是铺满显示区的尺寸
+# load_slideshow_image：小图保持实际尺寸、大图缩小适应显示区
 # ---------------------------------------------------------------------------
 
 def test_load_slideshow_image_upscales_small_png_to_fill(tmp_path, monkeypatch):
@@ -130,15 +137,15 @@ def test_load_slideshow_image_upscales_small_png_to_fill(tmp_path, monkeypatch):
         sw.subprocess, 'run',
         lambda *a, **k: (_ for _ in ()).throw(AssertionError('不应调外部程序')))
     img = sw.load_slideshow_image(str(f), 800, 600)
-    assert img.size == (600, 600)
-    assert img.getpixel((300, 300)) == (200, 30, 30)
+    assert img.size == (100, 100)
+    assert img.getpixel((50, 50)) == (200, 30, 30)
 
 
 def test_load_slideshow_image_wide_small_png_fills_width(tmp_path, monkeypatch):
     f = _make_png(tmp_path / 'wide.png', (100, 25))
     monkeypatch.setattr(sw.platform, 'system', lambda: 'Linux')
     img = sw.load_slideshow_image(str(f), 800, 600)
-    assert img.size == (800, 200)
+    assert img.size == (100, 25)
 
 
 def test_raw_pillow_full_size_still_returns_without_extra_decoders(
@@ -164,9 +171,9 @@ def test_raw_pillow_small_thumbnail_fallback_is_upscaled_to_fill(
     monkeypatch.setattr(sw, 'get_exiftool_cached', lambda: (False, None))
     monkeypatch.setattr(sw.shutil, 'which', lambda name: None)
     img = sw.load_slideshow_image(str(f), 800, 600)
-    # 180x120（3:2）放大铺满 800x600 → 800x533
-    assert img.size == (800, 533)
-    r, g, b = img.getpixel((400, 266))
+    # 180x120 小于显示区：保持原始尺寸不放大
+    assert img.size == (180, 120)
+    r, g, b = img.getpixel((90, 60))
     assert g > 150 and r < 80
 
 

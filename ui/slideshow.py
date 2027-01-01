@@ -1,7 +1,8 @@
 """按顺序播放窗口
 
 从右键菜单选中的文件开始，按列表顺序依次播放后续媒体文件：
-  - 图像文件：多级解码后等比缩放到窗口内居中显示，到达设定间隔后自动切换到
+  - 图像文件：多级解码后大图等比缩小到窗口内、小于窗口的文件按实际尺寸居中
+    显示（只缩小不放大），到达设定间隔后自动切换到
     下一个文件；最后一个文件播完即停在最后一张（不循环）。正常显示过程中切换
     下一张时保留当前图像，待新图解码完成后直接刷新替换，不闪现「正在加载...」：
       1. Pillow 直接解码（JPEG/PNG/TIFF/BMP/GIF/WebP/TGA 等，自动按 EXIF 方向摆正）；
@@ -44,7 +45,9 @@ from config import (
     PIL_UNSUPPORTED_EXTENSIONS,
 )
 from ui import custom_msgbox as messagebox
-from utils.exif_utils import get_exiftool_cached, exiftool_command
+from utils.exif_utils import (
+    get_exiftool_cached, exiftool_command, _exiftool_path_arg,
+)
 from utils.i18n import _
 from utils.image_decoders import (
     decode_openexr, decode_radiance_hdr, decode_tiff_raw,
@@ -151,14 +154,18 @@ def _resampling_lanczos():
 
 
 def _resize_to_fit(img, max_width, max_height):
-    """EXIF 方向摆正 → 转 RGB → 等比缩放铺满显示区（可放大可缩小）→ 载入像素。"""
+    """EXIF 方向摆正 → 转 RGB → 只缩小不放大（小图保持实际尺寸）→ 载入像素。
+
+    宽和高均不超过显示区时保持原始像素尺寸，由显示控件居中显示；
+    宽或高超出显示区时等比缩小到显示区内。
+    """
     img = ImageOps.exif_transpose(img)
     if img.mode != 'RGB':
         img = img.convert('RGB')
     max_width = max(int(max_width), 1)
     max_height = max(int(max_height), 1)
     w, h = img.size
-    if w > 0 and h > 0 and (w != max_width or h != max_height):
+    if w > max_width or h > max_height:
         ratio = min(max_width / float(w), max_height / float(h))
         new_w = min(max_width, max(1, int(round(w * ratio))))
         new_h = min(max_height, max(1, int(round(h * ratio))))
@@ -198,10 +205,11 @@ def _decode_via_exiftool_preview(path, max_width, max_height):
     last_err = None
     si = get_startupinfo()
     candidates = []  # (像素面积, 标签名, 图像字节)
+    preview_path_arg = _exiftool_path_arg(path)
     for tag in _PREVIEW_TAG_ORDER:
         try:
             r = subprocess.run(
-                exiftool_command(tool, ['-b', f'-{tag}', path]),
+                exiftool_command(tool, ['-b', f'-{tag}', preview_path_arg]),
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 timeout=_stage_timeout(_EXIFTOOL_PREVIEW_TIMEOUT), startupinfo=si)
         except subprocess.TimeoutExpired:
@@ -321,7 +329,8 @@ def _decode_via_ffmpeg(path, max_width, max_height):
     h = max(int(max_height), 1)
     r = subprocess.run(
         [tool, '-nostdin', '-v', 'error', '-i', path, '-frames:v', '1',
-         '-vf', f'scale={w}:{h}:force_original_aspect_ratio=decrease',
+         # 目标宽高取 min(原尺寸, 显示区尺寸)，避免 ffmpeg 预先把小图放大
+         '-vf', f"scale='min(iw,{w})':'min(ih,{h})':force_original_aspect_ratio=decrease",
          '-f', 'image2pipe', '-vcodec', 'png', '-'],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         timeout=_stage_timeout(_EXTERNAL_DECODE_TIMEOUT),
@@ -333,7 +342,7 @@ def _decode_via_ffmpeg(path, max_width, max_height):
 
 
 def load_slideshow_image(path, max_width, max_height, budget_s=None):
-    """解码图像并按显示区等比缩放（放大或缩小铺满显示区），返回 RGB 模式的 PIL.Image。
+    """解码图像并适应显示区（大图等比缩小、小图按实际尺寸），返回 RGB 模式的 PIL.Image。
 
     多级解码：Pillow 直接解码失败后，依次尝试：
     - Radiance HDR / OpenEXR：自研纯 Python 解码（快，无需外部程序）；

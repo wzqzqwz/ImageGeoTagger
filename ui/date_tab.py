@@ -24,7 +24,9 @@ from utils.exif_utils import (
     extract_media_datetime_exiftool, jpeg_has_xmp,
     retry_pending_restores, has_pending_restore, format_write_error,
 )
-from config import ALL_MEDIA_EXTENSIONS, PIE_SUPPORTED_EXTENSIONS
+from config import (
+    ALL_MEDIA_EXTENSIONS, PIE_SUPPORTED_EXTENSIONS, SCAN_RESULT_EXTENSION,
+)
 from utils.io_pool import io_pool, IoPoolShutdownError
 from ui.dialogs import (
     EditShootingDateDialog, CompletionDialog
@@ -39,6 +41,10 @@ from utils.i18n import _, get_language
 from utils.logging_utils import log_exc, log_warning
 from utils.cleanup_utils import schedule_folder_cleanup, is_protected_backup_path
 from services.export_service import csv_safe
+from services.scan_result_service import (
+    export_date_scan_result, load_date_scan_result,
+    detect_scan_result_kind, SCAN_KIND_GEO,
+)
 from models.media_file import FileStatus, status_text, status_sort_key
 try:
     from tkinterdnd2 import DND_FILES
@@ -182,8 +188,9 @@ def _validate_new_filename(name, system=None):
     if system == 'Windows':
         if not re.match(r'^[^<>:"/\\|?*]+$', name):
             return _("文件名包含非法字符")
+        # Windows 同时保留 COM¹²³ / LPT¹²³（上标 ¹²³）设备名，一并拦截
         if name.endswith((' ', '.')) or re.match(
-                r'^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\..*)?$',
+                r'^(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(\..*)?$',
                 name, re.IGNORECASE):
             return _("文件名包含非法字符")
     elif system == 'Darwin':
@@ -316,11 +323,24 @@ def _dir_entries_key(dir_path):
 def _make_dir_entries(names):
     """把目录文件名列表整理为 (精确名集合, 小写名集合)。
 
-    额外保留小写集合以兼容 macOS/SMB 等大小写不敏感卷：目标名仅大小写
-    不同也视为已存在，与 os.path.exists 行为保持一致。
+    额外保留小写集合供大小写不敏感卷（Windows、默认 macOS、SMB 等）判重使用；
+    大小写敏感卷（如 Linux ext4/btrfs、大小写敏感 APFS）由
+    ``_dir_entries_case_insensitive`` 判定后只查精确集合，避免与 ``os.path.exists`` 分歧。
     """
     exact = set(names)
     return exact, {name.lower() for name in exact}
+
+
+def _dir_entries_case_insensitive(dir_path, sample_names, cache):
+    """返回按小写集合判重是否与 ``os.path.exists`` 一致（纯平台规则，零磁盘调用）。
+
+    - Windows / 默认 macOS：文件名查找大小写不敏感，返回 True 启用小写集合判重；
+    - Linux 等 POSIX：本地 ext4/btrfs/xfs 等卷大小写敏感，返回 False 只用精确集合，
+      与 worker 实时 ``os.path.exists`` 一致（Linux 挂载的大小写不敏感 SMB 盘等少数
+      场景由写入阶段 worker 实时 ``os.path.exists`` 与无覆盖重命名兜底，不为预览
+      增加任何 ``stat``/``exists`` 探测，保持预览纯内存查表性能）。
+    """
+    return bool(os.name == 'nt' or platform.system() in ('Windows', 'Darwin'))
 
 
 class DateTab:
@@ -590,6 +610,8 @@ class DateTab:
         self.log_text.insert(tk.END, _("6. 注意事项：") + "\n")
         self.log_text.insert(tk.END, _("   • 建议先使用试运行模式测试操作结果") + "\n")
         self.log_text.insert(tk.END, _("   • 重要文件请提前备份") + "\n\n")
+        self.log_text.insert(tk.END, _("   • 选择\"扫描结果\"文件类型保存日期扫描结果，之后可在扫描文件时导入以节省时间") + "\n")
+        self.log_text.insert(tk.END, _("   • 将之前导出的扫描结果文件（.igtscan）路径填入文件夹路径（或直接拖入该文件），点击\"扫描文件\"即可直接导入，跳过重复扫描") + "\n\n")
         self.log_text.insert(tk.END, _("========================================") + "\n\n")
         self.log_text.config(state='disabled')
         try:
@@ -601,16 +623,25 @@ class DateTab:
             self._on_mode_change()
 
     def browse_folder(self):
-        from ui.native_dialog import askdirectory
-        folder = askdirectory(parent=self.app.root,
-                              initialdir=self.selected_directory.get() or None,
-                              title=_("选择文件夹"))
+        from ui.native_dialog import ask_path
+        current = self.selected_directory.get()
+        # 路径栏填的是扫描结果文件时，以其所在目录作为起始目录
+        if current and not os.path.isdir(current):
+            current = os.path.dirname(current)
+        folder = ask_path(parent=self.app.root,
+                          initialdir=current or None,
+                          title=_("选择文件夹或扫描结果文件"),
+                          file_extensions=[SCAN_RESULT_EXTENSION])
         if folder:
             self.selected_directory.set(folder)
 
     def _on_folder_drop(self, event):
         for p in parse_dropped_paths(getattr(event, 'data', '')):
             if os.path.isdir(p):
+                self.selected_directory.set(p)
+                return
+            if (os.path.isfile(p)
+                    and p.lower().endswith(SCAN_RESULT_EXTENSION)):
                 self.selected_directory.set(p)
                 return
 
@@ -625,7 +656,7 @@ class DateTab:
             return
         if getattr(self, '_scanning', False):
             # 扫描中同样禁止切换，避免扫描结果状态与当前 UI 模式不一致
-            messagebox.showwarning(_("警告"), _("正在扫描中，请等待扫描完成"))
+            messagebox.showwarning(_("警告"), self._scan_busy_message())
             self.operation_mode.set(self._applied_mode)
             return
         self._applied_mode = self.operation_mode.get()
@@ -907,7 +938,7 @@ class DateTab:
             messagebox.showwarning(_("警告"), _("正在处理中，请等待当前任务完成"))
             return
         if getattr(self, '_scanning', False):
-            messagebox.showwarning(_("警告"), _("正在扫描中，请等待扫描完成"))
+            messagebox.showwarning(_("警告"), self._scan_busy_message())
             return
         if selected_paths is not None:
             items_to_remove = [str(p) for p in selected_paths]
@@ -992,7 +1023,7 @@ class DateTab:
             messagebox.showwarning(_("警告"), _("正在处理中，请等待当前任务完成"))
             return
         if getattr(self, '_scanning', False):
-            messagebox.showwarning(_("警告"), _("正在扫描中，请等待扫描完成"))
+            messagebox.showwarning(_("警告"), self._scan_busy_message())
             return
         # 主线程解析路径（Tk 调用不能在 worker 线程执行）；
         # 去重：同一路径被选中多次时只删除一次，避免重复删除误报失败。
@@ -1079,9 +1110,14 @@ class DateTab:
             self.app.post_to_ui(
                 lambda s=success, f=failed, p=paths_cb: self._apply_delete_results(s, f, p))
 
-        thread = threading.Thread(target=worker, daemon=True)
-        self.app.register_thread(thread)
-        thread.start()
+        try:
+            thread = threading.Thread(target=worker, daemon=True)
+            self.app.register_thread(thread)
+            thread.start()
+        except Exception:
+            # 启动阶段失败（线程耗尽/控件销毁等）必须释放全局互斥锁，避免永久卡死
+            self.app.release_processing()
+            raise
 
     def _apply_delete_results(self, success, failed, paths):
         try:
@@ -1121,7 +1157,7 @@ class DateTab:
             return
         if getattr(self, '_scanning', False):
             # 扫描中列表即将被替换：对旧快照改名会白做并让用户误以为成功
-            messagebox.showwarning(_("警告"), _("正在扫描中，请等待扫描完成"))
+            messagebox.showwarning(_("警告"), self._scan_busy_message())
             return
         if not file_info:
             return
@@ -1204,7 +1240,7 @@ class DateTab:
             messagebox.showwarning(_("警告"), _("正在处理中，请等待当前任务完成"))
             return
         if getattr(self, '_scanning', False):
-            messagebox.showwarning(_("警告"), _("正在扫描中，请等待扫描完成"))
+            messagebox.showwarning(_("警告"), self._scan_busy_message())
             return
         candidates = []
         if files is not None:
@@ -1273,7 +1309,10 @@ class DateTab:
             _entry = batch_exists_cache.get(_dir_key)
             if _entry is not None:
                 _xmp_name = os.path.basename(file_path) + '.xmp'
-                if _xmp_name not in _entry[0] and _xmp_name.lower() not in _entry[1]:
+                _ci = _dir_entries_case_insensitive(
+                    os.path.dirname(file_path), _entry[0], batch_exists_cache)
+                if _xmp_name not in _entry[0] and not (
+                        _ci and _xmp_name.lower() in _entry[1]):
                     sidecar_absent[file_path] = True
             to_rename.append((fi, file_path, new_fn))
         if not to_rename:
@@ -1296,8 +1335,13 @@ class DateTab:
         if not self.app.acquire_processing():
             messagebox.showwarning(_("警告"), _("其他任务正在处理中，请等待完成"))
             return
-        self._processing = True
-        self._set_ui_processing_state(True)
+        try:
+            self._processing = True
+            self._set_ui_processing_state(True)
+        except Exception:
+            self._processing = False
+            self.app.release_processing()
+            raise
 
         def worker():
             try:
@@ -1453,9 +1497,18 @@ class DateTab:
                     getattr(self, '_last_scan_folder', '') or '',
                     keep_backup_files=True)
 
-        thread = threading.Thread(target=worker, daemon=True)
-        self.app.register_thread(thread)
-        thread.start()
+        try:
+            thread = threading.Thread(target=worker, daemon=True)
+            self.app.register_thread(thread)
+            thread.start()
+        except Exception:
+            self._processing = False
+            try:
+                self._set_ui_processing_state(False)
+            except Exception:
+                log_exc()
+            self.app.release_processing()
+            raise
 
     def _apply_rename_results(self, items):
         """主线程统一写回批量重命名成功项并刷新预览（worker 不直接改写 fi）"""
@@ -1476,6 +1529,11 @@ class DateTab:
         if not folder:
             messagebox.showwarning(_("警告"), _("请先选择文件夹"))
             return
+        # 文件夹路径填的是扫描结果文件时，直接按导入处理（跳过逐文件日期扫描）
+        if (os.path.isfile(folder)
+                and folder.lower().endswith(SCAN_RESULT_EXTENSION)):
+            self.start_scan_import(folder)
+            return
         if not os.path.isdir(folder):
             # 目录不存在/不可访问时直接拦截，避免 os.walk 空结果把列表清空
             messagebox.showwarning(_("警告"), _("文件不存在: ") + folder)
@@ -1490,20 +1548,318 @@ class DateTab:
             messagebox.showwarning(_("警告"), _("其他任务正在处理中，请等待完成"))
             return
 
-        self._scanning = True
-        # 扫描期间禁用模式单选/处理/扫描等控件：扫描线程已快照模式值，
-        # 用户此时改模式会被 _on_mode_change 拦截（变量还原由该函数兜底），
-        # 直接禁用从根源上避免 UI 与扫描数据模式错位
-        self._set_ui_processing_state(True)
-        scan_mode = self.operation_mode.get()
-        scan_skip_with_date = self.skip_files_with_date.get()
-        scan_skip_existing = self.skip_existing.get()
-        thread = threading.Thread(
-            target=self._scan_thread,
-            args=(folder, scan_mode, scan_skip_with_date, scan_skip_existing))
-        thread.daemon = True
-        self.app.register_thread(thread)
-        thread.start()
+        try:
+            self._scanning = True
+            # 扫描期间禁用模式单选/处理/扫描等控件：扫描线程已快照模式值，
+            # 用户此时改模式会被 _on_mode_change 拦截（变量还原由该函数兜底），
+            # 直接禁用从根源上避免 UI 与扫描数据模式错位
+            self._set_ui_processing_state(True)
+            scan_mode = self.operation_mode.get()
+            scan_skip_with_date = self.skip_files_with_date.get()
+            scan_skip_existing = self.skip_existing.get()
+            thread = threading.Thread(
+                target=self._scan_thread,
+                args=(folder, scan_mode, scan_skip_with_date, scan_skip_existing))
+            thread.daemon = True
+            self.app.register_thread(thread)
+            thread.start()
+        except Exception:
+            # 拿锁后任一初始化/线程启动失败都必须回滚标志并释放全局锁
+            self._scanning = False
+            try:
+                self._set_ui_processing_state(False)
+            except Exception:
+                log_exc()
+            self.app.release_processing()
+            raise
+
+    def start_scan_import(self, filepath):
+        """启动后台线程导入日期扫描结果文件（.igtscan）
+
+        返回 True 表示日期页本地或路由目标页真正启动了导入线程；返回 False
+        表示未启动（扫描/处理/锁占用已提示、或目标正忙已提示、或已回退提示）。
+        """
+        if getattr(self, '_scanning', False):
+            messagebox.showwarning(_("警告"), self._scan_busy_message())
+            return False
+        if getattr(self, '_processing', False):
+            messagebox.showwarning(_("警告"), _("正在处理中，请等待当前任务完成"))
+            return False
+        if not filepath or not os.path.isfile(filepath):
+            messagebox.showwarning(_("警告"), _("文件不存在: ") + str(filepath))
+            return False
+        # 若传入的是地理位置页的扫描结果：自动切换到「地理位置处理」标签页
+        # 并直接导入使用该文件；切换不可用时回退提示文件适用位置与用法
+        if detect_scan_result_kind(filepath) == SCAN_KIND_GEO:
+            route_state = self._route_scan_result_to_geo(filepath)
+            if route_state in ('started', 'handled'):
+                return route_state == 'started'
+            msg = _("此文件是「{0}」的扫描结果，请在「{0}」标签页导入").format(
+                _("地理位置处理"))
+            if getattr(self, 'status_var', None) is not None:
+                self.status_var.set(msg)
+            messagebox.showinfo(_("提示"), msg, parent=self.app.root)
+            return False
+        if not self.app.acquire_processing():
+            messagebox.showwarning(_("警告"), _("其他任务正在处理中，请等待完成"))
+            return False
+
+        try:
+            # 守卫与全局锁全部通过后再同步路径栏（失败分支不覆盖原路径）
+            self.selected_directory.set(filepath)
+            self._scanning = True
+            self._importing = True
+            scan_mode = self.operation_mode.get()
+            scan_skip_with_date = self.skip_files_with_date.get()
+            scan_skip_existing = self.skip_existing.get()
+            self.status_var.set(_("正在导入扫描结果..."))
+            self.progress_var.set(0)
+            self._set_ui_processing_state(True)
+            self._append_log(_("正在导入扫描结果...") + "\n")
+            thread = threading.Thread(
+                target=self._import_scan_result_thread,
+                args=(filepath, scan_mode, scan_skip_with_date, scan_skip_existing),
+                daemon=True)
+            self.app.register_thread(thread)
+            thread.start()
+        except Exception:
+            self._scanning = False
+            self._importing = False
+            self.app.release_processing()
+            self._set_ui_processing_state(False)
+            raise
+        return True
+
+    def _route_scan_result_to_geo(self, filepath):
+        """把地理位置页 .igtscan 自动转发到地理页并启动导入（主线程执行）。
+
+        返回三态：'started'（目标已启动导入）、'handled'（目标正忙/拒绝，已给出
+        明确提示，无需再弹适用说明）、'fallback'（目标页缺失或切换异常，由调用方
+        回退展示「该文件适用于哪个标签页」说明）。绝不因转发失败覆盖目标路径栏。
+        """
+        target_tab = getattr(self.app, 'geo_tab', None)
+        if target_tab is None:
+            return 'fallback'
+
+        def _warn(title, text):
+            # 忙提示弹窗自身异常不改变 busy/'handled' 语义，避免误报格式归属
+            try:
+                messagebox.showwarning(title, text)
+            except Exception:
+                log_exc()
+
+        is_running = getattr(target_tab, 'is_thread_running', None)
+        if callable(is_running) and is_running():
+            _warn(_("处理中"), _("请等待当前任务完成"))
+            return 'handled'
+        # 全局锁可能被导出 worker 等不设 current_thread 的任务持有：
+        # 在切标签页前先检查，避免切过去后才被目标 acquire_processing 拒绝
+        app_lock = getattr(self.app, 'lock', None)
+        if app_lock is not None:
+            with app_lock:
+                lock_busy = bool(getattr(self.app, 'is_processing', False))
+        else:
+            lock_busy = bool(getattr(self.app, 'is_processing', False))
+        if lock_busy:
+            _warn(_("警告"), _("其他任务正在处理中，请等待完成"))
+            return 'handled'
+        notebook = None
+        try:
+            notebook = getattr(self.app, 'notebook', None)
+            if notebook is not None:
+                notebook.select(target_tab.frame)
+            started = target_tab.start_scan_import(filepath)
+            if started is False:
+                # 目标内部守卫/全局锁拒绝并已给出具体原因：保持目标路径栏不变，
+                # 并恢复源标签页选择
+                self._restore_route_source_tab(notebook)
+                return 'handled'
+            # 幂等路径回写仅兼容 Mock 替身；目标已启动后此处失败不回滚路由结果
+            try:
+                target_tab.geo_selected_directory.set(filepath)
+            except Exception:
+                log_exc()
+            return 'started'
+        except Exception:
+            log_exc()
+            self._restore_route_source_tab(notebook)
+            return 'fallback'
+
+    def _restore_route_source_tab(self, notebook):
+        """跨页转发未成功启动时恢复源标签页选择，避免留在目标页却提示去目标页"""
+        src_frame = getattr(self, 'frame', None)
+        if notebook is None or src_frame is None:
+            return
+        try:
+            notebook.select(src_frame)
+        except Exception:
+            log_exc()
+
+    def _scan_busy_message(self):
+        """_scanning 期间按钮拦截提示：导入中显示导入文案而非「正在扫描中」"""
+        if getattr(self, '_importing', False):
+            return _("正在导入扫描结果...")
+        return _("正在扫描中，请等待扫描完成")
+
+    def _update_import_progress(self, done_dirs, total_dirs):
+        """主线程更新导入目录索引构建进度（后台慢速 listdir 循环节流投递）"""
+        pct = (done_dirs / total_dirs * 100) if total_dirs else 100.0
+        self.progress_var.set(pct)
+        self.status_var.set(
+            _("正在导入扫描结果...") + f" {done_dirs}/{total_dirs}")
+
+    def _apply_import_results(self, rows, dir_entries, source_folder,
+                              status_msg, summary):
+        """主线程单次回调原子应用导入结果（列表、目录索引、来源目录、预览）"""
+        self.files_to_process = rows
+        self._dir_entries_cache = dir_entries
+        self._pending_preview_dir_entries = None
+        self._last_scan_folder = source_folder
+        self._update_preview()
+        self.status_var.set(status_msg)
+        self.progress_var.set(100)
+        self._append_log(summary)
+
+    def _fail_import_scan(self, reason):
+        """主线程统一提示导入失败（保留原列表与目录索引）"""
+        self.status_var.set(_("失败: ") + reason)
+        messagebox.showerror(
+            _("错误"), _("导入扫描结果时出错: ") + reason)
+
+    def _finish_scan_import_ui(self):
+        """主线程收尾：先复位忙碌标志再恢复控件，后续回调释放全局互斥锁"""
+        self._scanning = False
+        self._importing = False
+        self._set_ui_processing_state(False)
+
+    def _import_scan_result_thread(self, filepath, scan_mode,
+                                   scan_skip_with_date, scan_skip_existing):
+        """后台读取 .igtscan 并在内存构表，主线程单次回调原子替换并刷新预览。
+
+        不对媒体文件逐个 stat 或读 EXIF；仅在后台线程对每个涉及的目录做
+        一次 os.listdir 收集完整目录项（含 .xmp/非媒体文件/子目录），保证
+        预填的 _dir_entries_cache 不会误判 sidecar_absent 或同名冲突。
+        目录当前不可列举时不写入残缺索引，交由 _path_exists 按需兜底。
+        worker 线程不直接改写 self 的列表/索引/UI 标志，失败时保留原数据。
+        """
+        try:
+            if getattr(self.app, '_closing', False):
+                return
+            records, meta = load_date_scan_result(filepath)
+            parent_dirs = set()
+            rows = []
+            for rec in records:
+                path = rec['path']
+                filename = rec['filename']
+                original_date = rec['original_date']
+                new_date = rec['new_date']
+                parent_dir = os.path.dirname(path)
+                if parent_dir:
+                    parent_dirs.add(parent_dir)
+
+                manual_edit = bool(rec.get('manual_edit_date'))
+                manual_ren = bool(rec.get('manual_rename'))
+                saved_status = rec.get('status')
+                if saved_status in (FileStatus.MANUALLY_RENAMED,
+                                    FileStatus.MANUALLY_EDITED):
+                    # 兼容状态枚举在但布尔标志缺失的旧数据
+                    manual_ren = manual_ren or saved_status == FileStatus.MANUALLY_RENAMED
+                    manual_edit = manual_edit or saved_status == FileStatus.MANUALLY_EDITED
+
+                if rec.get('scan_error'):
+                    # 扫描阶段读取失败的占位记录保持 FAILED，不按模式降级
+                    status = FileStatus.FAILED
+                elif manual_ren:
+                    status = (saved_status if isinstance(saved_status, FileStatus)
+                              else FileStatus.MANUALLY_RENAMED)
+                elif manual_edit:
+                    status = (saved_status if isinstance(saved_status, FileStatus)
+                              else FileStatus.MANUALLY_EDITED)
+                else:
+                    existing = _parse_original_date_dt(original_date)
+                    if scan_mode == "change_date":
+                        status = _classify_change_date(
+                            existing, bool(new_date), scan_skip_existing)
+                    else:
+                        if (scan_skip_with_date
+                                and parse_datetime_from_filename(filename)):
+                            status = FileStatus.SKIPPED
+                        elif existing is None or existing == datetime.min:
+                            status = FileStatus.SKIPPED
+                        else:
+                            status = FileStatus.PENDING_RENAME
+
+                fi = {
+                    'path': path,
+                    'filename': filename,
+                    'original_date': original_date,
+                    'new_date': new_date,
+                    'status': status,
+                    'file_size': rec.get('file_size'),
+                }
+                if manual_edit:
+                    fi['manual_edit_date'] = True
+                if manual_ren:
+                    fi['manual_rename'] = True
+                if rec.get('scan_error'):
+                    fi['scan_error'] = True
+                    fi['status_detail'] = rec.get('status_detail', '')
+                rows.append(fi)
+
+            # 后台线程一次性收集目录全部条目（与正常扫描 list(fs)+child_dirs
+            # 口径一致），格式 dict[dir, (set(exact), set(lower))]，供主线程
+            # 预览/批量预检 O(1) 查重而无需再向网络盘 listdir
+            dir_entries = {}
+            total_dirs = len(parent_dirs)
+            last_prog_ts = time.monotonic()
+            for done_idx, _d in enumerate(sorted(parent_dirs), 1):
+                # 每轮迭代检查关窗标志：纯读取导入在慢速网络盘多目录场景下
+                # 也能快速响应退出，不再继续向无关闭循环外列目录
+                if getattr(self.app, '_closing', False):
+                    return
+                try:
+                    _names = os.listdir(_d)
+                except OSError:
+                    # 目录不可列举（移动/卸载/权限）：不写入残缺索引，
+                    # _path_exists 未命中缓存时会自行 listdir/stat 兜底
+                    continue
+                _exact, _lower = _make_dir_entries(_names)
+                dir_entries[_d] = (set(_exact), set(_lower))
+                # 时间节流进度投递（>=0.2s 一次且不抢在最终应用回调之前占据
+                # 首槽位）：快目录无额外回调，慢 SMB 目录持续反馈进度
+                now = time.monotonic()
+                if total_dirs and done_idx < total_dirs and now - last_prog_ts >= 0.2:
+                    last_prog_ts = now
+                    self.app.post_to_ui(
+                        lambda d=done_idx, n=total_dirs:
+                        self._update_import_progress(d, n))
+
+            source_folder = meta.get('source_folder') or ''
+            total = len(rows)
+            status_msg = (
+                _("导入完成: ") + str(total) + _(" 个文件"))
+            summary = _("===== 扫描结果导入摘要 =====") + "\n"
+            summary += _("来源文件") + ": " + os.path.basename(filepath) + "\n"
+            if source_folder:
+                summary += _("原扫描文件夹") + ": " + source_folder + "\n"
+            summary += _("导入完成: ") + str(total) + _(" 个文件") + "\n\n"
+
+            if getattr(self.app, '_closing', False):
+                return
+            self.app.post_to_ui(
+                lambda r=rows, de=dir_entries, sf=source_folder, sm=status_msg, s=summary:
+                self._apply_import_results(r, de, sf, sm, s))
+        except Exception as e:
+            log_exc()
+            reason = format_write_error(e, filepath, action='read')
+            if not getattr(self.app, '_closing', False):
+                self.app.post_to_ui(lambda r=reason: self._fail_import_scan(r))
+        finally:
+            if not getattr(self.app, '_closing', False):
+                # 先投递解锁回调（复位 _scanning/_importing 并恢复控件），
+                # 与 _scan_thread 一致在队列末尾释放全局处理互斥锁
+                self.app.post_to_ui(self._finish_scan_import_ui)
+                self.app.post_to_ui(self.app.release_processing)
 
     def _scan_thread(self, folder, scan_mode, scan_skip_with_date,
                      scan_skip_existing=True):
@@ -2061,7 +2417,8 @@ class DateTab:
                 self._dir_entries_cache = store
             store[parent] = (set(entry[0]), set(entry[1]))
         exact, lower = entry
-        exists = name in exact or name.lower() in lower
+        ci = _dir_entries_case_insensitive(parent, exact, cache)
+        exists = name in exact or (ci and name.lower() in lower)
         cache[path] = exists
         return exists
 
@@ -2193,7 +2550,7 @@ class DateTab:
             messagebox.showwarning(_("警告"), _("正在处理中，请等待当前任务完成"))
             return
         if getattr(self, '_scanning', False):
-            messagebox.showwarning(_("警告"), _("正在扫描中，请等待扫描完成"))
+            messagebox.showwarning(_("警告"), self._scan_busy_message())
             return
         if not self.files_to_process:
             messagebox.showwarning(_("警告"), _("请先扫描文件"))
@@ -2202,23 +2559,33 @@ class DateTab:
         if not self.app.acquire_processing():
             messagebox.showwarning(_("警告"), _("其他任务正在处理中，请等待完成"))
             return
-        self._processing = True
-        self._stop_event = threading.Event()
-        self._main_task_running = True
-        dry_run = self.dry_run.get()
-        operation_mode = self.operation_mode.get()
-        skip_existing = self.skip_existing.get()
-        rename_prefix_val = self.rename_prefix.get()
-        rename_suffix_val = self.rename_suffix.get()
-        self.date_renamer.dry_run = dry_run
-        self._set_ui_processing_state(True)
-        thread = threading.Thread(
-            target=self._process_thread,
-            args=(dry_run, operation_mode, skip_existing,
-                  rename_prefix_val, rename_suffix_val, self._stop_event))
-        thread.daemon = True
-        self.app.register_thread(thread)
-        thread.start()
+        try:
+            self._processing = True
+            self._stop_event = threading.Event()
+            self._main_task_running = True
+            dry_run = self.dry_run.get()
+            operation_mode = self.operation_mode.get()
+            skip_existing = self.skip_existing.get()
+            rename_prefix_val = self.rename_prefix.get()
+            rename_suffix_val = self.rename_suffix.get()
+            self.date_renamer.dry_run = dry_run
+            self._set_ui_processing_state(True)
+            thread = threading.Thread(
+                target=self._process_thread,
+                args=(dry_run, operation_mode, skip_existing,
+                      rename_prefix_val, rename_suffix_val, self._stop_event))
+            thread.daemon = True
+            self.app.register_thread(thread)
+            thread.start()
+        except Exception:
+            self._processing = False
+            self._main_task_running = False
+            try:
+                self._set_ui_processing_state(False)
+            except Exception:
+                log_exc()
+            self.app.release_processing()
+            raise
 
     def _original_process_btn_text(self):
         mode_var = getattr(self, 'operation_mode', None)
@@ -2644,7 +3011,7 @@ class DateTab:
             messagebox.showwarning(_("警告"), _("正在处理中，请等待当前任务完成"))
             return
         if getattr(self, '_scanning', False):
-            messagebox.showwarning(_("警告"), _("正在扫描中，请等待扫描完成"))
+            messagebox.showwarning(_("警告"), self._scan_busy_message())
             return
         self.files_to_process = []
         self._update_preview()
@@ -2658,7 +3025,7 @@ class DateTab:
             messagebox.showwarning(_("警告"), _("正在处理中，请等待当前任务完成"))
             return
         if getattr(self, '_scanning', False):
-            messagebox.showwarning(_("警告"), _("正在扫描中，请等待扫描完成"))
+            messagebox.showwarning(_("警告"), self._scan_busy_message())
             return
         files_to_process = []
         skipped_no_date = []
@@ -2742,8 +3109,13 @@ class DateTab:
             return
         # 与 _batch_rename_items 一致：置位 _processing 并禁用 UI，
         # 防止 worker 写 fi 状态与主线程模式切换/右键操作互相覆盖
-        self._processing = True
-        self._set_ui_processing_state(True)
+        try:
+            self._processing = True
+            self._set_ui_processing_state(True)
+        except Exception:
+            self._processing = False
+            self.app.release_processing()
+            raise
 
         def process_one(fi):
             fp = fi.get('path', '')
@@ -2864,9 +3236,18 @@ class DateTab:
                 self.app.post_to_ui(lambda: self._set_ui_processing_state(False))
                 self.app.post_to_ui(self.app.release_processing)
 
-        t = threading.Thread(target=process, daemon=True)
-        self.app.register_thread(t)
-        t.start()
+        try:
+            t = threading.Thread(target=process, daemon=True)
+            self.app.register_thread(t)
+            t.start()
+        except Exception:
+            self._processing = False
+            try:
+                self._set_ui_processing_state(False)
+            except Exception:
+                log_exc()
+            self.app.release_processing()
+            raise
 
     def _apply_batch_date_moves(self, moves):
         """主线程加锁回填批量改日期结果（worker 线程只写磁盘）"""
@@ -2886,7 +3267,7 @@ class DateTab:
             messagebox.showwarning(_("警告"), _("正在处理中，请等待当前任务完成"))
             return
         if getattr(self, '_scanning', False):
-            messagebox.showwarning(_("警告"), _("正在扫描中，请等待扫描完成"))
+            messagebox.showwarning(_("警告"), self._scan_busy_message())
             return
         if getattr(self, '_exporting', False):
             messagebox.showwarning(_("警告"), _("正在导出，请稍候"))
@@ -2898,9 +3279,12 @@ class DateTab:
         import csv
         from ui.native_dialog import asksavefilename
         filename = asksavefilename(
-            title=_("保存文件"),
+            title=_("导出结果"),
             defaultextension=".csv",
-            filetypes=[(_("CSV文件"), "*.csv"), (_("文本文件"), "*.txt"), (_("所有文件"), "*.*")],
+            filetypes=[(_("CSV文件"), "*.csv"), (_("文本文件"), "*.txt"),
+                       (_("扫描结果"), "*" + SCAN_RESULT_EXTENSION),
+                       (_("所有文件"), "*.*")],
+            initialdir=(getattr(self, '_last_scan_folder', '') or None),
             parent=self.app.root)
         if not filename:
             return
@@ -2922,7 +3306,11 @@ class DateTab:
 
         def worker():
             try:
-                if ext == '.txt':
+                if ext == SCAN_RESULT_EXTENSION:
+                    export_date_scan_result(
+                        filename, snapshot,
+                        source_folder=getattr(self, '_last_scan_folder', '') or '')
+                elif ext == '.txt':
                     with open(filename, 'w', encoding='utf-8', newline='') as f:
                         f.write(_("媒体文件处理结果报告") + "\n")
                         f.write("=" * 60 + "\n\n")
@@ -2951,7 +3339,7 @@ class DateTab:
                     _("成功"), _("文件已保存到:\n") + filename))
             except Exception as e:
                 log_exc()
-                reason = format_write_error(e)
+                reason = format_write_error(e, filename)
                 self.app.post_to_ui(lambda reason=reason: messagebox.showerror(
                     _("错误"), _("导出失败:\n") + reason))
             finally:

@@ -605,5 +605,11 @@
   "   • 将之前导出的扫描结果文件（.igtscan）路径填入文件夹路径（或直接拖入该文件），点击\"提取图像信息\"即可直接导入，跳过重复扫描": "   • Escriba la ruta de un archivo de resultado de escaneo (.igtscan) exportado anteriormente en el campo de carpeta (o arrastre el archivo) y haga clic en «Extraer información» para importarlo directamente sin volver a escanear",
   "   • 点击\"浏览...\"按钮选择包含图像文件的文件夹或之前导出的扫描结果文件（.igtscan）": "   • Haga clic en «Examinar...» para elegir una carpeta con imágenes o un archivo de resultado de escaneo exportado anteriormente (.igtscan)",
   "选择文件夹或扫描结果文件": "Elegir una carpeta o un archivo de resultado de escaneo",
-  "格式:": "Formato:"
+  "格式:": "Formato:",
+  "   • 选择\"扫描结果\"文件类型保存日期扫描结果，之后可在扫描文件时导入以节省时间": "   • Elija el tipo de archivo «Resultado del escaneo» para guardar los resultados de escaneo de fechas y luego impórtelos al escanear archivos para ahorrar tiempo",
+  "   • 将之前导出的扫描结果文件（.igtscan）路径填入文件夹路径（或直接拖入该文件），点击\"扫描文件\"即可直接导入，跳过重复扫描": "   • Escriba la ruta de un archivo de resultado de escaneo (.igtscan) exportado anteriormente en el campo de carpeta (o arrastre el archivo) y haga clic en «Escanear archivos» para importarlo directamente sin volver a escanear",
+  "此文件是「{0}」的扫描结果，请在「{0}」标签页导入": "Este archivo es un resultado de escaneo de «{0}». Impórtelo en la pestaña «{0}».",
+  "当前正在导入扫描结果（仅读取文件，不会修改文件）。\n确定要退出吗？": "Importando resultados de escaneo (solo lectura, no se modifican archivos).\n¿Desea salir?",
+  "没有读取权限": "sin permiso de lectura",
+  "读取失败（详情见日志）": "Error de lectura (consulte el registro para más detalles)"
 }

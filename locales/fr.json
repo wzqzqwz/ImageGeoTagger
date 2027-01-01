@@ -605,5 +605,11 @@
   "   • 将之前导出的扫描结果文件（.igtscan）路径填入文件夹路径（或直接拖入该文件），点击\"提取图像信息\"即可直接导入，跳过重复扫描": "   • Saisissez le chemin d'un fichier de résultat de scan (.igtscan) exporté précédemment dans le champ du dossier (ou déposez le fichier), puis cliquez sur « Extraire les infos » pour l'importer directement sans rescanner",
   "   • 点击\"浏览...\"按钮选择包含图像文件的文件夹或之前导出的扫描结果文件（.igtscan）": "   • Cliquez sur « Parcourir... » pour choisir un dossier contenant des images ou un fichier de résultat de scan exporté précédemment (.igtscan)",
   "选择文件夹或扫描结果文件": "Choisir un dossier ou un fichier de résultat de scan",
-  "格式:": "Format :"
+  "格式:": "Format :",
+  "   • 选择\"扫描结果\"文件类型保存日期扫描结果，之后可在扫描文件时导入以节省时间": "   • Choisissez le type de fichier « Résultat du scan » pour enregistrer les résultats d'analyse des dates, puis importez-les lors de l'analyse des fichiers pour gagner du temps",
+  "   • 将之前导出的扫描结果文件（.igtscan）路径填入文件夹路径（或直接拖入该文件），点击\"扫描文件\"即可直接导入，跳过重复扫描": "   • Saisissez le chemin d'un fichier de résultat de scan (.igtscan) exporté précédemment dans le champ du dossier (ou déposez le fichier), puis cliquez sur « Analyser les fichiers » pour l'importer directement sans rescanner",
+  "此文件是「{0}」的扫描结果，请在「{0}」标签页导入": "Ce fichier est un résultat d'analyse de « {0} ». Veuillez l'importer dans l'onglet « {0} ».",
+  "当前正在导入扫描结果（仅读取文件，不会修改文件）。\n确定要退出吗？": "Importation des résultats d'analyse en cours (lecture seule, aucun fichier modifié).\nVoulez-vous quitter ?",
+  "没有读取权限": "pas d’autorisation de lecture",
+  "读取失败（详情见日志）": "Échec de la lecture (voir le journal pour plus de détails)"
 }

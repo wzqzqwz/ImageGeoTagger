@@ -83,8 +83,8 @@ def test_small_preview_alone_is_upscaled_to_fill_display(tmp_path, monkeypatch):
     small = _jpeg_bytes((160, 120))
     _exiftool_stub(monkeypatch, {'PreviewImage': small, 'JpgFromRaw': b''})
     img = sw.load_slideshow_image(str(f), 800, 600)
-    # JpgFromRaw 缺失时回退 PreviewImage，并放大铺满显示区
-    assert img.size == (800, 600)
+    # JpgFromRaw 缺失时回退 PreviewImage，小于显示区按实际尺寸显示
+    assert img.size == (160, 120)
 
 
 def test_previewimage_larger_than_jpgfromraw_is_chosen(tmp_path, monkeypatch):
@@ -107,7 +107,7 @@ def test_corrupt_large_preview_falls_back_to_decodable_preview(
     good = _jpeg_bytes((320, 240))
     _exiftool_stub(monkeypatch, {'PreviewImage': good, 'JpgFromRaw': corrupt})
     img = sw.load_slideshow_image(str(f), 600, 600)
-    assert img.size == (600, 450)  # 320x240 放大铺满 600x600 显示区
+    assert img.size == (320, 240)  # 320x240 小于显示区，按实际尺寸显示
 
 
 def test_all_previews_unusable_raises_from_helper(tmp_path, monkeypatch):

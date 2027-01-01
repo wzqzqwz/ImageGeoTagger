@@ -313,11 +313,21 @@ class MainWindow:
                 alive = [t for t in self.background_threads if _thread_is_alive(t)]
             if alive:
                 # 任务卡死（如 ExifTool 子进程挂起）时用户无法退出，
-                # 提供明确风险提示的强制退出途径，默认不强制
+                # 提供明确风险提示的强制退出途径，默认不强制。
+                # 纯读取的扫描结果导入不写文件，不提示「写入中断造成数据损坏」
+                dt_tab = getattr(self, 'date_tab', None)
+                gt_tab = getattr(self, 'geo_tab', None)
+                pure_import_only = (
+                    (bool(getattr(dt_tab, '_importing', False))
+                     or bool(getattr(gt_tab, '_importing', False)))
+                    and not getattr(dt_tab, '_processing', False)
+                    and not getattr(gt_tab, '_geo_process_active', False))
+                close_prompt = (
+                    _("当前正在导入扫描结果（仅读取文件，不会修改文件）。\n确定要退出吗？")
+                    if pure_import_only else
+                    _("仍有任务正在处理中。\n强制退出可能中断文件写入并造成数据损坏。\n确定要强制退出吗？"))
                 force = messagebox.askyesno(
-                    _("警告"),
-                    _("仍有任务正在处理中。\n强制退出可能中断文件写入并造成数据损坏。\n确定要强制退出吗？"),
-                    parent=self.root)
+                    _("警告"), close_prompt, parent=self.root)
                 if not force:
                     return
                 self._closing = True

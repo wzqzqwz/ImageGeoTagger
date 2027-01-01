@@ -1,8 +1,17 @@
-"""扫描结果导入/导出服务（地理位置处理页）
+"""扫描结果导入/导出服务（地理位置处理页与日期处理页）
 
-将「提取图像信息」阶段得到的结果（文件拍摄日期、GPS、分类与 GPX 轨迹点）
-保存为扫描结果文件（扩展名 .igtscan，JSON 内容），之后可在同一页导入，
-跳过对大量文件的重复扫描/元数据提取，尤其适用于网络盘或大批量文件场景。
+地理位置页：将「提取图像信息」阶段得到的结果（文件拍摄日期、GPS、分类与
+GPX 轨迹点）保存为扫描结果文件（扩展名 .igtscan，JSON 内容），之后可在
+同一页导入，跳过对大量文件的重复扫描/元数据提取，尤其适用于网络盘或大批量
+文件场景。
+
+日期页：使用独立的 ``imagegeotagger-date-scan-result`` 格式标识保存逐文件的
+``original_date``（EXIF/元数据拍摄日期）、``new_date``（文件名解析日期）、
+文件大小、读取失败占位标记以及 ``manual_edit_date``/``manual_rename``/``status``；
+导入时不逐文件 stat/读 EXIF（仅后台按目录一次 listdir 构建完整名称索引），普通
+记录按当前操作模式重新计算状态，手动编辑/重命名记录保留手动标记与状态以免被
+自动覆盖。两类 .igtscan 通过 format 字段严格区分，互不混用，避免把仅含日期
+语义的文件误当 GPS 扫描结果导入。
 
 格式（version 1）：
     {
@@ -26,16 +35,27 @@
 import json
 import math
 import os
+import re
+import tempfile
 from datetime import datetime
 
 from models.gps_data import GpsPoint
-from models.media_file import MediaFileInfo
+from models.media_file import FileStatus, MediaFileInfo
 from services.media_scanner import _sort_key
 from utils.datetime_utils import parse_any_datetime
 from utils.i18n import _
 
 SCAN_RESULT_FORMAT = 'imagegeotagger-scan-result'
+DATE_SCAN_RESULT_FORMAT = 'imagegeotagger-date-scan-result'
 SCAN_RESULT_VERSION = 1
+
+SCAN_KIND_GEO = 'geo'
+SCAN_KIND_DATE = 'date'
+# 两个导出器都把 format 作为 JSON 第一个字段写出，主线程只需读头部少量字符
+_FORMAT_HEAD_CHARS = 8192
+_FORMAT_HEAD_RE = re.compile(
+    r'"format"\s*:\s*"(' + re.escape(SCAN_RESULT_FORMAT) + '|'
+    + re.escape(DATE_SCAN_RESULT_FORMAT) + r')"')
 
 
 class ScanResultError(ValueError):
@@ -44,6 +64,77 @@ class ScanResultError(ValueError):
     def __init__(self, message):
         super().__init__(message)
         self.user_message = message
+
+
+def detect_scan_result_kind(filepath):
+    """探测 .igtscan 文件属于哪个标签页（'geo' / 'date' / None）。
+
+    只读文件头部少量文本并按精确格式字面量匹配（两个导出器均把 format 放在
+    首字段），避免在 UI 主线程对网络盘大文件全量 json.load 并与后台 loader
+    重复解析。若 format 不在头部、文件不可读或非本程序已知格式，返回 None
+    （交由后台正式 load_* 报告具体错误或给出跨标签适用说明），绝不抛异常。
+    """
+    if not filepath:
+        return None
+    try:
+        with open(filepath, 'r', encoding='utf-8') as f:
+            head = f.read(_FORMAT_HEAD_CHARS)
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    m = _FORMAT_HEAD_RE.search(head)
+    if not m:
+        return None
+    fmt = m.group(1)
+    if fmt == SCAN_RESULT_FORMAT:
+        return SCAN_KIND_GEO
+    if fmt == DATE_SCAN_RESULT_FORMAT:
+        return SCAN_KIND_DATE
+    return None
+
+
+def _basename_of(path):
+    """取文件路径的 basename（忽略外部文件可能不一致的 filename 字段）
+
+    同时兼容 '/' 与 '\\' 分隔符：Windows 导出的 .igtscan（反斜杠路径）在
+    macOS/Linux 导入时，posixpath.basename 不会把 '\\' 当路径分隔符，会把整条
+    路径误当文件名；反之 Windows 的 ntpath 已兼容正斜杠。统一按两种分隔符切分，
+    保证跨机器/跨系统导入与导出时文件名一致。
+    """
+    s = str(path).strip().rstrip('/\\')
+    parts = re.split(r'[/\\]', s) if s else []
+    base = parts[-1] if parts and parts[-1] else ''
+    return base or str(path)
+
+
+def _atomic_dump_json(filepath, data):
+    """原子写入 JSON：先写同目录临时文件再 os.replace，失败保留原目标文件"""
+    target = os.fspath(filepath)
+    target_dir = os.path.dirname(os.path.abspath(target)) or '.'
+    fd, tmp_path = tempfile.mkstemp(
+        dir=target_dir, prefix='.igtscan-', suffix='.tmp')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8', newline='') as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        try:
+            mode = (os.stat(target).st_mode & 0o777
+                    if os.path.exists(target) else 0o644)
+            os.chmod(tmp_path, mode)
+        except OSError:
+            pass
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _wrong_tab_scan_result_error(target_tab_label):
+    """跨标签误导入 .igtscan 时的可读提示：说明适用标签页与用法而非误报损坏"""
+    return ScanResultError(
+        _("此文件是「{0}」的扫描结果，请在「{0}」标签页导入").format(
+            target_tab_label))
 
 
 def _invalid_format_error():
@@ -93,7 +184,7 @@ def _serialize_file(item):
     path = _get_val(item, 'path', '') or ''
     filename = _get_val(item, 'filename', '') or ''
     if not filename and path:
-        filename = os.path.basename(path)
+        filename = _basename_of(path)
     return {
         'filename': filename,
         'path': path,
@@ -140,8 +231,7 @@ def export_scan_result(filepath, a_list, b_list, gps_data,
         'files_without_location': [_serialize_file(i) for i in (b_list or [])],
         'gps_track_data': [_serialize_point(p) for p in (gps_data or [])],
     }
-    with open(filepath, 'w', encoding='utf-8', newline='') as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
+    _atomic_dump_json(filepath, data)
 
 
 def _parse_optional_number(value, min_value=None, max_value=None):
@@ -165,9 +255,8 @@ def _parse_file_record(rec):
     path = rec.get('path')
     if not isinstance(path, str) or not path.strip():
         raise _invalid_format_error()
-    filename = rec.get('filename')
-    if not isinstance(filename, str) or not filename:
-        filename = os.path.basename(path)
+    # 以 path 的实际 basename 为准，避免外部 JSON 的 filename 与真实路径不一致
+    filename = _basename_of(path)
     raw_dt = rec.get('datetime')
     if raw_dt is None:
         dt = None
@@ -240,7 +329,11 @@ def load_scan_result(filepath):
     except (json.JSONDecodeError, UnicodeDecodeError):
         raise _invalid_format_error()
 
-    if not isinstance(data, dict) or data.get('format') != SCAN_RESULT_FORMAT:
+    if not isinstance(data, dict):
+        raise _invalid_format_error()
+    if data.get('format') == DATE_SCAN_RESULT_FORMAT:
+        raise _wrong_tab_scan_result_error(_("日期处理"))
+    if data.get('format') != SCAN_RESULT_FORMAT:
         raise _invalid_format_error()
     version = data.get('version')
     if isinstance(version, bool) or not isinstance(version, int):
@@ -288,3 +381,161 @@ def load_scan_result(filepath):
         if isinstance(data.get('only_process_with_date'), bool) else None,
     }
     return a_list, b_list, gps_data, meta
+
+
+# ---------------------------------------------------------------------------
+# 日期处理页扫描结果（独立的 format 标识，与 GPS 扫描结果互不混用）
+# ---------------------------------------------------------------------------
+
+_VALID_STATUS_VALUES = {s.value for s in FileStatus}
+
+
+def _norm_export_date_str(value):
+    """导出时把 datetime / 日期字符串统一整理为 '%Y-%m-%d %H:%M:%S' 或 None"""
+    if value is None or value == datetime.min:
+        return None
+    if isinstance(value, datetime):
+        return value.strftime('%Y-%m-%d %H:%M:%S')
+    dt = parse_any_datetime(str(value)) if value else None
+    if dt is None or dt == datetime.min:
+        return None
+    return dt.strftime('%Y-%m-%d %H:%M:%S')
+
+
+def _parse_load_date_str(value):
+    """导入校验日期字段：None 保持 None；非法非空字符串判为格式损坏"""
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise _invalid_format_error()
+    dt = parse_any_datetime(value.strip())
+    if dt is None or dt == datetime.min:
+        raise _invalid_format_error()
+    return dt.strftime('%Y-%m-%d %H:%M:%S')
+
+
+def _serialize_date_row(row):
+    path = _get_val(row, 'path', '') or ''
+    filename = _get_val(row, 'filename', '') or ''
+    if not filename and path:
+        filename = _basename_of(path)
+    scan_error = bool(_get_val(row, 'scan_error', False))
+    detail = _get_val(row, 'status_detail', '') or ''
+    size = _finite_number(_get_val(row, 'file_size'))
+    st = _get_val(row, 'status')
+    st_val = st.value if isinstance(st, FileStatus) else (
+        st if isinstance(st, str) and st in _VALID_STATUS_VALUES else None)
+    return {
+        'filename': str(filename),
+        'path': str(path),
+        'original_date': _norm_export_date_str(_get_val(row, 'original_date')),
+        'new_date': _norm_export_date_str(_get_val(row, 'new_date')),
+        'file_size': int(size) if size is not None and size >= 0 else None,
+        'scan_error': scan_error,
+        'status_detail': str(detail) if scan_error else '',
+        'manual_edit_date': bool(_get_val(row, 'manual_edit_date', False)),
+        'manual_rename': bool(_get_val(row, 'manual_rename', False)),
+        'status': st_val,
+    }
+
+
+def export_date_scan_result(filepath, rows, source_folder=None):
+    """把日期页当前列表（含 original_date/new_date 缓存）写入 .igtscan 文件。
+
+    只序列化字典快照中的标量字段，不访问磁盘或重新读取 EXIF。
+    """
+    data = {
+        'format': DATE_SCAN_RESULT_FORMAT,
+        'version': SCAN_RESULT_VERSION,
+        'created_at': datetime.now().isoformat(timespec='seconds'),
+        'source_folder': source_folder or '',
+        'files': [_serialize_date_row(r) for r in (rows or [])],
+    }
+    _atomic_dump_json(filepath, data)
+
+
+def load_date_scan_result(filepath):
+    """读取并校验日期页扫描结果文件（不对媒体文件执行 stat / 读 EXIF）。
+
+    Returns:
+        tuple: (records, meta)
+            records: list[dict]，含 path/filename/original_date/new_date/
+                file_size/scan_error/status_detail/manual_edit_date/
+                manual_rename/status（status 为 FileStatus 枚举或 None）
+            meta: {'source_folder', 'created_at'}
+
+    Raises:
+        FileNotFoundError / OSError: 文件不可读
+        ScanResultError: 不是日期页扫描结果或内容损坏
+    """
+    try:
+        with open(filepath, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        raise _invalid_format_error()
+
+    if not isinstance(data, dict):
+        raise _invalid_format_error()
+    if data.get('format') == SCAN_RESULT_FORMAT:
+        raise _wrong_tab_scan_result_error(_("地理位置处理"))
+    if data.get('format') != DATE_SCAN_RESULT_FORMAT:
+        raise _invalid_format_error()
+    version = data.get('version')
+    if isinstance(version, bool) or not isinstance(version, int):
+        raise _invalid_format_error()
+    if version != SCAN_RESULT_VERSION:
+        raise ScanResultError(
+            _("扫描结果文件版本不受支持: ") + str(version))
+
+    raw_items = data.get('files')
+    if not isinstance(raw_items, list):
+        raise _invalid_format_error()
+
+    records = []
+    for rec in raw_items:
+        if not isinstance(rec, dict):
+            raise _invalid_format_error()
+        path = rec.get('path')
+        if not isinstance(path, str) or not path.strip():
+            raise _invalid_format_error()
+        filename = _basename_of(path)
+        size = _parse_optional_number(rec.get('file_size'), 0)
+        scan_error = rec.get('scan_error', False)
+        if not isinstance(scan_error, bool):
+            raise _invalid_format_error()
+        detail = rec.get('status_detail', '')
+        if not isinstance(detail, str):
+            detail = ''
+        manual_edit = rec.get('manual_edit_date', False)
+        manual_ren = rec.get('manual_rename', False)
+        if not isinstance(manual_edit, bool) or not isinstance(manual_ren, bool):
+            raise _invalid_format_error()
+        raw_status = rec.get('status')
+        saved_status = None
+        if raw_status is not None:
+            if not isinstance(raw_status, str) or raw_status not in _VALID_STATUS_VALUES:
+                raise _invalid_format_error()
+            saved_status = FileStatus(raw_status)
+        records.append({
+            'path': path,
+            'filename': filename,
+            'original_date': _parse_load_date_str(rec.get('original_date')),
+            'new_date': _parse_load_date_str(rec.get('new_date')),
+            'file_size': int(size) if size is not None else None,
+            'scan_error': scan_error,
+            'status_detail': detail if scan_error else '',
+            'manual_edit_date': manual_edit,
+            'manual_rename': manual_ren,
+            'status': saved_status,
+        })
+
+    if not records:
+        raise ScanResultError(_("扫描结果文件中没有可导入的数据"))
+
+    meta = {
+        'source_folder': data.get('source_folder') if isinstance(
+            data.get('source_folder'), str) else '',
+        'created_at': data.get('created_at') if isinstance(
+            data.get('created_at'), str) else '',
+    }
+    return records, meta

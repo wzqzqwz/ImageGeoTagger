@@ -1,0 +1,4 @@
+# 打包构建环境依赖（与官方发布包构建链保持一致，避免 pip 拉取漂移大版本）
+# 安装：pip install -r requirements-build.txt
+-r requirements.txt
+pyinstaller==6.11.1

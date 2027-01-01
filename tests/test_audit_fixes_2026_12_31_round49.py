@@ -96,8 +96,8 @@ def test_raw_pillow_thumbnail_fallback_when_all_decoders_fail(
     monkeypatch.setattr(sw, 'get_exiftool_cached', lambda: (False, None))
     monkeypatch.setattr(sw.shutil, 'which', lambda name: None)
     img = sw.load_slideshow_image(str(f), 800, 600)
-    # 回退 160x120 缩略图后同样放大铺满显示区
-    assert img.size == (800, 600)
+    # 回退 160x120 缩略图：小于显示区按实际尺寸显示（不放大）
+    assert img.size == (160, 120)
     assert img.getpixel((10, 10))[1] > 150  # 绿色缩略图
 
 
@@ -148,4 +148,4 @@ def test_non_raw_pillow_success_returns_immediately(tmp_path, monkeypatch):
     monkeypatch.setattr(sw.subprocess, 'run',
                         lambda *a, **k: (_ for _ in ()).throw(AssertionError('不应调外部程序')))
     img = sw.load_slideshow_image(str(f), 800, 600)
-    assert img.size == (600, 600)  # 100x100 放大铺满显示区（受高 600 限制）
+    assert img.size == (100, 100)  # 100x100 小于显示区，按实际尺寸显示

@@ -4,11 +4,14 @@
 
 ## 功能
 
-- **日期处理** - 批量修改/清除照片、视频、音频文件的拍摄日期（EXIF/QuickTime/XMP）；支持从文件名解析日期并自动重命名；文件预览支持按列排序，并新增「类型」列显示文件后缀名、「文件大小」列显示文件大小（B/KB/MB/GB/TB，可按大小数值排序）；右键菜单支持「按顺序播放」（单选从当前文件起、多选按列表顺序播放全部选中文件，←/→ 切换、空格暂停/继续、回车用系统程序打开当前文件、+/- 增加/减少每张显示时间、Esc 退出；每张显示完成后立即开始计时并在后台预读取下一项）；播放窗口支持 JPEG/PNG/TIFF/BMP/GIF/WebP/TGA 等常见图像，以及 RAW/HEIC/HEIF/AVIF/HDR/EXR 等格式（RAW 源文件即使被 Pillow 当 TIFF 打开解出 IFD0 小缩略图也不会误用小图，会继续走完整解码链取最大结果）：内置自研纯 Python 解码器（Radiance HDR、OpenEXR 的 NONE/RLE/ZIPS/ZIP 压缩、TIFF 容器 RAW——DNG/CR2/未压缩 NEF、ARW 等，Bayer 去马赛克 / LinearRaw，无压缩 / Lossless JPEG / Deflate / PackBits，无内嵌预览图也能真正解码），并依次以 macOS 系统 sips、ExifTool 内嵌预览图（同时读取 PreviewImage 与 JpgFromRaw，取像素面积最大的全尺寸预览，避免只显示小缩略图）、ImageMagick、ffmpeg（若已安装）兜底；播放窗口以普通窗口打开（不自动全屏占满屏幕，可手动最大化），图像按宽高比等比放大或缩小铺满显示区（小图也会放大显示，不再只缩不放），文件计数与文件名移至窗口标题栏，显示区占满整个窗口内容区、图像水平垂直居中显示，底部快捷键提示以浮层叠加显示（不占用显示区空间，启动或鼠标移动/按键后短暂显示约 3 秒自动隐藏）；视频、音频仍提示后用系统程序打开
+- **日期处理** - 批量修改/清除照片、视频、音频文件的拍摄日期（EXIF/QuickTime/XMP）；支持从文件名解析日期并自动重命名；文件预览支持按列排序，并新增「类型」列显示文件后缀名、「文件大小」列显示文件大小（B/KB/MB/GB/TB，可按大小数值排序）；右键菜单支持「按顺序播放」（单选从当前文件起、多选按列表顺序播放全部选中文件，←/→ 切换、空格暂停/继续、回车用系统程序打开当前文件、+/- 增加/减少每张显示时间、Esc 退出；每张显示完成后立即开始计时并在后台预读取下一项）；播放窗口支持 JPEG/PNG/TIFF/BMP/GIF/WebP/TGA 等常见图像，以及 RAW/HEIC/HEIF/AVIF/HDR/EXR 等格式（RAW 源文件即使被 Pillow 当 TIFF 打开解出 IFD0 小缩略图也不会误用小图，会继续走完整解码链取最大结果）：内置自研纯 Python 解码器（Radiance HDR、OpenEXR 的 NONE/RLE/ZIPS/ZIP 压缩、TIFF 容器 RAW——DNG/CR2/未压缩 NEF、ARW 等，Bayer 去马赛克 / LinearRaw，无压缩 / Lossless JPEG / Deflate / PackBits，无内嵌预览图也能真正解码），并依次以 macOS 系统 sips、ExifTool 内嵌预览图（同时读取 PreviewImage 与 JpgFromRaw，取像素面积最大的全尺寸预览，避免只显示小缩略图）、ImageMagick、ffmpeg（若已安装）兜底；播放窗口以普通窗口打开（不自动全屏占满屏幕，可手动最大化），图像按宽高比等比缩放适应显示区（大图等比缩小、小图按实际尺寸居中显示，只缩小不放大），文件计数与文件名移至窗口标题栏，显示区占满整个窗口内容区、图像水平垂直居中显示，底部快捷键提示以浮层叠加显示（不占用显示区空间，启动或鼠标移动/按键后短暂显示约 3 秒自动隐藏）；视频、音频仍提示后用系统程序打开
 - **GPS 处理（地理位置处理页）** - 仅处理图像文件（JPG/PNG/TIFF/WebP/HEIC/GIF/RAW 等），不扫描也不处理音频、视频文件；为无 GPS 信息的图像批量添加位置信息，支持 GPX 轨迹匹配、手动输入坐标、地图选择；「处理结果详情」列表右键菜单同样支持「按顺序播放」（单选/多选均可）
 - **文件扫描** - 递归扫描文件夹，自动识别支持的媒体格式
 - **拖放支持** - 直接将文件夹拖入路径输入框
-- **导出** - 导出处理结果为 CSV/TXT/GPX/JSON 格式；地理位置处理页的「导出结果」还提供「扫描结果」文件类型（`.igtscan`），保存「提取图像信息」得到的拍摄日期、GPS、文件大小与 GPX 轨迹点，之后在「文件夹路径」中导入该 `.igtscan` 文件（macOS 可点击「浏览...」直接选择；Windows/Linux 的系统浏览框仅支持选文件夹，请把 `.igtscan` 路径填入、直接拖入或粘贴路径），再点击「提取图像信息」即可直接导入，跳过重复扫描与元数据提取，提高大量文件的处理效率
+- **导出** - 导出处理结果为 CSV/TXT/GPX/JSON 格式；地理位置处理页与日期处理页的「导出结果」均提供「扫描结果」文件类型（`.igtscan`），用于缓存扫描结果、避免大量文件重复扫描：
+  - **地理位置处理页**：保存「提取图像信息」得到的拍摄日期、GPS、文件大小与 GPX 轨迹点；之后在「文件夹路径」中导入该 `.igtscan` 文件（macOS 可点击「浏览...」直接选择；Windows/Linux 的系统浏览框仅支持选文件夹，请把 `.igtscan` 路径填入、直接拖入或粘贴路径），再点击「提取图像信息」即可直接导入，跳过重复扫描与元数据提取
+  - **日期处理页**：保存扫描得到的拍摄日期（`original_date`）、文件名解析日期（`new_date`）、文件大小、读取失败占位标记以及手动编辑/手动重命名标记；之后在「文件夹路径」中导入该 `.igtscan` 文件（macOS 可点击「浏览...」混选；Windows/Linux 浏览框同样仅支持选文件夹，请填入/拖放/粘贴 `.igtscan` 路径），再点击「扫描文件」即可直接导入——导入不逐文件 stat 或重读 EXIF（仅在后台按目录做一次完整列目录以构建索引，保证 `.xmp` sidecar 随迁与同名冲突判断准确）；普通记录按当前模式与跳过选项重新计算状态，手动修改过的记录保留手动标记与状态、不会被旧文件名日期覆盖；导入失败保留原列表。注意：因导入刻意不做逐文件 stat，不会回退读取文件系统创建/修改时间兜底，无 EXIF 拍摄日期的文件在重命名模式下会按「跳过」处理（若在更改日期模式导出后导入重命名尤为如此）；如需文件系统时间回退请直接扫描文件夹
+  - 两类 `.igtscan` 使用独立的格式标识（地理页文件含 GPS/轨迹，日期页文件含文件名日期/读取失败标记）：若在一个标签页误用了另一标签页的 `.igtscan` 文件，点击「提取图像信息」/「扫描文件」导入时程序会快速读取文件头部识别归属（不在主线程全量解析整个文件），**自动切换到对应标签页并直接导入使用**；若目标标签页正在扫描/处理，则保持目标原有路径不变并明确提示忙碌状态，不会静默无响应或覆盖路径栏；若因窗口状态等原因无法自动切换，提示信息会明确说明该文件属于哪个标签页、应在何处导入（不会误报为「文件格式损坏」）
 
 ## 系统要求
 
@@ -23,14 +26,25 @@
 
 ## 下载安装（macOS 安装包）
 
-在 GitHub Releases 下载 `ImageGeoTagger_v<版本>_macOS.pkg` 双击安装即可，安装包会把
-`ImageGeoTagger.app` 安装到「应用程序（/Applications）」文件夹。
+> **跨平台产物说明**：当前 GitHub Releases 官方预编译产物仅提供 Apple 芯片（arm64）macOS
+> 安装包（`.pkg` / `.zip`；自 `v3.1.15` 起未再附带 `win64.zip` Windows 预编译包）。
+> Windows 与 Linux 用户请按下方「快速开始」与「各平台环境准备」从源码运行，或在目标
+> 操作系统上用 `ImageGeoTagger.spec` 自行打包（PyInstaller 不支持跨平台交叉编译）。
+> Windows 源码运行/打包前须先按「各平台环境准备 → Windows」小节放好 `exiftool.exe`
+> （连同 `exiftool_files/` 放入 `exiftool/`，或配置到系统 PATH）。
+
+在 GitHub Releases 下载 `ImageGeoTagger_v<版本>_macOS.pkg` 安装（安装包会把
+`ImageGeoTagger.app` 安装到「应用程序（/Applications）」文件夹）。
 
 - 应用为单文件自包含打包，已内置 Python 运行时、Tcl/Tk、Pillow、tkinterdnd2、
   ExifTool 13.33 与内置 Perl 5.44.0 运行时（以发布包实际内置版本为准），目标电脑**无需另外安装 Python、ExifTool 或 Perl**
 - 要求：Apple 芯片（arm64）Mac，macOS 11 及以上
-- 安装包与应用均未做 Apple 公证：若首次打开被系统拦截，请右键选择「打开」→「打开」，
-  或到「系统设置 → 隐私与安全性」点击「仍要打开」
+- **签名与放行说明**：`.pkg` 安装包本身无数字签名、应用仅 ad-hoc 签名，且均未做 Apple 公证。
+  在 macOS Sequoia 15 等较新系统上，双击 `.pkg` 若弹出「无法验证开发者」且弹窗内只有关闭按钮
+  （或右键菜单没有「打开」项），请前往「系统设置 → 隐私与安全性」底部点击「仍要打开」/「仍要安装」；
+  安装完成后首次启动应用可右键 `ImageGeoTagger.app` 选「打开」→「打开」，或在「隐私与安全性」中点「仍要打开」
+- 完整性校验：官方 Releases 附有对应 `.sha256` 校验值，下载后可在终端执行
+  `shasum -a 256 ImageGeoTagger_v<版本>_macOS.pkg`（或 `.zip`）核对一致后再安装
 - 也提供 `ImageGeoTagger_v<版本>_macOS.zip` 绿色版（解压后直接双击 `.app`，效果相同）
 - 重新生成安装包：构建并签名 `dist/ImageGeoTagger.app` 后运行 `bash scripts/build_macos_pkg.sh`
 
@@ -52,7 +66,7 @@ python -m main
 
 ### Windows
 
-- ExifTool：源码仓库**不包含** `exiftool/`（已由 `.gitignore` 排除）。请从 [exiftool.org](https://exiftool.org) 下载 Windows 版，把 `exiftool.exe` 连同 `exiftool_files/` 放到项目根目录的 `exiftool/` 下（或将 `exiftool.exe` 安装到系统 PATH）；运行与打包前都必须先放好
+- ExifTool：源码仓库**不包含** `exiftool/`（已由 `.gitignore` 排除）。请从 [exiftool.org](https://exiftool.org) 下载 Windows 版，把 `exiftool.exe` 连同 `exiftool_files/` 放到项目根目录的 `exiftool/` 下（或将 `exiftool.exe` 安装到系统 PATH）；运行与打包前都必须先放好。**注意**：官方 zip 解压出的原始文件名是 `exiftool(-k).exe`，请先把 `exiftool(-k).exe` 重命名（rename）为 `exiftool.exe`——文件名中的 `(-k)` 等价于 `-k`/`-pause`，会让 ExifTool 退出前等待按键（程序已对独立子进程关闭 stdin 防挂起，但仍建议重命名以避免触发该分支）
 - Python 从 [python.org](https://www.python.org) 安装（勾选 tcl/tk 组件）
 
 ### Linux (Debian/Ubuntu 示例)
@@ -140,7 +154,7 @@ ImageGeoTagger.spec       # PyInstaller 打包配置
 ## 打包为独立可执行文件
 
 ```bash
-pip install pyinstaller
+pip install -r requirements-build.txt   # 或 pip install pyinstaller（锁定版本见 requirements-build.txt）
 pyinstaller ImageGeoTagger.spec
 ```
 

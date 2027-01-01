@@ -61,6 +61,7 @@ if platform.system() == "Windows":
     _FOF_ALLOWUNDO = 0x0040
     _FOF_NOCONFIRMATION = 0x0010
     _FOF_SILENT = 0x0004
+    _FOF_NOERRORUI = 0x0400
 
 
 def _windows_recycle(file_paths):
@@ -91,7 +92,10 @@ def _windows_recycle(file_paths):
                 op.hwnd = None
                 op.wFunc = _FO_DELETE
                 op.pFrom = path_buf
-                op.fFlags = _FOF_ALLOWUNDO | _FOF_NOCONFIRMATION | _FOF_SILENT
+                # _FOF_NOERRORUI：后台批量删除遇权限/占用错误时返回错误码交由
+                # failed 列表反馈，不弹系统错误对话框打断用户或阻塞工作线程
+                op.fFlags = (_FOF_ALLOWUNDO | _FOF_NOCONFIRMATION | _FOF_SILENT
+                             | _FOF_NOERRORUI)
                 result = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
                 if result == 0 and not op.fAnyOperationsAborted:
                     success_count += 1

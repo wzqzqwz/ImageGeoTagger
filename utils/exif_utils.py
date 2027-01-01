@@ -251,9 +251,10 @@ def _missing_file_reason(file_path=None):
     return (_("文件已被移动或删除: ") + name) if name else _("文件不存在")
 
 
-def format_write_error(error, file_path=None):
-    """把写入/重命名异常转换为面向用户的简短原因（不含完整路径与 Errno）。
+def format_write_error(error, file_path=None, action='write'):
+    """把写入/重命名/读取异常转换为面向用户的简短原因（不含完整路径与 Errno）。
 
+    - ``action='read'`` 时权限与通用兜底文案返回读取类措辞（默认 ``'write'`` 保持原行为）；
     - BackupError / RestorePendingError 已是面向用户文案，原样返回；
     - exif_utils 内已附加 user_message 的异常（ExifTool 原始 stderr、超时等）优先；
     - 文件缺失/权限/存储类 OSError 按类型与 errno 归类；
@@ -270,17 +271,22 @@ def format_write_error(error, file_path=None):
     if isinstance(error, FileNotFoundError):
         return _missing_file_reason(file_path)
     if isinstance(error, PermissionError):
-        return _("没有写入权限")
+        return _("没有读取权限") if action == 'read' else _("没有写入权限")
     if isinstance(error, OSError):
         reason = _classify_storage_error(error)
-        # 目录类默认原因不适用于普通写入失败：退回通用提示，避免误导为“备份目录”
+        # 目录类默认原因不适用于普通文件操作失败：退回通用提示，避免误导为“备份目录”
         if reason == _("备份目录或临时目录不可用"):
-            return _("写入失败（详情见日志）")
+            reason = _("写入失败（详情见日志）")
+        if action == 'read':
+            if reason == _("没有写入权限"):
+                return _("没有读取权限")
+            if reason == _("写入失败（详情见日志）"):
+                return _("读取失败（详情见日志）")
         return reason
     text = (str(error) or '').strip()
     if _is_displayable_reason(text):
         return text
-    return _("写入失败（详情见日志）")
+    return _("读取失败（详情见日志）") if action == 'read' else _("写入失败（详情见日志）")
 
 
 def _timeout_user_message(timeout):
@@ -384,6 +390,22 @@ def _piexif_temp_path(file_path, ext):
     return temp_path
 
 
+def _is_igt_echo_marker(text):
+    """判断一行文本是否为本进程 -echo4 结束标记 ``{igt_ready_<hex>_<seq>}``
+
+    仅匹配严格的标记结构，不会把普通 Warning/Error 文案误判为标记；用于
+    兜底路径一次性滤除当前命令标记以及此前超时命令迟到的历史标记。
+    """
+    if not (isinstance(text, str)
+            and text.startswith('{igt_ready_') and text.endswith('}')):
+        return False
+    inner = text[len('{igt_ready_'):-1]
+    hex_part, sep, seq_part = inner.partition('_')
+    if not (sep and hex_part and seq_part.isdigit()):
+        return False
+    return all(c in '0123456789abcdef' for c in hex_part)
+
+
 class _StayOpenWorker:
     """单个 ExifTool 常驻进程（-stay_open 模式）
 
@@ -417,9 +439,13 @@ class _StayOpenWorker:
     # ---------- 进程生命周期 ----------
     def _start(self):
         self._stderr_eof = False
+        # Windows：-@ 参数流本身不做系统代码页重编码，必须显式指定文件名编码为 UTF8
+        # 并置于 -@ 之前（ExifTool 文档：-charset filename= 必须在 -@ 前才生效），
+        # 否则 GBK/cp949 等字节流会被 ExifTool 按 UTF-8 嗅探误判为其他文件名。
+        charset_args = ['-charset', 'filename=utf8'] if os.name == 'nt' else []
         self.proc = subprocess.Popen(
             exiftool_command(self.tool_path,
-                             ['-stay_open', 'True', '-@', '-']),
+                             [*charset_args, '-stay_open', 'True', '-@', '-']),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             bufsize=0, startupinfo=get_startupinfo())
         self._stderr_thread = threading.Thread(
@@ -428,7 +454,9 @@ class _StayOpenWorker:
         self._stderr_thread.start()
 
     def _read_stderr(self, proc=None):
-        enc = f'cp{self.code_page}' if os.name == 'nt' else 'utf-8'
+        # 统一按 UTF-8 解码：Windows 池协议已切 UTF-8（-charset filename=utf8），
+        # stderr 中回显的文件路径字节同为 UTF-8；ASCII 错误/警告关键字不受影响。
+        enc = 'utf-8'
         target = proc if proc is not None else self.proc
         if target is None:
             return
@@ -621,9 +649,10 @@ class _StayOpenWorker:
                 texts = list(self._stderr_lines)
             if lines_this_cmd > 0:
                 tail = texts[max(0, len(texts) - lines_this_cmd):]
-                if marker is not None:
-                    # 标记超时落入兜底时，即使迟到的标记行已进入窗口也不外泄
-                    tail = [t for t in tail if t.strip() != marker]
+                # 滤除全部本进程标记行（含此前命令超时后迟到的标记与当前
+                # 命令 marker 在超时后落入窗口的行），即使当前无 marker
+                # （无后台线程路径）也执行过滤，避免历史标记串入 stderr
+                tail = [t for t in tail if not _is_igt_echo_marker(t.strip())]
                 stderr_text = ''.join(tail).rstrip('\n')
             else:
                 stderr_text = ''
@@ -649,16 +678,18 @@ class _StayOpenWorker:
         仍失败则抛 _PoolExecutionError 交由调用方回退独立模式。
         """
         with self.lock:
-            enc = f'cp{self.code_page}' if os.name == 'nt' else 'utf-8'
+            # stay_open stdin 固定 UTF-8：Windows 启动参数已加 -charset filename=utf8，
+            # 既避免 ACP 字节被 UTF-8 嗅探误判，也让超出系统 ACP 的非 ASCII 文件名
+            # （如中文系统上的西里尔文/阿拉伯文名）可直接经池传输而无需回退 argv。
+            enc = 'utf-8'
             # stay_open 协议按行传参：先兜底把 Path 等路径对象归一化为 str，
             # 否则下面的 `ch in a` 会抛 TypeError（Path 不可迭代）
             args = [os.fspath(a) if isinstance(a, os.PathLike) else a
                     for a in args]
             # stay_open 协议按行传参：参数值含换行/回车会被 ExifTool
             # 解析为额外参数行（POSIX 文件名可合法包含换行，属于注入面）；
-            # 系统代码页无法编码的字符若用 errors='replace' 会静默写错路径。
-            # 两种情况均拒绝执行，由调用方回退独立进程模式
-            # （argv 列表传参，无注入/编码损坏问题）。
+            # 孤立代理项等 UTF-8 无法编码的字符若用 errors='replace' 会静默写错路径。
+            # 两种情况均拒绝执行，由调用方回退独立进程模式。
             for a in args:
                 if any(ch in a for ch in ('\n', '\r')):
                     raise _PoolExecutionError(
@@ -1513,12 +1544,85 @@ def exiftool_command(exiftool_path, args=None):
     return cmd
 
 
+def _exiftool_path_arg(path):
+    """把传给 ExifTool 的文件路径转为不会以 ``-`` 开头的安全参数。
+
+    ExifTool 会把以 ``-`` 开头的命令行参数当作标签名/选项解析（例如路径栏输入
+    相对目录 ``-backup`` 产生的 ``-backup/a.png``，或外部 .igtscan 里的 ``-foo``）。
+    仅在路径以 ``-`` 开头时转为绝对路径（以 ``/`` 或盘符开头），普通相对/绝对路径
+    原样保留以兼容既有参数形式；不使用裸 ``--``（实测在 stay_open 协议下会卡死超时）。
+    """
+    s = os.fspath(path)
+    if isinstance(s, bytes):
+        s = os.fsdecode(s)
+    if s.startswith('-'):
+        return os.path.abspath(s)
+    return s
+
+
 def _run_exiftool_probe(cmd, si):
     """运行一次 ``-ver`` 探测命令（超时 5 秒、UTF-8 输出）。"""
     return subprocess.run(
         cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         text=True, encoding='utf-8', timeout=5,
-        startupinfo=si, errors='replace')
+        startupinfo=si, errors='replace', stdin=subprocess.DEVNULL)
+
+
+def _argfile_line(arg):
+    """把单个参数编码为 ExifTool ``-@`` UTF-8 参数文件中的一行
+
+    ExifTool ``FilterArgfileLine`` 对普通行只做前导空白裁剪与行尾 CR/LF 去除，
+    不会剥离双引号、也不会处理 ``$``/``@``，因此普通参数直接原样一行最可靠
+    （实测尾部空格同样保留）。空参数用 ``#[CSTR]`` 空体表示（产出空串参数）。
+    ``#[CSTR]`` 模式会给 ``$``/``@`` 注入无法消除的反斜杠，且有 ``#`` 注释、
+    前导空白歧义，这类非普通行参数抛 ValueError 交由调用方回退直接 argv。
+    """
+    a = os.fspath(arg) if isinstance(arg, os.PathLike) else str(arg)
+    if a == '':
+        return '#[CSTR]'
+    if (not a.startswith('#') and not a[0].isspace()
+            and '\n' not in a and '\r' not in a):
+        return a
+    raise ValueError(f'参数不适合直接写入 argfile: {a!r}')
+
+
+def _invoke_exiftool_independent(tool_path, args, timeout):
+    """独立进程执行 ExifTool（池回退路径共用），返回 ``subprocess.CompletedProcess``
+
+    - 所有独立调用统一 ``stdin=subprocess.DEVNULL``：避免继承父进程控制台/管道
+      导致 ``exiftool(-k).exe`` 的 ``-pause``（``-k``）退出分支阻塞等待按键。
+    - Windows 下经临时 UTF-8 ``-@`` 参数文件传递参数，并在 ``-@`` 之前加
+      ``-charset filename=utf8``：Windows 命令行 argv 经系统代码页转换无法承载
+      非 ACP 字符，而 UTF-8 参数文件配合 charset 可无损传输任意 Unicode 文件名
+      且杜绝 ACP 字节被 UTF-8 嗅探误判。临时文件在 ``finally`` 中清理；若遇
+      极个别不适合参数文件的参数则回退直接 argv（仍关闭 stdin）。
+    - 非 Windows 平台保持原有 argv 直传方式。
+    """
+    run_kw = dict(
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, encoding='utf-8', timeout=timeout,
+        startupinfo=get_startupinfo(), errors='replace',
+        stdin=subprocess.DEVNULL)
+    if os.name == 'nt':
+        tmp_path = None
+        try:
+            lines = [_argfile_line(a) for a in args]
+            fd, tmp_path = tempfile.mkstemp(prefix='igt_et_', suffix='.args')
+            with os.fdopen(fd, 'w', encoding='utf-8', newline='\n') as fh:
+                fh.write('\n'.join(lines) + '\n')
+            cmd = exiftool_command(
+                tool_path, ['-charset', 'filename=utf8', '-@', tmp_path])
+            return subprocess.run(cmd, **run_kw)
+        except (ValueError, UnicodeEncodeError):
+            # 极端非 plain 参数或孤立代理字符：安全回退直接 argv
+            pass
+        finally:
+            if tmp_path is not None:
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+    return subprocess.run(exiftool_command(tool_path, list(args)), **run_kw)
 
 
 def _mark_bundled_perl_failed(perl_path, reason, transient=False):
@@ -1654,8 +1758,8 @@ def _run_exiftool_json(targets, timeout=30):
     available, tool_path = get_exiftool_cached()
     if not available:
         return None
-    # 库边界归一化：允许调用方传 pathlib.Path
-    targets = [os.fspath(t) for t in targets]
+    # 库边界归一化：允许调用方传 pathlib.Path，并消歧以 '-' 开头的相对路径
+    targets = [_exiftool_path_arg(t) for t in targets]
     args = ['-j', '-G', '-n', *targets]
     pool = None
     try:
@@ -1674,10 +1778,7 @@ def _run_exiftool_json(targets, timeout=30):
             pass
     try:
         with _exiftool_semaphore:
-            r = subprocess.run(exiftool_command(tool_path, args),
-                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                               text=True, encoding='utf-8', timeout=timeout,
-                               startupinfo=get_startupinfo(), errors='replace')
+            r = _invoke_exiftool_independent(tool_path, args, timeout)
         if r.returncode != 0:
             return None
         return _parse_exiftool_json(r.stdout)
@@ -2789,17 +2890,13 @@ def _execute_exiftool(tool_path, args, file_path, overwrite_in_place=False):
     file_path = os.fspath(file_path)
     overwrite_flag = '-overwrite_original_in_place' if overwrite_in_place \
         else '-overwrite_original'
-    cmd_args = [overwrite_flag, '-P', *args, file_path]
+    cmd_args = [overwrite_flag, '-P', *args, _exiftool_path_arg(file_path)]
     timeout = _write_timeout_for(file_path)
 
     def run_independent():
         with _exiftool_semaphore:
             try:
-                r = subprocess.run(exiftool_command(tool_path, cmd_args),
-                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                   text=True, encoding='utf-8', timeout=timeout,
-                                   startupinfo=get_startupinfo(),
-                                   errors='replace')
+                r = _invoke_exiftool_independent(tool_path, cmd_args, timeout)
             except subprocess.TimeoutExpired as e:
                 # 独立进程超时同样给出明确中文提示并交由上层恢复原文件；
                 # 保留专用类型，禁止上层换方法或再次重试。
@@ -2868,9 +2965,16 @@ def _validate_exiftool_result(stdout_text, stderr_text, strict, file_path, tool_
         Exception: 写入失败（含严格模式下的警告）
     """
     stderr = stderr_text or ""
-    msg = stderr.strip() or (stdout_text or "").strip()
+    stdout = stdout_text or ""
+    msg = stderr.strip() or stdout.strip()
 
-    if ("Error" in stderr or _is_unsupported_write_error(stderr)):
+    # stay_open 池模式无进程返回码：除 'Error'/'Warning' 外，参数被误解为选项/标签时
+    # 的 'Invalid TAG name'、'No file specified' 以及汇总行的 'weren't updated due
+    # to errors' 同样代表未成功写入，必须判失败（交由备份恢复保护回滚）。
+    if ("Error" in stderr or _is_unsupported_write_error(stderr)
+            or 'No file specified' in stderr
+            or 'Invalid TAG name' in stderr
+            or "weren't updated due to errors" in (stderr + '\n' + stdout)):
         if "Temporary file already exists" in stderr:
             # 兜底：写前清理之后仍出现同名 tmp（外部程序/另一实例并发写入），
             # 不再透传英文原文，给出明确说明与需手动删除的路径
@@ -2883,11 +2987,15 @@ def _validate_exiftool_result(stdout_text, stderr_text, strict, file_path, tool_
         # 且部分 charset 名（cp936/GB2312）会被拒绝，此时不应进入重试。
         if "Error: FileName encoding" in stderr:
             # 老版本 ExifTool（10.x）无 Unicode 传参支持，需指定文件名字符集重试。
-            # Windows 按系统活动代码页映射；Unix 系统默认 UTF-8（65001）。
-            # 重试失败时透传原始错误，避免误报为编码问题。
-            charset_name = {936: 'GB2312', 932: 'ShiftJIS', 949: 'KSC',
-                            950: 'Big5', 65001: 'UTF8'}.get(
-                                _system_codepage(), 'UTF8' if os.name != 'nt' else 'Latin1')
+            # 注意：-charset 只接受 ExifTool 内置字符集名（UTF8/Latin/Cyrillic 等），
+            # GB2312/cp936/ShiftJIS/KSC/Big5 在 13.33 实测均报 Invalid Charset 被忽略。
+            # 因此对 GBK/日文/韩文等代码页默认使用有效的 UTF8 重试，其余西/东欧语言
+            # 映射到其 ExifTool 内置字符集；重试失败时透传原始错误。
+            charset_name = {
+                874: 'Thai', 1250: 'Latin2', 1251: 'Cyrillic', 1252: 'Latin1',
+                1253: 'Greek', 1254: 'Turkish', 1255: 'Hebrew', 1256: 'Arabic',
+                1257: 'Baltic', 1258: 'Vietnam', 65001: 'UTF8',
+            }.get(_system_codepage(), 'UTF8')
             try:
                 if retry_command is not None:
                     out2, err2 = retry_command(charset_name)
@@ -3009,7 +3117,7 @@ def _run_exiftool_sidecar(args, src_file_path, sidecar_path):
     # 不把源 RAW 作为输入文件：-o 会把源文件的 TIFF/EXIF 结构标签一并复制进
     # sidecar（与 GPS 无关且污染 sidecar），清空 GPS 后也无法判断 sidecar
     # 是否已无有效元数据。不传输入文件时 ExifTool 直接按参数创建 XMP。
-    cmd_args = ['-o', sidecar_path, *args]
+    cmd_args = ['-o', _exiftool_path_arg(sidecar_path), *args]
 
     def _sidecar_error(r):
         raw = ((r.stderr or "") + (r.stdout or "")).strip()[:400]
@@ -3026,11 +3134,7 @@ def _run_exiftool_sidecar(args, src_file_path, sidecar_path):
     def run_independent():
         with _exiftool_semaphore:
             try:
-                r = subprocess.run(exiftool_command(tool_path, cmd_args),
-                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                   text=True, encoding='utf-8', timeout=60,
-                                   startupinfo=get_startupinfo(),
-                                   errors='replace')
+                r = _invoke_exiftool_independent(tool_path, cmd_args, 60)
             except subprocess.TimeoutExpired as e:
                 raise _make_write_timeout_error(60, sidecar_path) from e
         if r.returncode != 0:
@@ -3040,14 +3144,9 @@ def _run_exiftool_sidecar(args, src_file_path, sidecar_path):
     def retry_with_charset(charset_name):
         with _exiftool_semaphore:
             try:
-                r = subprocess.run(
-                    exiftool_command(
-                        tool_path,
-                        ['-charset', 'filename=' + charset_name, *cmd_args]),
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                    text=True, encoding='utf-8', timeout=60,
-                    startupinfo=get_startupinfo(),
-                    errors='replace')
+                r = _invoke_exiftool_independent(
+                    tool_path,
+                    ['-charset', 'filename=' + charset_name, *cmd_args], 60)
             except subprocess.TimeoutExpired as e:
                 raise _make_write_timeout_error(60, sidecar_path) from e
         if r.returncode != 0:

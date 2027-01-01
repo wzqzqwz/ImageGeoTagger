@@ -191,6 +191,45 @@ def hide_console_window():
         log_exc()
 
 
+def enable_dpi_awareness():
+    """在 Windows 上启用 DPI 感知，避免高缩放屏下窗口被系统位图拉伸模糊
+
+    必须在创建 ``tk.Tk()`` 根窗口之前调用（进程级 DPI 模式通常在首个 HWND
+    创建后锁定）。按新到旧顺序回退：
+      1. Per Monitor V2（Windows 10 1703+ ``SetProcessDpiAwarenessContext(-4)``）
+      2. Per Monitor（Windows 8.1+ ``shcore.SetProcessDpiAwareness(2)``，HRESULT 0 为成功）
+      3. System DPI aware（Vista/7/8 ``SetProcessDPIAware()``，Windows 8 亦可）
+    所有调用均容错：返回是否成功启用；非 Windows 或全部失败时不抛异常返回 False。
+    """
+    if platform.system() != 'Windows':
+        return False
+    try:
+        import ctypes as ct
+    except Exception:
+        return False
+    # 1) Per Monitor V2：参数是 HANDLE 语义指针值 -4
+    try:
+        fn = ct.windll.user32.SetProcessDpiAwarenessContext
+        if fn(ct.c_void_p(-4)):
+            return True
+    except Exception:
+        pass
+    # 2) shcore SetProcessDpiAwareness(PROCESS_PER_MONITOR_DPI_AWARE=2)
+    try:
+        hr = ct.windll.shcore.SetProcessDpiAwareness(2)
+        if hr == 0:
+            return True
+    except Exception:
+        pass
+    # 3) Vista+ SetProcessDPIAware
+    try:
+        if ct.windll.user32.SetProcessDPIAware():
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def get_startupinfo():
     """返回 STARTUPINFO 配置以隐藏子进程的控制台窗口
 

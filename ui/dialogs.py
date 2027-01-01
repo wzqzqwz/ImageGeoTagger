@@ -2535,9 +2535,13 @@ class BatchLocationEditDialog:
         if not self.app.acquire_processing():
             messagebox.showwarning(_("警告"), _("其他任务正在处理中，请等待完成"), parent=self.window)
             return
-        self._processing_acquired = True
-
-        self.window.destroy()
+        try:
+            self._processing_acquired = True
+            self.window.destroy()
+        except Exception:
+            # 销毁窗口失败（如窗口已销毁抛 TclError）也必须释放已获取的全局锁
+            self._release_if_acquired()
+            raise
 
         import threading
         from concurrent.futures import as_completed
@@ -2631,9 +2635,14 @@ class BatchLocationEditDialog:
                     # 异常时不再走 _on_loc_batch_done（moves 可能不完整），只释放锁
                     self.app.post_to_ui(self._release_if_acquired)
 
-        t = threading.Thread(target=process, daemon=True)
-        self.app.register_thread(t)
-        t.start()
+        try:
+            t = threading.Thread(target=process, daemon=True)
+            self.app.register_thread(t)
+            t.start()
+        except Exception:
+            # 线程启动失败时 worker 不会运行，必须由启动端释放互斥锁
+            self._release_if_acquired()
+            raise
 
     def _on_loc_batch_done(self, success, failed, moves=None, errors=None):
         self._update_results_progress(100, _("完成: ") + str(success) + _("成功/") + str(failed) + _("失败"))

@@ -619,9 +619,14 @@ class ResultsWindow:
                     _("警告"), _("部分文件上次写入失败、原文件尚待自动恢复，已跳过"),
                     parent=self.window))
 
-        thread = threading.Thread(target=worker, daemon=True)
-        self.app.register_thread(thread)
-        thread.start()
+        try:
+            thread = threading.Thread(target=worker, daemon=True)
+            self.app.register_thread(thread)
+            thread.start()
+        except Exception:
+            # 启动失败时 worker 未运行、_apply_delete_results 不会执行，须在此放锁
+            self.app.release_processing()
+            raise
 
     def _window_alive(self):
         """结果窗口是否仍存在（删除 worker 回调期间用户可能已关闭窗口）

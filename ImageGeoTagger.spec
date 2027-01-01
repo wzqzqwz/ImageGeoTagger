@@ -7,14 +7,18 @@ import shutil
 
 block_cipher = None
 
-app_dir = os.path.dirname(os.path.abspath(sys.argv[0]))
+# 必须用 PyInstaller 注入的 SPECPATH（spec 所在目录的绝对路径）作为项目根：
+# PyInstaller 执行 spec 时不修改 sys.argv[0]，直接 pyinstaller ImageGeoTagger.spec
+# 或 python -m PyInstaller 运行时 sys.argv[0] 指向 pyinstaller 脚本 / __main__.py，
+# 按 sys.argv[0] 推导会把 app_dir 错算到 Python bin / site-packages 目录导致中止构建。
+app_dir = SPECPATH
 entry_point = os.path.join(app_dir, '__main__.py')
 locale_dir = os.path.join(app_dir, 'locales')
 icon_dir = os.path.join(app_dir, 'icons')
 exiftool_dir = os.path.join(app_dir, 'exiftool')
 
 # 从 __init__.py 动态读取版本号，避免发版时遗漏同步 spec 里的版本号
-_app_version = '3.1.66'
+_app_version = '3.1.67'
 try:
     _init_path = os.path.join(app_dir, '__init__.py')
     with open(_init_path, 'r', encoding='utf-8') as _f:

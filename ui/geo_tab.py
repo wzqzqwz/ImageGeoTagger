@@ -15,6 +15,7 @@ from services.media_scanner import scan_folder
 from services.geo_processor import process_location_info
 from services.scan_result_service import (
     export_scan_result, load_scan_result,
+    detect_scan_result_kind, SCAN_KIND_DATE,
 )
 from services.export_service import (
     export_to_txt, export_to_csv, export_to_json, export_to_gpx,
@@ -153,6 +154,7 @@ class GeoTab:
         self._exporting = False
         self._stop_event = threading.Event()
         self._geo_process_active = False
+        self._importing = False
 
         self.create_interface()
 
@@ -406,6 +408,7 @@ class GeoTab:
         if processing:
             return
         self._geo_process_active = False
+        self._importing = False
         # 只清除"自己"的线程状态，避免旧线程的结束回调误清新线程状态。
         # 迟到回调（thread 非 None 且不等于当前线程）一律不清理：
         # 此时锁可能属于日期页/编辑对话框任务（它们不注册 current_thread），
@@ -474,54 +477,167 @@ class GeoTab:
         if not self.app.acquire_processing():
             messagebox.showwarning(_("处理中"), _("其他任务正在处理中，请等待完成"))
             return
-        self._only_wpd_cache = self.only_process_with_date.get()
+        t = None
+        try:
+            self._only_wpd_cache = self.only_process_with_date.get()
 
-        self.progress_var.set(0)
-        self.status_var.set(_("提取进度: 0/0"))
-        self._geo_process_active = False
-        self._stop_event = threading.Event()
-        self.update_ui_state(True)
-        self.result_text.config(state='normal')
-        self.result_text.delete(1.0, tk.END)
-        self.result_text.insert(tk.END, _("正在提取图像信息...") + "\n")
-        self.result_text.see(tk.END)
-        self.result_text.config(state='disabled')
+            self.progress_var.set(0)
+            self.status_var.set(_("提取进度: 0/0"))
+            self._geo_process_active = False
+            self._stop_event = threading.Event()
+            self.update_ui_state(True)
+            self.result_text.config(state='normal')
+            self.result_text.delete(1.0, tk.END)
+            self.result_text.insert(tk.END, _("正在提取图像信息...") + "\n")
+            self.result_text.see(tk.END)
+            self.result_text.config(state='disabled')
 
-        # 扫描前不清空 app.a/app.b/gps_data：扫描失败或目录为空时
-        # 旧结果仍保留，避免用户已有数据被无提示清空。
-        # 新结果由 extract_image_info 在扫描成功后加锁整体替换。
-        with self.app.lock:
-            t = threading.Thread(target=self._extract_wrapper, args=(folder,), daemon=True)
-            self.app.current_thread = t
-        self.app.register_thread(t)
-        t.start()
+            # 扫描前不清空 app.a/app.b/gps_data：扫描失败或目录为空时
+            # 旧结果仍保留，避免用户已有数据被无提示清空。
+            # 新结果由 extract_image_info 在扫描成功后加锁整体替换。
+            with self.app.lock:
+                t = threading.Thread(target=self._extract_wrapper, args=(folder,), daemon=True)
+                self.app.current_thread = t
+            self.app.register_thread(t)
+            t.start()
+        except Exception:
+            self._geo_process_active = False
+            try:
+                self.update_ui_state(False, t)
+            except Exception:
+                log_exc()
+            self.app.release_processing()
+            raise
 
     def start_scan_import(self, filepath):
-        """启动后台线程导入扫描结果文件"""
+        """启动后台线程导入扫描结果文件
+
+        返回 True 表示地理页本地或路由目标页真正启动了导入线程；返回 False
+        表示未启动（忙碌/锁占用已提示、目标正忙已提示、或已回退适用提示）。
+        """
         if self.is_thread_running():
             messagebox.showwarning(_("处理中"), _("请等待当前任务完成"))
-            return
+            return False
         if not filepath or not os.path.isfile(filepath):
             messagebox.showwarning(_("提示"), _("文件不存在: ") + str(filepath))
-            return
+            return False
+        # 若传入的是日期处理页的扫描结果：自动切换到「日期处理」标签页并直接
+        # 导入使用该文件；切换不可用时回退提示文件适用位置与用法
+        if detect_scan_result_kind(filepath) == SCAN_KIND_DATE:
+            route_state = self._route_scan_result_to_date(filepath)
+            if route_state in ('started', 'handled'):
+                return route_state == 'started'
+            msg = _("此文件是「{0}」的扫描结果，请在「{0}」标签页导入").format(
+                _("日期处理"))
+            if getattr(self, 'status_var', None) is not None:
+                self.status_var.set(msg)
+            messagebox.showinfo(_("提示"), msg, parent=self.app.root)
+            return False
         if not self.app.acquire_processing():
             messagebox.showwarning(_("处理中"), _("其他任务正在处理中，请等待完成"))
+            return False
+        t = None
+        try:
+            # 拿锁后的全部路径栏/状态栏初始化与控件操作统一放在 try 内，
+            # 任意一步抛异常（如控件已销毁 TclError）都必须回滚释放全局锁
+            self.geo_selected_directory.set(filepath)
+            self.progress_var.set(0)
+            self.status_var.set(_("正在导入扫描结果..."))
+            self._geo_process_active = False
+            self._stop_event = threading.Event()
+            self._importing = True
+            self.update_ui_state(True)
+            self.result_text.config(state='normal')
+            self.result_text.delete(1.0, tk.END)
+            self.result_text.insert(tk.END, _("正在导入扫描结果...") + "\n")
+            self.result_text.see(tk.END)
+            self.result_text.config(state='disabled')
+            with self.app.lock:
+                t = threading.Thread(target=self._import_wrapper, args=(filepath,), daemon=True)
+                self.app.current_thread = t
+            self.app.register_thread(t)
+            t.start()
+        except Exception:
+            # 启动阶段失败必须回滚导入标志并释放全局锁，避免卡死后续任务；
+            # 即使 UI 复位本身抛异常也要确保 release_processing 被执行
+            self._importing = False
+            try:
+                self.update_ui_state(False, t)
+            except Exception:
+                log_exc()
+            self.app.release_processing()
+            raise
+        return True
+
+    def _restore_route_source_tab(self, notebook):
+        """跨页转发未成功启动时恢复源标签页选择，避免留在目标页却提示去目标页"""
+        src_frame = getattr(self, 'frame', None)
+        if notebook is None or src_frame is None:
             return
-        self.progress_var.set(0)
-        self.status_var.set(_("正在导入扫描结果..."))
-        self._geo_process_active = False
-        self._stop_event = threading.Event()
-        self.update_ui_state(True)
-        self.result_text.config(state='normal')
-        self.result_text.delete(1.0, tk.END)
-        self.result_text.insert(tk.END, _("正在导入扫描结果...") + "\n")
-        self.result_text.see(tk.END)
-        self.result_text.config(state='disabled')
-        with self.app.lock:
-            t = threading.Thread(target=self._import_wrapper, args=(filepath,), daemon=True)
-            self.app.current_thread = t
-        self.app.register_thread(t)
-        t.start()
+        try:
+            notebook.select(src_frame)
+        except Exception:
+            log_exc()
+
+    def _route_scan_result_to_date(self, filepath):
+        """把日期处理页 .igtscan 自动转发到日期页并启动导入（主线程执行）。
+
+        返回三态：'started'（目标已启动导入）、'handled'（目标扫描/处理/锁忙，
+        已给出明确提示且未覆盖目标路径栏，无需再弹适用说明）、'fallback'（目标页
+        缺失或切换异常，由调用方回退展示「该文件适用于哪个标签页」说明）。
+        """
+        target_tab = getattr(self.app, 'date_tab', None)
+        if target_tab is None:
+            return 'fallback'
+
+        def _warn(title, text):
+            # 忙提示弹窗自身异常不改变 busy/'handled' 语义，与 date_tab 路由对称
+            try:
+                messagebox.showwarning(title, text)
+            except Exception:
+                log_exc()
+
+        # 目标正在扫描/处理时先在当前页明确提示，不切标签、不覆盖目标路径栏
+        if getattr(target_tab, '_scanning', False):
+            busy_msg_fn = getattr(target_tab, '_scan_busy_message', None)
+            busy_text = (busy_msg_fn() if callable(busy_msg_fn)
+                         else _("正在扫描中，请等待扫描完成"))
+            _warn(_("警告"), busy_text)
+            return 'handled'
+        if getattr(target_tab, '_processing', False):
+            _warn(_("警告"), _("正在处理中，请等待当前任务完成"))
+            return 'handled'
+        # 预检全局互斥锁（导出 worker 等不置 _scanning/_processing 的任务也可能持锁）
+        app_lock = getattr(self.app, 'lock', None)
+        if app_lock is not None:
+            with app_lock:
+                lock_busy = bool(getattr(self.app, 'is_processing', False))
+        else:
+            lock_busy = bool(getattr(self.app, 'is_processing', False))
+        if lock_busy:
+            _warn(_("警告"), _("其他任务正在处理中，请等待完成"))
+            return 'handled'
+        notebook = None
+        try:
+            notebook = getattr(self.app, 'notebook', None)
+            if notebook is not None:
+                notebook.select(target_tab.frame)
+            started = target_tab.start_scan_import(filepath)
+            if started is False:
+                # 目标内部锁竞争/文件失效守卫已给出提示：不覆盖目标原路径栏，
+                # 并恢复源标签页选择（不留在目标页）
+                self._restore_route_source_tab(notebook)
+                return 'handled'
+            # 幂等路径回写仅兼容 Mock 替身；目标已启动后此处失败不回滚路由结果
+            try:
+                target_tab.selected_directory.set(filepath)
+            except Exception:
+                log_exc()
+            return 'started'
+        except Exception:
+            log_exc()
+            self._restore_route_source_tab(notebook)
+            return 'fallback'
 
     def _import_wrapper(self, filepath):
         try:
@@ -560,7 +676,7 @@ class GeoTab:
             self.root_after(lambda: self.result_text.config(state='disabled'))
         except Exception as e:
             log_exc()
-            reason = format_write_error(e, filepath)
+            reason = format_write_error(e, filepath, action='read')
             # 同步更新底部状态栏，避免弹窗关闭后仍一直显示「正在导入扫描结果...」
             self.root_after(lambda r=reason: self.status_var.set(
                 _("失败: ") + r))
@@ -591,38 +707,55 @@ class GeoTab:
         if not self.app.acquire_processing():
             messagebox.showwarning(_("处理中"), _("其他任务正在处理中，请等待完成"))
             return
-        # 用户可能输入非数字：非法输入时提示并还原为上次有效值，避免静默使用默认值
+        t = None
         try:
-            threshold = int(self.time_threshold.get())
+            # 用户可能输入非数字：非法输入时提示并还原为上次有效值，避免静默使用默认值。
+            # 提示/回写控件自身异常也不能跳过放锁
+            try:
+                threshold = int(self.time_threshold.get())
+            except Exception:
+                try:
+                    messagebox.showwarning(
+                        _("输入错误"),
+                        _("时间差阈值必须是整数，已还原为上次有效值: ") + str(self._threshold_min_cache),
+                        parent=self.app.root)
+                    self.time_threshold.set(self._threshold_min_cache)
+                except Exception:
+                    log_exc()
+                self.app.release_processing()
+                return
+            if threshold < 0 or threshold == 0:
+                # 0 分钟在匹配阶段会被静默替换为默认值，为避免用户
+                # 期望"仅精确匹配"却实际按 30 分钟匹配，与负数一样直接拒绝
+                try:
+                    messagebox.showwarning(
+                        _("输入错误"),
+                        _("时间差阈值必须大于 0，已还原为上次有效值: ") + str(self._threshold_min_cache),
+                        parent=self.app.root)
+                    self.time_threshold.set(self._threshold_min_cache)
+                except Exception:
+                    log_exc()
+                self.app.release_processing()
+                return
+            self._threshold_min_cache = threshold
+            with self.app.lock:
+                t = threading.Thread(
+                    target=self._process_wrapper,
+                    args=(), daemon=True)
+                self.app.current_thread = t
+            self._geo_process_active = True
+            self._stop_event = threading.Event()
+            self.update_ui_state(True)
+            self.app.register_thread(t)
+            t.start()
         except Exception:
-            messagebox.showwarning(
-                _("输入错误"),
-                _("时间差阈值必须是整数，已还原为上次有效值: ") + str(self._threshold_min_cache),
-                parent=self.app.root)
-            self.time_threshold.set(self._threshold_min_cache)
+            self._geo_process_active = False
+            try:
+                self.update_ui_state(False, t)
+            except Exception:
+                log_exc()
             self.app.release_processing()
-            return
-        if threshold < 0 or threshold == 0:
-            # 0 分钟在匹配阶段会被静默替换为默认值，为避免用户
-            # 期望"仅精确匹配"却实际按 30 分钟匹配，与负数一样直接拒绝
-            messagebox.showwarning(
-                _("输入错误"),
-                _("时间差阈值必须大于 0，已还原为上次有效值: ") + str(self._threshold_min_cache),
-                parent=self.app.root)
-            self.time_threshold.set(self._threshold_min_cache)
-            self.app.release_processing()
-            return
-        self._threshold_min_cache = threshold
-        with self.app.lock:
-            t = threading.Thread(
-                target=self._process_wrapper,
-                args=(), daemon=True)
-            self.app.current_thread = t
-        self._geo_process_active = True
-        self._stop_event = threading.Event()
-        self.update_ui_state(True)
-        self.app.register_thread(t)
-        t.start()
+            raise
 
     def _extract_wrapper(self, folder):
         try:

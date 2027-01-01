@@ -605,5 +605,11 @@
   "   • 将之前导出的扫描结果文件（.igtscan）路径填入文件夹路径（或直接拖入该文件），点击\"提取图像信息\"即可直接导入，跳过重复扫描": "   • Enter the path of a previously exported scan result file (.igtscan) as the folder path (or drop the file here), then click \"Extract Image Info\" to import directly and skip rescanning",
   "   • 点击\"浏览...\"按钮选择包含图像文件的文件夹或之前导出的扫描结果文件（.igtscan）": "   • Click \"Browse...\" to choose a folder containing image files or a previously exported scan result file (.igtscan)",
   "选择文件夹或扫描结果文件": "Choose a Folder or Scan Result File",
-  "格式:": "Format:"
+  "格式:": "Format:",
+  "   • 选择\"扫描结果\"文件类型保存日期扫描结果，之后可在扫描文件时导入以节省时间": "   • Choose the \"Scan result\" file type to save date scan results, then import them when scanning files to save time",
+  "   • 将之前导出的扫描结果文件（.igtscan）路径填入文件夹路径（或直接拖入该文件），点击\"扫描文件\"即可直接导入，跳过重复扫描": "   • Enter the path of a previously exported scan result file (.igtscan) as the folder path (or drop the file here), then click \"Scan Files\" to import directly and skip rescanning",
+  "此文件是「{0}」的扫描结果，请在「{0}」标签页导入": "This file is a scan result for \"{0}\". Please import it in the \"{0}\" tab.",
+  "当前正在导入扫描结果（仅读取文件，不会修改文件）。\n确定要退出吗？": "Currently importing scan results (read-only; no files are modified).\nDo you want to quit?",
+  "没有读取权限": "no read permission",
+  "读取失败（详情见日志）": "Read failed (see log for details)"
 }

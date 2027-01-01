@@ -130,15 +130,15 @@ def test_load_slideshow_image_scales_down_preserving_aspect(tmp_path):
 def test_load_slideshow_image_upscales_to_fill_display(tmp_path):
     path = _make_png(tmp_path / 'small.png', size=(80, 40))
     img = sw.load_slideshow_image(path, 400, 400)
-    # 小图也放大铺满显示区（保持宽高比）
-    assert img.size == (400, 200)
+    # 需求更新：小图不放大，按文件实际尺寸显示
+    assert img.size == (80, 40)
 
 
 def test_load_slideshow_image_converts_rgba_to_rgb(tmp_path):
     path = _make_png_rgba(tmp_path / 'alpha.png', size=(60, 30))
     img = sw.load_slideshow_image(path, 200, 200)
     assert img.mode == 'RGB'
-    assert img.size == (200, 100)
+    assert img.size == (60, 30)
 
 
 def test_load_slideshow_image_invalid_file_raises(tmp_path):

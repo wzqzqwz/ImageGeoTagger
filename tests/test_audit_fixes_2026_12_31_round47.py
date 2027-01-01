@@ -556,7 +556,7 @@ def test_slideshow_hdr_loads_via_builtin(tmp_path, monkeypatch):
     monkeypatch.setattr(sw, 'get_exiftool_cached', lambda: (False, None))
     monkeypatch.setattr(sw.shutil, 'which', lambda name: None)
     img = sw.load_slideshow_image(str(f), 100, 100)
-    assert img.size == (100, 50)  # 4x2 放大铺满显示区
+    assert img.size == (4, 2)  # 小图保持实际尺寸不放大
     assert img.getpixel((0, 0)) == (255, 255, 255)
 
 
@@ -620,7 +620,7 @@ def test_slideshow_macos_sips_fails_then_builtin_before_exiftool(
     monkeypatch.setattr(sw.subprocess, 'run', stub)
     monkeypatch.setattr(sw.shutil, 'which', lambda name: None)
     img = sw.load_slideshow_image(str(f), 100, 100)
-    assert img.size == (100, 75)  # 16x12 放大铺满 100x100 显示区
+    assert img.size == (16, 12)  # 16x12 小于显示区，保持实际尺寸
     assert len(stub.calls) == 1 and stub.calls[0][0] == sys.executable
 
 
@@ -644,7 +644,7 @@ def test_slideshow_ffmpeg_fallback_decodes_stdout(tmp_path, monkeypatch):
     assert img.size == (100, 50)
     ffmpeg_calls = [c for c in stub.calls if c[0] == '/fake/ffmpeg']
     assert len(ffmpeg_calls) == 1
-    assert 'scale=100:100:force_original_aspect_ratio=decrease' in ffmpeg_calls[0]
+    assert "scale='min(iw,100)':'min(ih,100)':force_original_aspect_ratio=decrease" in ffmpeg_calls[0]
 
 
 def test_slideshow_builtin_rejects_oversized_file(tmp_path, monkeypatch):

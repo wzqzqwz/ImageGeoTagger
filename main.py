@@ -8,7 +8,9 @@ import tkinter as tk
 from ui import custom_msgbox as messagebox
 import os
 import platform
+import shutil
 import sys
+import time
 import traceback
 
 # 拖拽支持库，允许用户拖拽文件夹到窗口中
@@ -19,7 +21,7 @@ except ImportError:
     _HAS_DND = False
     TkinterDnD = None
 from ui.main_window import MainWindow
-from utils.platform_utils import hide_console_window, get_app_dir
+from utils.platform_utils import hide_console_window, get_app_dir, enable_dpi_awareness
 from utils.i18n import _, load_lang
 from utils.logging_utils import setup_logging, log_exc, log_warning
 from utils.cleanup_utils import purge_backup_cache_async
@@ -118,6 +120,63 @@ def _macos_source_exec_argv(wrapper_python, script, argv):
     return [wrapper_python] + flags + [script] + list(argv[1:])
 
 
+def _pid_is_alive(pid):
+    """判断本机进程是否存在（PermissionError 视为存在：进程在但无权发信号）"""
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _cleanup_stale_macos_bundle_temps(cache_root):
+    """清理源码 bundle 缓存目录中上次异常退出遗留的 .tmp/.old 临时项
+
+    临时目录/文件名均以 ``.tmp<PID>`` / ``.old<PID>`` 结尾：若对应 PID 进程
+    仍然存活，说明另一实例可能正在构建该副本，绝不能删除；无 PID 后缀的
+    异常命名项仅在闲置超过 1 小时后清理，避免误删正在写入的文件。
+    """
+    try:
+        names = os.listdir(cache_root)
+    except OSError:
+        return
+    now = time.time()
+    for name in names:
+        if '.tmp' not in name and '.old' not in name:
+            continue
+        pid = None
+        for tag in ('.tmp', '.old'):
+            idx = name.rfind(tag)
+            if idx >= 0:
+                tail = name[idx + len(tag):]
+                if tail.isdigit():
+                    pid = int(tail)
+                break
+        p = os.path.join(cache_root, name)
+        if pid is not None:
+            if _pid_is_alive(pid):
+                continue
+        else:
+            try:
+                if now - os.path.getmtime(p) < 3600:
+                    continue
+            except OSError:
+                continue
+        if os.path.isdir(p) and not os.path.islink(p):
+            shutil.rmtree(p, ignore_errors=True)
+        else:
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+
+
 def _ensure_macos_localized_source_bundle():
     """源码运行时让 macOS 原生面板跟随本地化（与打包版一致）
 
@@ -153,12 +212,9 @@ def _ensure_macos_localized_source_bundle():
         cache_root = os.path.join(app_data_dir(), 'macos_source_bundle')
         os.makedirs(cache_root, exist_ok=True)
         meta_path = os.path.join(cache_root, 'source_bundle_meta.json')
-        # 清理上次异常退出遗留的旧目录临时副本
-        for name in os.listdir(cache_root):
-            if '.old' in name or '.tmp' in name:
-                p = os.path.join(cache_root, name)
-                if os.path.isdir(p):
-                    shutil.rmtree(p, ignore_errors=True)
+        # 仅清理异常退出遗留（所属进程已退出）的旧临时副本与 meta 临时文件，
+        # 不动并发存活实例正在构建的 .tmp<PID> 目录
+        _cleanup_stale_macos_bundle_temps(cache_root)
         dst_app = os.path.join(cache_root, 'ImageGeoTaggerSource.app')
         dst_plist = os.path.join(dst_app, 'Contents', 'Info.plist')
         cached_meta = None
@@ -266,6 +322,8 @@ def main():
     """应用程序主入口函数"""
     # 隐藏 Windows 控制台窗口（对于打包后的 exe 程序）
     hide_console_window()
+    # Windows 高缩放屏启用 DPI 感知（须在创建任何 Tk 根窗口/HWND 之前完成）
+    enable_dpi_awareness()
     # 源码运行 macOS 时切换到带本地化声明的 Python.app 副本，
     # 让原生 NSOpenPanel 按钮/侧边栏与打包版一样跟随本地化（失败不影响启动）
     _ensure_macos_localized_source_bundle()
