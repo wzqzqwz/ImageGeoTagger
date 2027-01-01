@@ -25,14 +25,16 @@
 - Python 3.9+（源码运行）
 - ExifTool（可选但推荐：RAW、视频、音频以及非 JPEG 图像（PNG/TIFF/WebP/HEIC 等）的元数据读写依赖它；JPEG 的读写不依赖 ExifTool）
 
-## 下载安装（macOS 安装包）
+## 下载安装
 
-> **跨平台产物说明**：当前 GitHub Releases 官方预编译产物仅提供 Apple 芯片（arm64）macOS
-> 安装包（`.pkg` / `.zip`；自 `v3.1.15` 起未再附带 `win64.zip` Windows 预编译包）。
-> Windows 与 Linux 用户请按下方「快速开始」与「各平台环境准备」从源码运行，或在目标
-> 操作系统上用 `ImageGeoTagger.spec` 自行打包（PyInstaller 不支持跨平台交叉编译）。
-> Windows 源码运行/打包前须先按「各平台环境准备 → Windows」小节放好 `exiftool.exe`
-> （连同 `exiftool_files/` 放入 `exiftool/`，或配置到系统 PATH）。
+> **跨平台产物说明**：自 `v3.1.68` 起，GitHub Releases 官方预编译产物包含 macOS、Windows 与 Linux 三个平台（均由 GitHub Actions 在对应平台原生执行同一 `ImageGeoTagger.spec` 构建，并经启动冒烟验证）：
+> - **macOS（Apple 芯片 arm64）**：`ImageGeoTagger_v<版本>_macOS.pkg`（安装包）或 `ImageGeoTagger_v<版本>_macOS.zip`（绿色版）
+> - **Windows（x64）**：`ImageGeoTagger_v<版本>_win64.zip`（自 v3.1.68 起恢复提供 Windows 预编译包，替代此前 v3.1.15～v3.1.67 仅从源码运行的方式）
+> - **Linux（x86_64）**：`ImageGeoTagger_v<版本>_linux-x86_64.deb`（Debian/Ubuntu 安装包）或 `ImageGeoTagger_v<版本>_linux-x86_64.tar.gz`（免安装压缩包）
+>
+> 三类预编译包均已内置 Python 运行时、Tcl/Tk 与 ExifTool（Windows 包内置 ExifTool 自带 Perl 运行时；Linux 包内置 ExifTool Perl 脚本与库，依赖系统 `perl-base` 解释器，`.deb` 已通过依赖声明自动安装）。无需在目标电脑另外安装 Python 或 ExifTool；Windows / Linux 预编译包面向 x86_64（64 位）系统，32 位或 ARM Linux 系统请从源码运行或自行打包。所有产物的 SHA-256 见对应 Release 正文清单。
+
+### macOS（Apple 芯片 arm64）
 
 在 GitHub Releases 下载 `ImageGeoTagger_v<版本>_macOS.pkg` 安装（安装包会把
 `ImageGeoTagger.app` 安装到「应用程序（/Applications）」文件夹）。
@@ -48,6 +50,22 @@
   `shasum -a 256 ImageGeoTagger_v<版本>_macOS.pkg`（或 `.zip`）核对一致后再安装
 - 也提供 `ImageGeoTagger_v<版本>_macOS.zip` 绿色版（解压后直接双击 `.app`，效果相同）
 - 重新生成安装包：构建并签名 `dist/ImageGeoTagger.app` 后运行 `bash scripts/build_macos_pkg.sh`
+
+### Windows（x64）
+
+下载并解压 `ImageGeoTagger_v<版本>_win64.zip`，直接双击其中的 `ImageGeoTagger.exe` 即可运行（已内置 ExifTool，目标电脑无需另外安装 Python、ExifTool 或 Perl）。
+
+- 要求：64 位 Windows（推荐 Windows 10/11）
+- **签名说明**：`.exe` 未做商业代码签名，首次双击若出现 Windows SmartScreen「Windows 已保护你的电脑」提示，请点击「更多信息」→「仍要运行」；企业/受管电脑若策略拦截请改用源码运行
+- 完整性校验：在 PowerShell 执行 `Get-FileHash ImageGeoTagger_v<版本>_win64.zip -Algorithm SHA256` 与 Release 正文清单核对一致后再使用
+- 自行重新生成：在 Windows 上按「各平台环境准备 → Windows」放好 `exiftool/` 后执行 `pyinstaller ImageGeoTagger.spec --noconfirm`，产物为 `dist/ImageGeoTagger.exe`
+
+### Linux（x86_64）
+
+- **Debian / Ubuntu 安装包**：下载 `ImageGeoTagger_v<版本>_linux-x86_64.deb` 后执行 `sudo apt install ./ImageGeoTagger_v<版本>_linux-x86_64.deb`；程序安装到 `/opt/imagegeotagger/`，同时在应用菜单注册「ImageGeoTagger」图标，并可通过命令 `imagegeotagger` 启动
+- **免安装压缩包**：下载 `ImageGeoTagger_v<版本>_linux-x86_64.tar.gz` 后执行 `tar -xzf ImageGeoTagger_v<版本>_linux-x86_64.tar.gz && ./ImageGeoTagger/ImageGeoTagger` 运行
+- 要求：x86_64 Linux、X11 桌面环境、glibc ≥ 2.35（与 Ubuntu 22.04 构建环境一致；Ubuntu 22.04+、Debian 12+ 等可直接使用），系统自带 `perl-base`（Debian/Ubuntu 默认已安装）；内置 ExifTool 可直接读写元数据。如需用系统默认程序打开文件/文件夹，建议安装 `xdg-utils`
+- 自行重新生成：在 Linux 上放好 `exiftool/` 后执行 `pyinstaller ImageGeoTagger.spec --noconfirm`，产物为 `dist/ImageGeoTagger`
 
 ## 快速开始
 

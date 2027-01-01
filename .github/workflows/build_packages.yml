@@ -1,0 +1,190 @@
+name: Build Windows / Linux Packages
+
+# 仅手动触发：PyInstaller 不能交叉编译，需在对应平台 runner 上执行同一
+# ImageGeoTagger.spec 生成预编译包（业务源码与对应 tag/分支一致）。
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: '构建所用的分支或 tag（默认 master，对应 v3.1.68 同源代码）'
+        required: false
+        default: master
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    name: Build Windows (win64.zip)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || 'master' }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-build.txt
+
+      - name: Prepare bundled ExifTool (Windows)
+        shell: pwsh
+        run: |
+          choco install exiftool -y --no-progress
+          $root = "C:\ProgramData\chocolatey\lib\exiftool"
+          $exe = Get-ChildItem -LiteralPath $root -Recurse -File | Where-Object { $_.Name -eq 'exiftool(-k).exe' -or $_.Name -eq 'exiftool.exe' } | Select-Object -First 1
+          if (-not $exe) { throw "exiftool binary not found under $root" }
+          $srcDir = $exe.Directory.FullName
+          Write-Host "ExifTool source dir: $srcDir"
+          New-Item -ItemType Directory -Force -Path exiftool | Out-Null
+          Copy-Item -Path (Join-Path $srcDir '*') -Destination exiftool -Recurse -Force
+          if (Test-Path -LiteralPath 'exiftool\exiftool(-k).exe') {
+            Copy-Item -LiteralPath 'exiftool\exiftool(-k).exe' -Destination 'exiftool\exiftool.exe' -Force
+          }
+          if (-not (Test-Path -LiteralPath 'exiftool\exiftool.exe')) { throw 'exiftool.exe missing after copy' }
+          & .\exiftool\exiftool.exe -ver
+          if ($LASTEXITCODE -ne 0) { throw "bundled exiftool -ver failed: $LASTEXITCODE" }
+
+      - name: Build with PyInstaller
+        shell: bash
+        run: |
+          python -m PyInstaller ImageGeoTagger.spec --noconfirm
+          ls -lh dist/ImageGeoTagger.exe
+
+      - name: Smoke test packaged app and bundled ExifTool
+        shell: bash
+        run: |
+          python scripts/smoke_packaged_app.py dist/ImageGeoTagger.exe
+
+      - name: Create win64.zip
+        shell: bash
+        run: |
+          python - <<'PY'
+          import re, zipfile
+          ver = re.search(r'__version__\s*=\s*["\']([^"\']+)["\']', open('__init__.py', encoding='utf-8').read()).group(1)
+          out = f'dist/ImageGeoTagger_v{ver}_win64.zip'
+          with zipfile.ZipFile(out, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+              zf.write('dist/ImageGeoTagger.exe', arcname='ImageGeoTagger.exe')
+              zf.write('README.md', arcname='README.md')
+          with zipfile.ZipFile(out) as zf:
+              assert zf.testzip() is None
+              print('zip contents:', zf.namelist())
+          print('created:', out)
+          PY
+
+      - name: Upload win64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-win64-package
+          path: dist/ImageGeoTagger_v*_win64.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  build-linux:
+    name: Build Linux (tar.gz + .deb)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || 'master' }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Install system packages and ExifTool
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libimage-exiftool-perl python3-tk libtcl8.6 libtk8.6 xvfb perl-base
+          python -c "import tkinter; print('tkinter', tkinter.TkVersion)"
+          exiftool -ver
+
+      - name: Prepare bundled ExifTool (Linux)
+        shell: bash
+        run: |
+          mkdir -p exiftool/lib
+          cp /usr/bin/exiftool exiftool/exiftool
+          cp -r /usr/share/perl5/Image exiftool/lib/
+          chmod 755 exiftool/exiftool
+          ./exiftool/exiftool -ver
+
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-build.txt
+
+      - name: Build with PyInstaller
+        shell: bash
+        run: |
+          python -m PyInstaller ImageGeoTagger.spec --noconfirm
+          ls -lh dist/ImageGeoTagger
+          ldd --version | head -1
+
+      - name: Smoke test packaged app and bundled ExifTool
+        shell: bash
+        run: |
+          xvfb-run -a -s "-screen 0 1280x800x24" python scripts/smoke_packaged_app.py dist/ImageGeoTagger
+
+      - name: Build portable tar.gz and Debian .deb
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="$(sed -n 's/^__version__ = "\(.*\)"/\1/p' __init__.py | head -1)"
+          STAGE="$RUNNER_TEMP/igt-linux-stage"
+          export STAGE VER
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE/portable/ImageGeoTagger"
+          cp dist/ImageGeoTagger "$STAGE/portable/ImageGeoTagger/ImageGeoTagger"
+          chmod 755 "$STAGE/portable/ImageGeoTagger/ImageGeoTagger"
+          cp README.md "$STAGE/portable/ImageGeoTagger/README.md"
+          tar -czf "dist/ImageGeoTagger_v${VER}_linux-x86_64.tar.gz" -C "$STAGE/portable" ImageGeoTagger
+          tar -tzf "dist/ImageGeoTagger_v${VER}_linux-x86_64.tar.gz"
+
+          DEB="$STAGE/deb"
+          mkdir -p "$DEB/DEBIAN" "$DEB/opt/imagegeotagger" "$DEB/usr/bin" \
+            "$DEB/usr/share/applications" "$DEB/usr/share/icons/hicolor/256x256/apps"
+          cp dist/ImageGeoTagger "$DEB/opt/imagegeotagger/ImageGeoTagger"
+          chmod 755 "$DEB/opt/imagegeotagger/ImageGeoTagger"
+          ln -s ../opt/imagegeotagger/ImageGeoTagger "$DEB/usr/bin/imagegeotagger"
+          cp icons/icon_256x256.png "$DEB/usr/share/icons/hicolor/256x256/apps/imagegeotagger.png"
+          python - <<'PY'
+          import os
+          deb = os.path.join(os.environ['STAGE'], 'deb')
+          ver = os.environ['VER']
+          with open(os.path.join(deb, 'usr/share/applications/imagegeotagger.desktop'), 'w', encoding='utf-8', newline='\n') as f:
+              f.write('[Desktop Entry]\nType=Application\nName=ImageGeoTagger\n'
+                      'Comment=Image GPS and shooting date batch processor\n'
+                      'Exec=/opt/imagegeotagger/ImageGeoTagger\nIcon=imagegeotagger\n'
+                      'Terminal=false\nCategories=Graphics;Photography;\n')
+          with open(os.path.join(deb, 'DEBIAN/control'), 'w', encoding='utf-8', newline='\n') as f:
+              f.write(f'Package: imagegeotagger\nVersion: {ver}\nSection: graphics\n'
+                      'Priority: optional\nArchitecture: amd64\nDepends: perl-base\n'
+                      'Maintainer: wzqzqwz\n'
+                      'Description: Image GPS and shooting date batch processor (ImageGeoTagger)\n'
+                      ' Batch edit EXIF dates and GPS coordinates with bundled ExifTool support.\n')
+          PY
+          dpkg-deb --root-owner-group --build "$DEB" "dist/ImageGeoTagger_v${VER}_linux-x86_64.deb"
+          dpkg-deb -I "dist/ImageGeoTagger_v${VER}_linux-x86_64.deb"
+          dpkg-deb -c "dist/ImageGeoTagger_v${VER}_linux-x86_64.deb"
+          ls -lh dist/ImageGeoTagger_v*
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-x86_64-packages
+          path: |
+            dist/ImageGeoTagger_v*_linux-x86_64.tar.gz
+            dist/ImageGeoTagger_v*_linux-x86_64.deb
+          if-no-files-found: error
+          retention-days: 7
