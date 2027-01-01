@@ -403,15 +403,20 @@ class _StayOpenWorker:
         # 据此避免把超时误判为普通进程故障而重启重放命令
         self._timeout_hit = False
         self._stderr_lines = deque()
-        # stderr 行由守护线程 append、命令线程 list() 读取，需要同一把锁，
-        # 否则迭代/长度读取与 append 并发会抛 RuntimeError（deque mutated）
-        self._stderr_lock = threading.Lock()
-        # 已从队首丢弃的 stderr 行数（配合 _stderr_lines 还原真实序号）
+        # stderr 行由守护线程 append、命令线程读取，需要同一把锁，
+        # 否则迭代/长度读取与 append 并发会抛 RuntimeError（deque mutated）。
+        # 使用 RLock + Condition：守护线程追加行后 notify_all，命令线程在
+        # -echo4 标记到达前基于 Condition 精确等待，不再盲睡 5ms 猜排空。
+        self._stderr_lock = threading.RLock()
+        self._stderr_cond = threading.Condition(self._stderr_lock)
         self._stderr_trimmed = 0
+        self._stderr_eof = False
+        self._echo_seq = 0
         self._start()
 
     # ---------- 进程生命周期 ----------
     def _start(self):
+        self._stderr_eof = False
         self.proc = subprocess.Popen(
             exiftool_command(self.tool_path,
                              ['-stay_open', 'True', '-@', '-']),
@@ -438,8 +443,20 @@ class _StayOpenWorker:
                     while len(self._stderr_lines) > 20000:
                         self._stderr_lines.popleft()
                         self._stderr_trimmed += 1
+                    cond = getattr(self, '_stderr_cond', None)
+                    if cond is not None:
+                        cond.notify_all()
         except Exception:
             pass
+        finally:
+            try:
+                with self._stderr_lock:
+                    self._stderr_eof = True
+                    cond = getattr(self, '_stderr_cond', None)
+                    if cond is not None:
+                        cond.notify_all()
+            except Exception:
+                pass
 
     def _kill(self, proc=None):
         # 超时看门狗必须杀"创建时捕获的那个进程"：若期间进程已被
@@ -474,6 +491,7 @@ class _StayOpenWorker:
         with self._stderr_lock:
             self._stderr_lines.clear()
             self._stderr_trimmed = 0
+            self._stderr_eof = False
         self._start()
 
     @staticmethod
@@ -508,8 +526,25 @@ class _StayOpenWorker:
                 with self._stderr_lock:
                     return self._stderr_trimmed + len(self._stderr_lines)
 
+            # 仅在真实后台 stderr 读取线程运行时启用 -echo4 stderr 结束标记
+            # （__new__ 构造的无后台线程测试替身保持原有 stdin 字节与行为）。
+            stderr_thread = getattr(self, '_stderr_thread', None)
+            use_marker = (
+                stderr_thread is not None and stderr_thread.is_alive()
+                and getattr(self, '_stderr_cond', None) is not None)
+            marker = None
+            send_args = list(args)
+            if use_marker:
+                with self._stderr_lock:
+                    self._echo_seq = getattr(self, '_echo_seq', 0) + 1
+                    seq = self._echo_seq
+                marker = f'{{igt_ready_{id(self):x}_{seq}}}'
+                # -echo4 把参数写到 STDERR，放在参数表末尾，ExifTool 处理完
+                # 本条所有文件与警告后才输出该标记，且早于 stdout 的 {ready}
+                send_args.extend(['-echo4', marker])
+
             stderr_start_total = _stderr_count()
-            data = ''.join(a + '\n' for a in args) + '-execute\n'
+            data = ''.join(a + '\n' for a in send_args) + '-execute\n'
             proc.stdin.write(data.encode(enc, errors='replace'))
             proc.stdin.flush()
 
@@ -534,23 +569,62 @@ class _StayOpenWorker:
                 if text.strip() == '{ready}':
                     break
                 out_parts.append(text)
-            # 等待 stderr 守护线程排空本命令的输出：ExifTool 在打印
-            # {ready} 之前已把本命令的 stderr 全部写入管道，滞后只来自
-            # 线程调度。短暂等待直到队列长度稳定，可保证错误文本归属
-            # 正确，避免把上一条命令的 stderr 算到本条头上（假成功）。
-            for _i in range(50):
+
+            if use_marker:
+                cond = self._stderr_cond
+
+                def _marker_ready_or_eof():
+                    # Condition.wait_for 调用本谓词时已持有 _stderr_lock
+                    if getattr(self, '_stderr_eof', False):
+                        return True
+                    total_trim = self._stderr_trimmed
+                    begin = max(0, stderr_start_total - total_trim)
+                    texts = list(self._stderr_lines)
+                    for i in range(begin, len(texts)):
+                        if texts[i].strip() == marker:
+                            return True
+                    return False
+
+                # stderr 标记在 Perl 输出顺序上早于 stdout {ready}，正常在毫秒级
+                # 内到达；2 秒兜底超时仅用于异常丢行场景，绝不无限阻塞 worker。
+                with cond:
+                    cond.wait_for(_marker_ready_or_eof, timeout=2.0)
+                    total_trim = self._stderr_trimmed
+                    begin = max(0, stderr_start_total - total_trim)
+                    texts = list(self._stderr_lines)
+                    for i in range(begin, len(texts)):
+                        if texts[i].strip() == marker:
+                            start_idx = max(0, begin)
+                            stderr_text = ''.join(
+                                texts[start_idx:i]).rstrip('\n')
+                            return ''.join(out_parts), stderr_text
+                # 若标记未找到（异常/不支持），落入下方保守兜底，不丢输出
+
+            # 兜底路径（无后台 stderr 线程或标记超时）：等待 stderr 队列长度
+            # 连续 50ms 无增长后再取尾部新增行，避免单次 5ms 窗口误判已排空。
+            quiet_deadline = time.monotonic() + 0.25
+            stable_since = None
+            last_count = _stderr_count()
+            while time.monotonic() < quiet_deadline:
+                time.sleep(0.01)
                 cur = _stderr_count()
-                time.sleep(0.005)
-                if cur == _stderr_count():
+                now = time.monotonic()
+                if cur != last_count:
+                    last_count = cur
+                    stable_since = now
+                elif stable_since is None:
+                    stable_since = now
+                if stable_since is not None and (now - stable_since) >= 0.05:
                     break
-            # 取最近 lines_this_cmd 行：队列可能已被超限清理截断队首，
-            # 但本命令自身的 stderr 必然位于队尾，取尾部即可正确还原
             lines_this_cmd = _stderr_count() - stderr_start_total
             with self._stderr_lock:
                 texts = list(self._stderr_lines)
             if lines_this_cmd > 0:
-                stderr_text = ''.join(
-                    texts[max(0, len(texts) - lines_this_cmd):]).rstrip('\n')
+                tail = texts[max(0, len(texts) - lines_this_cmd):]
+                if marker is not None:
+                    # 标记超时落入兜底时，即使迟到的标记行已进入窗口也不外泄
+                    tail = [t for t in tail if t.strip() != marker]
+                stderr_text = ''.join(tail).rstrip('\n')
             else:
                 stderr_text = ''
             return ''.join(out_parts), stderr_text

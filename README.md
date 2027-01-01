@@ -8,7 +8,7 @@
 - **GPS 处理（地理位置处理页）** - 仅处理图像文件（JPG/PNG/TIFF/WebP/HEIC/GIF/RAW 等），不扫描也不处理音频、视频文件；为无 GPS 信息的图像批量添加位置信息，支持 GPX 轨迹匹配、手动输入坐标、地图选择；「处理结果详情」列表右键菜单同样支持「按顺序播放」（单选/多选均可）
 - **文件扫描** - 递归扫描文件夹，自动识别支持的媒体格式
 - **拖放支持** - 直接将文件夹拖入路径输入框
-- **导出** - 导出处理结果为 CSV/TXT/GPX/JSON 格式；地理位置处理页的「导出结果」还提供「扫描结果」文件类型（`.igtscan`），保存「提取图像信息」得到的拍摄日期、GPS、文件大小与 GPX 轨迹点，之后在「文件夹路径」中点击「浏览...」选择该 `.igtscan` 文件（或把路径填入/直接拖入），再点击「提取图像信息」即可直接导入，跳过重复扫描与元数据提取，提高大量文件的处理效率
+- **导出** - 导出处理结果为 CSV/TXT/GPX/JSON 格式；地理位置处理页的「导出结果」还提供「扫描结果」文件类型（`.igtscan`），保存「提取图像信息」得到的拍摄日期、GPS、文件大小与 GPX 轨迹点，之后在「文件夹路径」中导入该 `.igtscan` 文件（macOS 可点击「浏览...」直接选择；Windows/Linux 的系统浏览框仅支持选文件夹，请把 `.igtscan` 路径填入、直接拖入或粘贴路径），再点击「提取图像信息」即可直接导入，跳过重复扫描与元数据提取，提高大量文件的处理效率
 
 ## 系统要求
 
@@ -152,7 +152,7 @@ pyinstaller ImageGeoTagger.spec
 - 内置 Perl 运行时（可选，推荐打包时放入，使产物完全摆脱对系统 perl 的依赖）：
   - 在 `exiftool/perl/` 放入可重定位的 Perl（`perl/bin/perl` + `perl/lib/<版本>/...`），可运行 `bash scripts/build_bundled_perl.sh`（仅支持 macOS，默认 Perl 5.44.0，最低系统 11）自动下载源码、以 `-Duserelocatableinc -Duseshrplib=false` 编译并复制到位；可设置环境变量 `PERL_SHA256=<sha256>` 强制校验源码包，脚本会先在临时目录自检再原子替换 `exiftool/perl/`（失败保留原目录）
   - 存在内置 Perl 时程序用 `[内置 perl, exiftool 脚本]` 启动 ExifTool（含 `-stay_open` 常驻进程池与幻灯片内嵌预览读取），不依赖系统 `/usr/bin/perl` 与脚本 shebang；未放置或内置 Perl 运行失败时自动回退直接运行 exiftool 脚本（shebang/系统 perl）或 PATH 中的 exiftool
-- macOS 安装包：构建并签名 `dist/ImageGeoTagger.app` 后运行 `bash scripts/build_macos_pkg.sh`，生成 `dist/ImageGeoTagger_v<版本>_macOS.pkg`。脚本会校验 `Info.plist` 版本与 `__init__.py` 一致、执行 `codesign --verify --deep --strict`、拒绝 `exiftool/` 在 `.app` 构建之后又被更新的过期组合、按 `lipo -archs` 推导 `hostArchitectures`、从 `Info.plist` 读取 `LSMinimumSystemVersion` 生成欢迎页最低系统要求，并从实际文件动态读取内置 ExifTool/Perl 版本；官方 macOS 发布产物为 arm64、最低系统 macOS 11.0（`LSMinimumSystemVersion` = 11.0）
+- macOS 安装包：构建并签名 `dist/ImageGeoTagger.app` 后运行 `bash scripts/build_macos_pkg.sh`，生成 `dist/ImageGeoTagger_v<版本>_macOS.pkg`。脚本会校验 `Info.plist` 版本与 `__init__.py` 一致、执行 `codesign --verify --deep --strict`、拒绝 `exiftool/` 在 `.app` 构建之后又被更新的过期组合，并在 `ui/`、`services/`、`utils/`、`models/`、`locales/` 或根目录 `main.py`/`config.py`/`__init__.py`/`__main__.py` 源码/语言包新于 `.app` 可执行文件时拒绝打包（需先重新运行 PyInstaller）、按 `lipo -archs` 推导 `hostArchitectures`、从 `Info.plist` 读取 `LSMinimumSystemVersion` 生成欢迎页最低系统要求，并从实际文件动态读取内置 ExifTool/Perl 版本；官方 macOS 发布产物为 arm64、最低系统 macOS 11.0（`LSMinimumSystemVersion` = 11.0）
 - `ImageGeoTagger.spec` 在未找到 `exiftool/` 时会中止构建并提示（避免静默产出缺少内置 ExifTool 的残缺包）；确需构建不带 ExifTool 的版本时可设置环境变量 `IGT_ALLOW_NO_EXIFTOOL=1`（不推荐：非 JPEG 图像/RAW/视频/音频功能将不可用）
 - spec 已按平台自动选择图标（Windows `.ico` / macOS `.icns` / Linux `.png`）与 UPX 压缩
 

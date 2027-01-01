@@ -91,6 +91,33 @@ def _macos_source_app_bundle():
     return None
 
 
+def _source_bundle_signature(src_app, src_info):
+    """用于判断缓存的本地化 bundle 是否与当前 Python.app 对应的签名信息"""
+    exe_name = src_info.get('CFBundleExecutable') or 'Python'
+    pybin = os.path.join(src_app, 'Contents', 'MacOS', exe_name)
+    st = os.stat(pybin)
+    return {
+        'src_app': os.path.abspath(src_app),
+        'version': str(src_info.get('CFBundleVersion')
+                       or src_info.get('CFBundleShortVersionString') or ''),
+        'size': int(st.st_size),
+        'mtime_ns': int(st.st_mtime_ns),
+    }
+
+
+def _macos_source_exec_argv(wrapper_python, script, argv):
+    """构造重执行 argv：透传 orig_argv 中脚本参数之前的解释器 flags（如 -u/-W/-X）"""
+    flags = []
+    orig = getattr(sys, 'orig_argv', None)
+    script_arg = argv[0] if argv else None
+    if orig and len(orig) > 1 and script_arg:
+        for i in range(1, len(orig)):
+            if orig[i] == script_arg:
+                flags = [str(x) for x in orig[1:i]]
+                break
+    return [wrapper_python] + flags + [script] + list(argv[1:])
+
+
 def _ensure_macos_localized_source_bundle():
     """源码运行时让 macOS 原生面板跟随本地化（与打包版一致）
 
@@ -98,7 +125,9 @@ def _ensure_macos_localized_source_bundle():
     CFBundleLocalizations。打包版已声明；源码运行时主包是 Python.app，
     其 Info.plist 只带英文，会出现英文/中英混排。这里把 Python.app 复制到
     程序数据目录、补上 CFBundleLocalizations 与 bundle id 并 ad-hoc 签名后
-    重新执行当前脚本（环境变量防循环）。失败时保持原进程继续启动。
+    重新执行当前脚本（环境变量防循环，保留解释器启动参数）。
+    缓存副本记录源 Python.app 的版本/二进制大小与 mtime 签名，Python 升级
+    或切换解释器后自动重建，避免长期复用过期解释器。失败时原进程继续启动。
     """
     if sys.platform != 'darwin' or getattr(sys, 'frozen', False):
         return
@@ -107,6 +136,7 @@ def _ensure_macos_localized_source_bundle():
     if 'pytest' in sys.modules:
         return
     try:
+        import json
         import plistlib
         import shutil
         import subprocess
@@ -118,15 +148,34 @@ def _ensure_macos_localized_source_bundle():
             info = plistlib.load(f)
         if info.get('CFBundleLocalizations'):
             return
+        sig = _source_bundle_signature(src_app, info)
         from utils.app_paths import app_data_dir
         cache_root = os.path.join(app_data_dir(), 'macos_source_bundle')
         os.makedirs(cache_root, exist_ok=True)
+        meta_path = os.path.join(cache_root, 'source_bundle_meta.json')
+        # 清理上次异常退出遗留的旧目录临时副本
+        for name in os.listdir(cache_root):
+            if '.old' in name or '.tmp' in name:
+                p = os.path.join(cache_root, name)
+                if os.path.isdir(p):
+                    shutil.rmtree(p, ignore_errors=True)
         dst_app = os.path.join(cache_root, 'ImageGeoTaggerSource.app')
         dst_plist = os.path.join(dst_app, 'Contents', 'Info.plist')
-        if not (os.path.isfile(dst_plist)
-                and os.path.isdir(os.path.join(dst_app, 'Contents', 'MacOS'))):
+        cached_meta = None
+        try:
+            with open(meta_path, 'r', encoding='utf-8') as f:
+                cached_meta = json.load(f)
+        except Exception:
+            cached_meta = None
+        cache_valid = (
+            cached_meta == sig
+            and os.path.isfile(dst_plist)
+            and os.path.isdir(os.path.join(dst_app, 'Contents', 'MacOS')))
+        if not cache_valid:
             tmp_app = dst_app + f'.tmp{os.getpid()}'
+            old_app = dst_app + f'.old{os.getpid()}'
             shutil.rmtree(tmp_app, ignore_errors=True)
+            shutil.rmtree(old_app, ignore_errors=True)
             shutil.copytree(src_app, tmp_app, symlinks=True)
             tmp_plist = os.path.join(tmp_app, 'Contents', 'Info.plist')
             with open(tmp_plist, 'rb') as f:
@@ -146,13 +195,38 @@ def _ensure_macos_localized_source_bundle():
             if sign.returncode != 0:
                 shutil.rmtree(tmp_app, ignore_errors=True)
                 return
+            # 签名成功后再原子替换目标（避免非空目录 rename 失败；失败可回滚旧包）
+            moved_old = False
+            if os.path.isdir(dst_app):
+                try:
+                    os.rename(dst_app, old_app)
+                    moved_old = True
+                except OSError:
+                    moved_old = False
             try:
                 os.rename(tmp_app, dst_app)
             except OSError:
-                # 并发启动时目标已由另一进程创建：复用目标，丢弃临时副本
                 shutil.rmtree(tmp_app, ignore_errors=True)
+                if moved_old and os.path.isdir(old_app) and not os.path.isdir(dst_app):
+                    try:
+                        os.rename(old_app, dst_app)
+                    except OSError:
+                        pass
                 if not os.path.isfile(dst_plist):
+                    shutil.rmtree(old_app, ignore_errors=True)
                     return
+            shutil.rmtree(old_app, ignore_errors=True)
+            # 元数据写在 .app 外部（写入包内 Content 会破坏 codesign 密封）
+            tmp_meta = meta_path + f'.tmp{os.getpid()}'
+            try:
+                with open(tmp_meta, 'w', encoding='utf-8') as f:
+                    json.dump(sig, f)
+                os.replace(tmp_meta, meta_path)
+            except Exception:
+                try:
+                    os.remove(tmp_meta)
+                except OSError:
+                    pass
         with open(dst_plist, 'rb') as f:
             dst_info = plistlib.load(f)
         exe_name = dst_info.get('CFBundleExecutable') or os.path.basename(sys.executable)
@@ -163,7 +237,8 @@ def _ensure_macos_localized_source_bundle():
         script = os.path.abspath(script)
         env = os.environ.copy()
         env[_MACOS_SOURCE_BUNDLE_ENV] = '1'
-        os.execve(wrapper_python, [wrapper_python, script] + sys.argv[1:], env)
+        exec_argv = _macos_source_exec_argv(wrapper_python, script, sys.argv)
+        os.execve(wrapper_python, exec_argv, env)
     except Exception:
         try:
             log_exc()

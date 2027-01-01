@@ -60,6 +60,40 @@ for SRC_FILE in "$PROJECT_ROOT/exiftool/exiftool" "$PROJECT_ROOT/exiftool/perl/b
     fi
 done
 
+# Python 业务源码与语言包新鲜度：任何 .py/.json 比 .app 可执行文件新，说明修改
+# 代码后未重新 PyInstaller 打包；拒绝把旧二进制重打包并覆盖同名 .pkg
+# 注意：必须在 set -euo pipefail 下避免「管道末段 while 最后一次条件为假返回 1」
+# 以及「head 提前关管道触发上游 SIGPIPE」误杀脚本，改用进程替换在父 shell 循环。
+STALE_SRC=""
+STALE_N=0
+while IFS= read -r SRC; do
+    if [ -n "$SRC" ] && [ "$SRC" -nt "$APP_BIN" ]; then
+        STALE_SRC="${STALE_SRC}${SRC}"$'\n'
+        STALE_N=$((STALE_N + 1))
+        if [ "$STALE_N" -ge 5 ]; then
+            break
+        fi
+    fi
+done < <(
+    for f in main.py config.py __init__.py __main__.py; do
+        if [ -f "$PROJECT_ROOT/$f" ]; then
+            printf '%s\n' "$PROJECT_ROOT/$f"
+        fi
+    done
+    for d in ui services utils models locales; do
+        if [ -d "$PROJECT_ROOT/$d" ]; then
+            find "$PROJECT_ROOT/$d" -type f \
+                \( -name '*.py' -o -name '*.json' \) -not -path '*/__pycache__/*'
+        fi
+    done
+)
+STALE_SRC="${STALE_SRC%$'\n'}"
+if [ -n "$STALE_SRC" ]; then
+    echo "Python 源码或语言包新于应用可执行文件（改代码后未重新 PyInstaller 打包）：" >&2
+    printf '%s\n' "$STALE_SRC" >&2
+    exit 1
+fi
+
 # 内置组件版本从实际文件动态读取，避免脚本/欢迎页文案写死版本号
 EXIFTOOL_VER=""
 PERL_VER=""

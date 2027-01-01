@@ -1,9 +1,11 @@
-"""macOS 原生文件/文件夹选择对话框（通过 PyObjC 直接调用 NSOpenPanel）
+"""macOS 原生文件/文件夹选择与保存对话框
 
-tkinter.filedialog.askdirectory 在 macOS 上弹出的系统对话框按钮固定英文
-（Tk 8.6 未正确本地化 NSOpenPanel），不跟随系统语言。这里绕过 Tk，直接
-通过 PyObjC 调用 NSOpenPanel——其按钮/侧边栏由 AppKit 按系统语言本地化，
-中文系统显示「选取/取消」。仅在 macOS 生效，其它平台回退 tkinter.filedialog。
+- ask_path / askdirectory：macOS 直接调用 NSOpenPanel（支持选择文件夹或
+  指定后缀文件，如 .igtscan）；其它平台回退 tkinter.filedialog.askdirectory。
+- asksavefilename：macOS 使用 Tk 自带 tk_getSaveFile 弹出原生 NSSavePanel
+  （在 C 层 Tcl 调用栈内运行，避免 Python 层直接 runModal 展开菜单时的 GIL
+  崩溃），并通过临时 NSBundle 本地化「Format:」标签、-typevariable 同步后缀；
+  其它平台或异常时回退 tkinter.filedialog.asksaveasfilename。
 """
 
 import os
@@ -114,7 +116,8 @@ def _replace_known_extension(name, ext, entries):
     return name
 
 
-def _tk_save_fallback(parent, title, defaultextension, filetypes, initialdir):
+def _tk_save_fallback(parent, title, defaultextension, filetypes, initialdir,
+                      initialfile=None):
     from tkinter import filedialog
     kwargs = {
         'title': title,
@@ -124,121 +127,279 @@ def _tk_save_fallback(parent, title, defaultextension, filetypes, initialdir):
     }
     if initialdir:
         kwargs['initialdir'] = initialdir
+    if initialfile:
+        kwargs['initialfile'] = initialfile
     return filedialog.asksaveasfilename(**kwargs)
 
 
-def _ask_save_native(title, defaultextension, filetypes, initialdir):
-    """macOS 原生 NSSavePanel：格式下拉的「格式:」标签跟随程序语言
-
-    Tk 8.6 自带的保存对话框（tk_getSaveFile）会插入硬编码英文「Format:」
-    标签，与中文界面混排。这里直接用 NSSavePanel + 自建本地化格式下拉。
-    """
-    from utils.i18n import _
-    from AppKit import (NSFont, NSMakeRect, NSPopUpButton, NSSavePanel,
-                        NSTextField, NSURL, NSView)
-    import objc  # noqa: F401  (PyObjC 动态子类需要)
-
-    entries = _parse_save_filetypes(filetypes, defaultextension)
-    panel = NSSavePanel.savePanel()
-    panel.setCanCreateDirectories_(True)
-    panel.setExtensionHidden_(False)
-    if title:
-        panel.setMessage_(title)
-    if initialdir and os.path.isdir(initialdir):
-        panel.setDirectoryURL_(NSURL.fileURLWithPath_(initialdir))
-
-    def _set_allowed(ext):
-        try:
-            panel.setAllowedFileTypes_([ext[1:]] if ext else None)
-        except Exception:
-            pass
-
+def _default_initial_filename(initialfile, title, defaultextension, entries):
+    """生成保存框默认文件名（Tk 未传 initialfile 时会把名称栏设为空串）"""
     first_ext = entries[0][1] if entries else ''
-    if first_ext:
-        _set_allowed(first_ext)
+    ext = (defaultextension or first_ext or '').strip().lower()
+    if ext and not ext.startswith('.'):
+        ext = '.' + ext
+    if initialfile:
+        name = str(initialfile)
+        if os.path.splitext(name)[1] == '' and ext:
+            return name + ext
+        return name
+    base = str(title or '').strip()
+    base = ''.join(ch for ch in base if ch not in '/\\:').strip()
+    if base:
+        return (base + ext) if ext else base
+    return ('untitled' + ext) if ext else ''
 
-    controller = None
-    popup = None
-    if len(entries) > 1:
-        NSObject = objc.lookUpClass('NSObject')
 
-        class _FormatController(NSObject):
-            def initWithPanel_entries_(self, p, items):
-                self = self.init()
-                if self is None:
-                    return None
-                self._panel = p
-                self._entries = items
-                return self
+# 「Format:」标签临时替换的模块级状态（仅对话框打开期间生效）
+_FORMAT_SWIZZLE_CLASS = None
+_FORMAT_LABEL_TEXT = '格式:'
 
-            def changeFormat_(self, sender):
-                try:
-                    idx = int(sender.indexOfSelectedItem())
-                    if idx < 0 or idx >= len(self._entries):
-                        return
-                    ext = self._entries[idx][1]
-                    _set_allowed(ext)
-                    name = self._panel.nameFieldStringValue()
-                    new_name = _replace_known_extension(
-                        name, ext, self._entries)
-                    if new_name != name:
-                        self._panel.setNameFieldStringValue_(new_name)
-                except Exception:
-                    pass
 
-        view = NSView.alloc().initWithFrame_(NSMakeRect(0, 0, 460, 36))
-        label = NSTextField.labelWithString_(_("格式:"))
-        label.setFrame_(NSMakeRect(0, 8, 108, 20))
-        label.setAlignment_(1)  # 右对齐，贴近下拉框
-        label.setFont_(NSFont.systemFontOfSize_(13))
-        popup = NSPopUpButton.alloc().initWithFrame_pullsDown_(
-            NSMakeRect(120, 4, 330, 28), False)
-        titles = []
-        for label_, ext_ in entries:
-            if ext_ and ext_.lower() not in label_.lower():
-                titles.append(f"{label_} ({ext_})")
-            else:
-                titles.append(label_)
-        popup.addItemsWithTitles_(titles)
-        popup.selectItemAtIndex_(0)
-        controller = _FormatController.alloc().initWithPanel_entries_(
-            panel, entries)
-        popup.setTarget_(controller)
-        popup.setAction_("changeFormat:")
-        view.addSubview_(label)
-        view.addSubview_(popup)
-        panel.setAccessoryView_(view)
+def _install_format_swizzle_api():
+    """准备 NSBundle 方法替换所需的 Objective-C runtime 接口（惰性初始化）"""
+    global _FORMAT_SWIZZLE_CLASS
+    if _FORMAT_SWIZZLE_CLASS is not None:
+        return _FORMAT_SWIZZLE_CLASS
+    import threading
+    import ctypes
+    import objc
+    from AppKit import NSBundle, NSObject
 
-    if panel.runModal() != 1:
-        return ""
-    url = panel.URL()
-    if not url:
-        return ""
-    path = url.path() or ''
-    if path and entries:
-        idx = 0
-        if popup is not None:
+    lib = ctypes.CDLL('/usr/lib/libobjc.A.dylib')
+    lib.object_getClass.restype = ctypes.c_void_p
+    lib.object_getClass.argtypes = [ctypes.c_void_p]
+    lib.sel_registerName.restype = ctypes.c_void_p
+    lib.sel_registerName.argtypes = [ctypes.c_char_p]
+    lib.class_getInstanceMethod.restype = ctypes.c_void_p
+    lib.class_getInstanceMethod.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    lib.method_getImplementation.restype = ctypes.c_void_p
+    lib.method_getImplementation.argtypes = [ctypes.c_void_p]
+    lib.method_getTypeEncoding.restype = ctypes.c_char_p
+    lib.method_getTypeEncoding.argtypes = [ctypes.c_void_p]
+    lib.class_addMethod.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p]
+    lib.class_replaceMethod.restype = ctypes.c_void_p
+    lib.class_replaceMethod.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p]
+
+    class _IgtFormatLabelHelper(NSObject):
+        def localizedStringForKey_value_table_(self, key, value, table):
             try:
-                idx = int(popup.indexOfSelectedItem())
+                # 收窄拦截范围：仅主 bundle 且无显式 value 兜底的 'Format:'
+                # 查询（Tk tk_getSaveFile 的 NSLocalizedString(@"Format:", nil)），
+                # 避免对话框期间误伤其它库传入 value 默认值或查私有表的场景
+                if key is not None and str(key) == 'Format:' and value is None:
+                    try:
+                        if self == NSBundle.mainBundle():
+                            return _FORMAT_LABEL_TEXT
+                    except Exception:
+                        return _FORMAT_LABEL_TEXT
+                return self.igt_originalLocalizedStringForKey_value_table_(
+                    key, value, table)
             except Exception:
-                idx = 0
-        if 0 <= idx < len(entries):
-            path = _ensure_extension(path, entries[idx][1])
+                return key
+
+    # 先把原方法实现复制到别名 selector，供 Python 替换函数回调原实现
+    sample = NSBundle.mainBundle()
+    cls = lib.object_getClass(objc.pyobjc_id(sample))
+    sel_orig = lib.sel_registerName(b'localizedStringForKey:value:table:')
+    sel_copy = lib.sel_registerName(
+        b'igt_originalLocalizedStringForKey:value:table:')
+    m_orig = lib.class_getInstanceMethod(cls, sel_orig)
+    orig_imp = lib.method_getImplementation(m_orig)
+    orig_enc = lib.method_getTypeEncoding(m_orig)
+    lib.class_addMethod(cls, sel_copy, orig_imp, orig_enc)
+
+    helper = _IgtFormatLabelHelper.alloc().init()
+    helper_cls = lib.object_getClass(objc.pyobjc_id(helper))
+    m_new = lib.class_getInstanceMethod(helper_cls, sel_orig)
+    new_imp = lib.method_getImplementation(m_new)
+    new_enc = lib.method_getTypeEncoding(m_new)
+
+    _FORMAT_SWIZZLE_CLASS = {
+        'lib': lib, 'cls': cls, 'sel': sel_orig,
+        'orig_imp': orig_imp, 'orig_enc': orig_enc,
+        'new_imp': new_imp, 'new_enc': new_enc,
+        'helper_cls_obj': _IgtFormatLabelHelper, 'lock': threading.RLock(),
+    }
+    return _FORMAT_SWIZZLE_CLASS
+
+
+class _localized_format_label:
+    """上下文管理器：仅在块内把主 bundle 的「Format:」替换为本地化文本
+
+    只改内存中的 Objective-C 方法实现，不修改任何 app/Python 包文件，
+    退出（含异常）时恢复原 IMP。
+    """
+
+    def __init__(self, text):
+        self._text = text
+        self._api = None
+        self._prev = None
+
+    def __enter__(self):
+        global _FORMAT_LABEL_TEXT
+        self._api = _install_format_swizzle_api()
+        self._api['lock'].acquire()
+        self._prev = _FORMAT_LABEL_TEXT
+        _FORMAT_LABEL_TEXT = self._text or self._prev
+        self._api['lib'].class_replaceMethod(
+            self._api['cls'], self._api['sel'],
+            self._api['new_imp'], self._api['new_enc'])
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        global _FORMAT_LABEL_TEXT
+        if self._api is not None:
+            self._api['lib'].class_replaceMethod(
+                self._api['cls'], self._api['sel'],
+                self._api['orig_imp'], self._api['orig_enc'])
+            _FORMAT_LABEL_TEXT = self._prev
+            self._api['lock'].release()
+        return False
+
+
+def _resolve_save_extension(selected_label, path, entries, default_ext=''):
+    """根据 typevariable 记录的下拉选中项确定目标扩展名"""
+    entries = entries or []
+    if selected_label:
+        # 优先精确匹配标签（Tk 的 fileTypeNames 一般为标签文本）
+        for label_, ext_ in entries:
+            if label_ == selected_label:
+                return ext_
+        # 部分版本回传文件名过滤串等，做包含标签的兼容匹配
+        matches = [(len(label_), ext_) for label_, ext_ in entries
+                   if label_ and label_ in str(selected_label)]
+        if matches:
+            return sorted(matches, reverse=True)[0][1]
+    if path:
+        cur = os.path.splitext(path)[1].lower()
+        for _label, ext_ in entries:
+            if ext_ and ext_.lower() == cur:
+                return ext_
+    if default_ext:
+        ext = str(default_ext).lower()
+        return ext if ext.startswith('.') else '.' + ext
+    return entries[0][1] if entries else ''
+
+
+def _finalize_save_path(path, sel_ext, entries):
+    """把 Tk 原生面板返回的路径整理为与所选格式一致的最终路径"""
+    if not path:
+        return ''
+    if path == 'None':
+        return ''
+    sel_ext = (sel_ext or '').lower()
+    if not sel_ext:
+        return path
+    base, cur = os.path.splitext(path)
+    cur_lower = cur.lower()
+    # 用户未写后缀时直接补上所选格式后缀
+    if not cur:
+        return path + sel_ext
+    known = {e.lower() for _l, e in (entries or []) if e}
+    # 面板已把扩展名替换为所选格式时不重复处理；否则若后缀属于已知格式则同步
+    if cur_lower == sel_ext:
+        return path
+    if cur_lower in known:
+        return base + sel_ext
     return path
 
 
+def _ask_save_native(title, defaultextension, filetypes, initialdir,
+                     parent=None, initialfile=None):
+    """通过 Tk 自带 tk_getSaveFile 弹出原生 NSSavePanel，并本地化「Format:」标签
+
+    不用 PyObjC 直接调 NSSavePanel.runModal：那种方式不在 Tcl 调用栈内
+    （_tkinter 线程局部 tcl_tstate 为空），展开格式下拉菜单进入
+    NSMenuTrackingSession 嵌套循环并派发 Tk 事件时会触发
+    PyEval_RestoreThread(NULL) 致命错误导致 SIGABRT 崩溃。Tk 自带的
+    tk_getSaveFile 在 C 层 Tcl_EvalObjv 内运行模态循环，全程处于
+    _tkinter ENTER_TCL 保护下，不会触发该问题。
+
+    同时通过 -typevariable 读取用户切换后的格式，同步最终文件名后缀。
+
+    注意不传 -parent 给 tk_getSaveFile：Tk 8.6 在 macOS 11+ 遇到 parent 时
+    会「先 beginSheet 再 runModal」，导致远程面板（NSRemoteView）的「保存为」
+    输入框拿不到键盘焦点（无焦点框、Save 按钮置灰，用户打字长时间无响应）。
+    改为独立应用模态窗口并预填 initialfile，打开即聚焦名称栏并选中文件名。
+    """
+    from tkinter import StringVar, filedialog
+    from utils.i18n import _
+
+    entries = _parse_save_filetypes(filetypes, defaultextension)
+    # 仅用于承接类型下拉框名；Tcl 变量名在 dialog 返回后清理
+    type_var = StringVar(master=parent) if parent is not None else StringVar()
+
+    # 显式激活应用，避免窗口已打开但进程仍非前台导致键盘事件发往其它程序
+    try:
+        from AppKit import NSApplication
+        NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
+    except Exception:
+        pass
+
+    kwargs = {
+        'title': title,
+        'defaultextension': defaultextension,
+        'filetypes': filetypes,
+        # 故意不传 parent，避免 sheet+runModal 混合模式丢键盘焦点
+        'parent': None,
+        'initialfile': _default_initial_filename(
+            initialfile, title, defaultextension, entries),
+        'typevariable': type_var._name,
+    }
+    if initialdir:
+        kwargs['initialdir'] = initialdir
+
+    with _localized_format_label(_("格式:")):
+        path = filedialog.asksaveasfilename(**kwargs) or ''
+    selected_label = ''
+    try:
+        selected_label = type_var.get()
+    except Exception:
+        selected_label = ''
+    finally:
+        try:
+            type_var.set('')
+        except Exception:
+            pass
+        try:
+            type_var.destroy()
+        except Exception:
+            pass
+
+    # 注意：弹窗已正常返回，此后所有后处理异常必须内部消化，不能抛给外层
+    # asksavefilename 的 except 再次弹出回退保存框（否则用户被二次弹窗覆盖选择）
+    try:
+        if not path or path == 'None' or not isinstance(path, str):
+            return ''
+        sel_ext = _resolve_save_extension(
+            selected_label, path, entries, defaultextension)
+        return _finalize_save_path(path, sel_ext, entries)
+    except Exception:
+        return path if isinstance(path, str) else ''
+
+
 def asksavefilename(parent=None, title=None, defaultextension='',
-                    filetypes=None, initialdir=None):
+                    filetypes=None, initialdir=None, initialfile=None):
     """弹出系统原生保存窗口，返回目标路径，取消返回空字符串
 
-    macOS 使用 NSSavePanel（格式下拉标签为本地化「格式:」）；其它平台或
-    PyObjC 不可用时回退 tkinter.filedialog.asksaveasfilename。
+    macOS 使用本地化「格式:」标签的 Tk 原生 NSSavePanel（独立模态、预填
+    默认文件名以便立即输入）；其它平台或弹窗前异常时回退
+    tkinter.filedialog.asksaveasfilename。
     """
     if sys.platform == 'darwin':
         try:
             return _ask_save_native(title, defaultextension, filetypes,
-                                    initialdir)
+                                    initialdir, parent=parent,
+                                    initialfile=initialfile)
         except Exception:
-            pass
+            # 弹窗未能完成的回退路径同样预填默认文件名，避免名称栏为空
+            entries = _parse_save_filetypes(filetypes, defaultextension)
+            fb_initial = initialfile or _default_initial_filename(
+                None, title, defaultextension, entries)
+            return _tk_save_fallback(parent, title, defaultextension,
+                                     filetypes, initialdir,
+                                     initialfile=fb_initial)
     return _tk_save_fallback(parent, title, defaultextension, filetypes,
-                             initialdir)
+                             initialdir, initialfile=initialfile)

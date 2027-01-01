@@ -536,8 +536,17 @@ class GeoTab:
                 self.app.initial_a_count = len(a_list)
                 self.app.initial_b_count = len(b_list)
                 self.app.processed_count = len(a_list) + len(b_list)
-            if meta.get('source_folder'):
-                self._scan_source_folder = meta['source_folder']
+            self._scan_source_folder = meta.get('source_folder') or ''
+            wpd_meta = meta.get('only_process_with_date')
+            if wpd_meta is not None:
+                # 导入时同步恢复导出时的「只处理有原始日期的文件」选项，
+                # 保证再次导出 .igtscan 时元数据不丢失；Tk 变量只在主线程写
+                wpd_val = bool(wpd_meta)
+                self._only_wpd_cache = wpd_val
+                cb_var = getattr(self, 'only_process_with_date', None)
+                if cb_var is not None:
+                    self.root_after(
+                        lambda v=wpd_val, var=cb_var: var.set(v))
             total = len(a_list) + len(b_list)
             summary = self._build_import_summary(
                 filepath, a_list, b_list, gps_data, meta)
@@ -552,6 +561,9 @@ class GeoTab:
         except Exception as e:
             log_exc()
             reason = format_write_error(e, filepath)
+            # 同步更新底部状态栏，避免弹窗关闭后仍一直显示「正在导入扫描结果...」
+            self.root_after(lambda r=reason: self.status_var.set(
+                _("失败: ") + r))
             self.root_after(lambda reason=reason: messagebox.showerror(
                 _("错误"), _("导入扫描结果时出错: ") + reason))
         finally:

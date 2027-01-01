@@ -73,7 +73,9 @@ def _windows_recycle(file_paths):
     co_initialized = False
     try:
         import ctypes as _ct
-        if _ct.windll.ole32.CoInitialize(None) == 0:
+        # S_OK(0) 与 S_FALSE(1) 都表示 COM 已在当前线程成功初始化，
+        # 按 COM 规则两者都需配对 CoUninitialize（仅 RPC_E_CHANGED_MODE 等失败不需）
+        if _ct.windll.ole32.CoInitialize(None) in (0, 1):
             co_initialized = True
     except Exception:
         pass

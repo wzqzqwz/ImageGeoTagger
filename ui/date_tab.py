@@ -1749,6 +1749,11 @@ class DateTab:
             if not existing or existing == datetime.min:
                 return _('无拍摄日期')
             return _('原文件名有日期')
+        if fi.get('status') == FileStatus.RENAMED and fi.get('filename'):
+            # 已实际落盘的重命名：直接展示真实新文件名（fi['path']/filename
+            # 已是改名后的值），避免按新路径重新 _gen_new_name 得到
+            # 「与原文件名相同」或与磁盘不一致的候选编号名
+            return fi['filename']
         if existing and existing != datetime.min:
             new_name = self._gen_new_name(fi.get('path', ''), existing, fi,
                                           exists_cache=self._name_exists_cache)
@@ -2412,7 +2417,7 @@ class DateTab:
                             'status_detail': _("目标文件已存在: ") + new_name,
                             '_new_filename_display': new_name}
                 return {'status': FileStatus.RENAMED, 'filename': renamed_to,
-                        'path': target, '_new_filename_display': new_name}
+                        'path': target, '_new_filename_display': renamed_to}
         return {'status': FileStatus.NO_DATE_TAKEN,
                 '_new_filename_display': _('无拍摄日期')}
 
@@ -2937,7 +2942,7 @@ class DateTab:
                                 csv_safe(str(fi.get('path', ''))),
                                 fi.get('original_date') or '',
                                 fi.get('new_date') or '',
-                                status_text(fi.get('status'), fi.get('status_detail', '')),
+                                csv_safe(status_text(fi.get('status'), fi.get('status_detail', ''))),
                                 # 导出开始时的模式：与快照数据一致，
                                 # 避免导出期间切换模式导致模式与数据错位
                                 mode,
