@@ -620,5 +620,12 @@
   "文件不存在，是否从序列中删除": "Le fichier n'existe pas. Le retirer de la liste ?",
   "无法打开文件：没有关联的默认程序或文件已损坏": "Impossible d'ouvrir le fichier : aucune application par défaut ou fichier endommagé",
   "永久删除（不可恢复）": "Suppression définitive (irréversible)",
+  "关于 {app}": "À propos de {app}",
+  "偏好设置…": "Préférences…",
+  "服务": "Services",
+  "隐藏 {app}": "Masquer {app}",
+  "隐藏其他应用程序": "Masquer les autres",
+  "全部显示": "Tout afficher",
+  "退出 {app}": "Quitter {app}",
   "是否永久删除？删除后无法从回收站恢复。": "Supprimer définitivement ? Les fichiers supprimés ne pourront pas être restaurés depuis la corbeille."
 }

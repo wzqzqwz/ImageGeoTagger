@@ -620,5 +620,12 @@
   "文件不存在，是否从序列中删除": "El archivo no existe. ¿Eliminarlo de la lista?",
   "无法打开文件：没有关联的默认程序或文件已损坏": "No se puede abrir el archivo: no hay aplicación predeterminada o está dañado",
   "永久删除（不可恢复）": "Eliminación permanente (irreversible)",
+  "关于 {app}": "Acerca de {app}",
+  "偏好设置…": "Preferencias…",
+  "服务": "Servicios",
+  "隐藏 {app}": "Ocultar {app}",
+  "隐藏其他应用程序": "Ocultar otros",
+  "全部显示": "Mostrar todo",
+  "退出 {app}": "Salir de {app}",
   "是否永久删除？删除后无法从回收站恢复。": "¿Eliminar permanentemente? Los archivos eliminados no podrán restaurarse desde la papelera."
 }

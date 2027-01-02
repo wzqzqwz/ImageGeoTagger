@@ -16,6 +16,7 @@ from utils.i18n import _, get_language, load_lang, get_supported_languages, set_
 from utils.logging_utils import log_exc
 from utils.platform_utils import _thread_is_alive
 from utils.app_paths import app_data_dir
+from ui.macos_menu import localize_application_menu
 
 # 窗口配置写入用户数据目录，避免打包版写入 _MEIPASS 临时目录导致永久失效。
 # 路径按需解析，不在导入期固化 app_data_dir()（否则运行时修改
@@ -258,6 +259,27 @@ class MainWindow:
         self._menubar = menubar
         menubar.add_cascade(label=_("Language"), menu=lang_menu)
         self._lang_menu_idx = menubar.index('end')
+        if platform.system() == 'Darwin':
+            # Tk/Aqua 的 About/Services/Hide/Quit 由 AppKit 自动生成，
+            # 待本次 UI 初始化完成后直接翻译原生菜单项。
+            self.root.after_idle(self._localize_macos_app_menu)
+            # Tk 还可能在首轮 idle 后补入「退出并保留窗口」等条目，
+            # 再做一次延迟同步；回调始终读取当时的当前语言，幂等且不增删菜单。
+            self.root.after(200, self._localize_macos_app_menu)
+
+    def _localize_macos_app_menu(self):
+        """翻译 Tk/Aqua 自动创建的原生应用菜单，不触碰系统语言设置。"""
+        if platform.system() != 'Darwin':
+            return False
+        try:
+            # 必须在 Tk 根窗口创建后获取，避免抢先创建普通 NSApplication，
+            # 干扰 Tk 的 TKApplication 初始化。
+            from AppKit import NSApplication
+            return localize_application_menu(
+                NSApplication.sharedApplication(), 'ImageGeoTagger', _)
+        except Exception:
+            log_exc()
+            return False
 
     def _switch_lang(self, code):
         # 处理中切换语言会触发两个标签页 rebuild_ui：重建控件并清空
@@ -279,6 +301,7 @@ class MainWindow:
         self.notebook.tab(0, text=_("地理位置处理"))
         self.notebook.tab(1, text=_("日期处理"))
         self._menubar.entryconfig(self._lang_menu_idx, label=_("Language"))
+        self._localize_macos_app_menu()
         self.geo_tab.rebuild_ui()
         self.date_tab.rebuild_ui()
         # 已打开的结果窗口/幻灯片窗口独立于主窗口，需同步重译，避免新旧语言混排

@@ -402,7 +402,7 @@ def test_r72_6_locales_updated_and_old_key_removed():
         path = os.path.join(ROOT, 'locales', lang + '.json')
         with open(path, encoding='utf-8') as f:
             data = json.load(f)
-        assert len(data) == 622, (lang, len(data))
+        assert len(data) == 629, (lang, len(data))
         assert '是否直接删除？' not in data, lang
         assert data.get(NEW_TITLE_KEY), (lang, 'title')
         assert data.get(NEW_BODY_KEY), (lang, 'body')

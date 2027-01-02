@@ -200,22 +200,31 @@ def test_r76_macos_apple_languages_handles_unquoted_tokens(
 
 
 @pytest.mark.skipif(sys.platform != 'darwin', reason='真实 defaults 仅 macOS 可用')
-def test_r76_macos_apple_languages_real_defaults_end_to_end(tmp_path, monkeypatch):
-    """隔离临时 HOME 下真实 defaults 读写，验证端到端首选语言识别"""
-    home = tmp_path / 'fakehome'
-    (home / 'Library' / 'Preferences').mkdir(parents=True)
-    env = dict(os.environ, HOME=str(home))
-    r = subprocess.run(
-        ['defaults', 'write', '-g', 'AppleLanguages', '-array',
-         'fr', 'en', 'zh-Hans-CN'],
-        env=env, capture_output=True, text=True, timeout=10,
-        stdin=subprocess.DEVNULL)
-    assert r.returncode == 0, r.stderr
-    monkeypatch.setenv('HOME', str(home))
+def test_r76_macos_apple_languages_real_defaults_read_only(monkeypatch):
+    """只读调用真实 ``defaults read -g AppleLanguages``，验证端到端首选语言识别。
+
+    严禁在测试里执行真实 ``defaults write -g``：macOS 的 ``defaults`` 经
+    cfprefsd（XPC）读写，**不尊重 HOME 环境变量**，伪造 ``HOME`` 仍会改写
+    当前用户真实的全局偏好。此前用假 HOME 写 ``-g AppleLanguages`` 的用例
+    曾把宿主机系统首选语言改成 (fr, en, zh-Hans-CN)，故这里只允许只读查询。
+    """
     monkeypatch.setattr(i18n.locale, 'getlocale', lambda *a, **k: (None, None))
     for var in ('LC_ALL', 'LC_MESSAGES', 'LANG', 'LANGUAGE'):
         monkeypatch.delenv(var, raising=False)
-    assert i18n._detect_system_lang() == 'fr'
+    r = subprocess.run(
+        ['defaults', 'read', '-g', 'AppleLanguages'],
+        capture_output=True, text=True, timeout=10,
+        stdin=subprocess.DEVNULL)
+    assert r.returncode == 0, r.stderr
+    candidates = i18n._parse_apple_languages_output(r.stdout)
+    supported = ('zh', 'en', 'fr', 'ru', 'es', 'ar')
+    expected = 'en'
+    for candidate in candidates:
+        code = candidate.split('-')[0].split('_')[0].lower()
+        if code in supported:
+            expected = code
+            break
+    assert i18n._detect_system_lang() == expected
 
 
 # ---------------------------------------------------------------------------
@@ -260,12 +269,12 @@ def test_r76_delete_failure_winerror_strings_classified_in_all_languages(lang):
 
 
 # ---------------------------------------------------------------------------
-# A76-4：阿语拼接空格（键数仍 622）
+# A76-4：阿语拼接空格（第七十九轮新增 7 个原生应用菜单键后共 629）
 # ---------------------------------------------------------------------------
 
 def test_r76_arabic_separator_and_duration_spacing_in_real_output():
     ar_data = json.loads((ROOT / 'locales' / 'ar.json').read_text(encoding='utf-8'))
-    assert len(ar_data) == 622
+    assert len(ar_data) == 629
     assert ar_data[' 到 '].endswith(' ') and ar_data[' 到 '].startswith(' ')
     for k in (' 天 ', ' 小时 ', ' 分钟'):
         assert ar_data[k].startswith(' '), f'{k} 缺少前导空格'

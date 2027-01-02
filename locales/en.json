@@ -620,5 +620,12 @@
   "文件不存在，是否从序列中删除": "The file does not exist. Remove it from the list?",
   "无法打开文件：没有关联的默认程序或文件已损坏": "Cannot open file: no default app associated or the file is damaged",
   "永久删除（不可恢复）": "Permanently Delete (Irreversible)",
+  "关于 {app}": "About {app}",
+  "偏好设置…": "Preferences…",
+  "服务": "Services",
+  "隐藏 {app}": "Hide {app}",
+  "隐藏其他应用程序": "Hide Others",
+  "全部显示": "Show All",
+  "退出 {app}": "Quit {app}",
   "是否永久删除？删除后无法从回收站恢复。": "Permanently delete? Deleted files cannot be restored from the recycle bin."
 }
