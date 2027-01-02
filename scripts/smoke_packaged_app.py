@@ -10,7 +10,8 @@
    传入 ``--require-bundled-perl``（macOS 官方包强制）时，还必须存在内置
    ``exiftool/perl/bin/perl``，并在清空宿主 ``PERL5LIB``/``PERL5OPT``、把 ``PATH``
    指向空目录的环境中用内置 perl 执行 ``-ver``，杜绝回退宿主 Perl 造成假阳性；
-3. 若已生成 ``imagegeotagger.log`` 则确认不含未捕获 ``Traceback``；
+3. 确认已生成 ``imagegeotagger.log`` 且不含未捕获 ``Traceback``（日志缺失视为
+   日志初始化回归，直接失败）；
 4. 结束时清理整个进程树（Windows 用 taskkill /T /F，POSIX 先 terminate 后 kill）。
 """
 import argparse
@@ -40,6 +41,24 @@ def _terminate_tree(proc):
                 proc.wait(timeout=5)
     except Exception as exc:
         print('WARN terminate failed:', exc)
+
+
+def _check_app_log(data_dir):
+    """确认 app 启动后已生成 ``imagegeotagger.log`` 且不含未捕获 Traceback。
+
+    日志文件缺失视为日志初始化回归（``utils.logging_utils.setup_logging``
+    未执行或写文件失败），直接抛 SystemExit 让发布门禁失败。
+    """
+    log_file = os.path.join(data_dir, 'imagegeotagger.log')
+    if not os.path.isfile(log_file):
+        raise SystemExit(
+            'FAIL: app log not created at ' + log_file
+            + ' (setup_logging may have failed)')
+    with open(log_file, encoding='utf-8', errors='replace') as log_f:
+        txt = log_f.read()
+    if 'Traceback (most recent call last)' in txt:
+        raise SystemExit('FAIL: Traceback in app log:\n' + txt[-2000:])
+    print('app log OK, bytes:', len(txt))
 
 
 def _find_bundled_exiftool(mei_dirs):
@@ -144,14 +163,7 @@ def main():
             _check_bundled_exiftool(
                 mei_dirs, require_bundled_perl=args.require_bundled_perl)
 
-            log_file = os.path.join(data_dir, 'imagegeotagger.log')
-            if os.path.isfile(log_file):
-                txt = open(log_file, encoding='utf-8', errors='replace').read()
-                if 'Traceback (most recent call last)' in txt:
-                    raise SystemExit('FAIL: Traceback in app log:\n' + txt[-2000:])
-                print('app log OK, bytes:', len(txt))
-            else:
-                print('WARN: app log not yet created at', log_file)
+            _check_app_log(data_dir)
             print('SMOKE PASSED')
         finally:
             _terminate_tree(proc)

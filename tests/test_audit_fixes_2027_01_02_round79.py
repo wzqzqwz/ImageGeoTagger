@@ -144,12 +144,15 @@ def test_r79_switching_language_replaces_existing_localized_titles():
 def test_r79_alternate_preferences_selector_is_localized():
     services = _FakeMenu(title='Services')
     preferences = _FakeMenuItem('Preferences…', 'orderFrontPreferencesPanel:')
-    app_menu = _FakeMenu([preferences])
+    services_item = _FakeMenuItem('Services', 'submenuAction:', services)
+    app_menu = _FakeMenu([preferences, services_item])
     main = _FakeMenu([_FakeMenuItem(submenu=app_menu)])
     app = _FakeApplication(main)
 
-    mm.localize_application_menu(app, 'ImageGeoTagger', _translations('en'))
+    assert mm.localize_application_menu(app, 'ImageGeoTagger', _translations('en'))
     assert preferences.title() == 'Preferences…'
+    assert services_item.title() == 'Services'
+    assert services.title() == 'Services'
 
 
 def test_r79_missing_native_menu_is_safe_noop():
@@ -227,3 +230,244 @@ def test_r79_main_window_schedules_early_and_late_native_menu_passes(monkeypatch
         (200, window._localize_macos_app_menu)]
     assert window.root.menu.cascades[0]['label'] == 'ImageGeoTagger'
     assert window.root.menu.cascades[0]['menu'].kwargs.get('name') == 'apple'
+
+
+# ---------------------------------------------------------------------------
+# O81-4：_switch_lang 联动重译菜单 + _localize_macos_app_menu 降级分支
+# ---------------------------------------------------------------------------
+
+
+class _FakeVar:
+    def __init__(self):
+        self.values = []
+
+    def set(self, value):
+        self.values.append(value)
+
+
+class _FakeSwitchRoot:
+    def __init__(self):
+        self.title_text = None
+        self.geometry_value = None
+
+    def title(self, text=None):
+        self.title_text = text
+
+    def winfo_height(self):
+        return 720
+
+    def winfo_x(self):
+        return 100
+
+    def winfo_y(self):
+        return 80
+
+    def geometry(self, value):
+        self.geometry_value = value
+
+
+class _FakeSwitchNotebook:
+    def __init__(self):
+        self.tab_texts = {}
+
+    def tab(self, index, text=None):
+        self.tab_texts[index] = text
+
+    def select(self):
+        return '.!notebook0'
+
+    def index(self, _what):
+        return 0
+
+
+class _FakeSwitchMenubar:
+    def __init__(self):
+        self.entryconfigs = []
+
+    def entryconfig(self, index, **kwargs):
+        self.entryconfigs.append((index, kwargs))
+
+
+class _FakeRebuildTab:
+    def __init__(self):
+        self.rebuilt = 0
+
+    def rebuild_ui(self):
+        self.rebuilt += 1
+
+
+def _make_switch_window(mw):
+    import threading
+    from utils import i18n as i18n_mod
+
+    window = mw.MainWindow.__new__(mw.MainWindow)
+    window.lock = threading.Lock()
+    window.is_processing = False
+    current = i18n_mod.get_language()
+    other = 'en' if current != 'en' else 'zh'
+    window._lang_vars = {current: _FakeVar(), other: _FakeVar()}
+    window.root = _FakeSwitchRoot()
+    window.notebook = _FakeSwitchNotebook()
+    window._menubar = _FakeSwitchMenubar()
+    window._lang_menu_idx = 7
+    window.geo_tab = _FakeRebuildTab()
+    window.date_tab = _FakeRebuildTab()
+    window._calc_tab_width = lambda idx: 640
+    return window, current, other
+
+
+def test_r79_switch_lang_relocalizes_native_menu(monkeypatch):
+    from ui import main_window as mw
+    from ui import results_window as rw
+    from ui import slideshow as ss
+
+    window, current, other = _make_switch_window(mw)
+    calls = []
+    window._localize_macos_app_menu = lambda: calls.append('localize')
+    lang_state = {'lang': current}
+
+    def _fake_set_language(code):
+        calls.append(('set_language', code))
+        lang_state['lang'] = code
+
+    monkeypatch.setattr(mw, 'set_language', _fake_set_language)
+    # 第八十四轮起 _switch_lang 以 get_language() 回填单选（语言包加载失败时
+    # 保持实际生效语言），故 mock 的 set_language 需同步更新 get_language 结果
+    monkeypatch.setattr(mw, 'get_language', lambda: lang_state['lang'])
+    monkeypatch.setattr(
+        rw, 'retranslate_open_result_windows',
+        lambda: calls.append('results'))
+    monkeypatch.setattr(
+        ss, 'retranslate_open_slideshow_windows',
+        lambda: calls.append('slideshow'))
+
+    window._switch_lang(other)
+
+    assert calls == [
+        ('set_language', other), 'localize', 'results', 'slideshow']
+    assert window._lang_vars[current].values == [False]
+    assert window._lang_vars[other].values == [True]
+    assert window.geo_tab.rebuilt == 1
+    assert window.date_tab.rebuilt == 1
+    assert window._menubar.entryconfigs == [(7, {'label': 'Language'})]
+    assert window.root.geometry_value is not None
+
+
+def test_r79_switch_lang_busy_does_not_relocalize(monkeypatch):
+    from ui import main_window as mw
+
+    window, current, other = _make_switch_window(mw)
+    window.is_processing = True
+    warnings = []
+    monkeypatch.setattr(
+        mw.messagebox, 'showwarning',
+        lambda *a, **k: warnings.append((a, k)))
+    invoked = []
+    window._localize_macos_app_menu = lambda: invoked.append('localize')
+    monkeypatch.setattr(
+        mw, 'set_language', lambda code: invoked.append(('set_language', code)))
+
+    window._switch_lang(other)
+
+    assert len(warnings) == 1
+    assert invoked == []
+    assert window._lang_vars[current].values == [True]
+    assert window._lang_vars[other].values == [False]
+    assert window.geo_tab.rebuilt == 0
+    assert window.date_tab.rebuilt == 0
+
+
+def test_r79_localize_macos_app_menu_skips_non_darwin(monkeypatch):
+    from ui import main_window as mw
+
+    window = mw.MainWindow.__new__(mw.MainWindow)
+    monkeypatch.setattr(mw.platform, 'system', lambda: 'Windows')
+    called = []
+    monkeypatch.setattr(
+        mw, 'localize_application_menu',
+        lambda *a, **k: called.append((a, k)) or True)
+
+    assert window._localize_macos_app_menu() is False
+    assert called == []
+
+
+def test_r79_localize_macos_app_menu_appkit_import_error_degrades(monkeypatch):
+    import sys
+    import types
+    from ui import main_window as mw
+
+    window = mw.MainWindow.__new__(mw.MainWindow)
+    monkeypatch.setattr(mw.platform, 'system', lambda: 'Darwin')
+
+    class _PoisonAppKit(types.ModuleType):
+        def __getattr__(self, name):
+            raise RuntimeError('appkit unavailable: ' + name)
+
+    monkeypatch.setitem(sys.modules, 'AppKit', _PoisonAppKit('AppKit'))
+    errors = []
+    monkeypatch.setattr(mw, 'log_exc', lambda: errors.append('logged'))
+
+    assert window._localize_macos_app_menu() is False
+    assert errors == ['logged']
+
+
+def test_r79_localize_macos_app_menu_localize_failure_degrades(monkeypatch):
+    import sys
+    import types
+    from ui import main_window as mw
+
+    window = mw.MainWindow.__new__(mw.MainWindow)
+    monkeypatch.setattr(mw.platform, 'system', lambda: 'Darwin')
+
+    fake_app = object()
+
+    class _FakeNSApplication:
+        @staticmethod
+        def sharedApplication():
+            return fake_app
+
+    fake_appkit = types.ModuleType('AppKit')
+    fake_appkit.NSApplication = _FakeNSApplication
+    monkeypatch.setitem(sys.modules, 'AppKit', fake_appkit)
+
+    seen = []
+
+    def _boom(app, app_name, translate):
+        seen.append((app, app_name))
+        raise RuntimeError('menu not ready')
+
+    monkeypatch.setattr(mw, 'localize_application_menu', _boom)
+    errors = []
+    monkeypatch.setattr(mw, 'log_exc', lambda: errors.append('logged'))
+
+    assert window._localize_macos_app_menu() is False
+    assert seen == [(fake_app, 'ImageGeoTagger')]
+    assert errors == ['logged']
+
+
+def test_r79_localize_macos_app_menu_delegates_to_appkit(monkeypatch):
+    import sys
+    import types
+    from ui import main_window as mw
+
+    window = mw.MainWindow.__new__(mw.MainWindow)
+    monkeypatch.setattr(mw.platform, 'system', lambda: 'Darwin')
+
+    fake_app = object()
+
+    class _FakeNSApplication:
+        @staticmethod
+        def sharedApplication():
+            return fake_app
+
+    fake_appkit = types.ModuleType('AppKit')
+    fake_appkit.NSApplication = _FakeNSApplication
+    monkeypatch.setitem(sys.modules, 'AppKit', fake_appkit)
+
+    seen = []
+    monkeypatch.setattr(
+        mw, 'localize_application_menu',
+        lambda app, app_name, translate: seen.append((app, app_name)) or True)
+
+    assert window._localize_macos_app_menu() is True
+    assert seen == [(fake_app, 'ImageGeoTagger')]

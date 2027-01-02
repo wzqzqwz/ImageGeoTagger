@@ -145,7 +145,10 @@ def _no_clobber_rename(src, dst):
                     pass
                 raise
             return
-    if os.path.exists(dst):
+    # 用 lexists 而非 exists：目标若是悬空符号链接，exists 返回 False 会被
+    # os.rename 静默覆盖（丢失该链接）；lexists 与硬链接分支语义一致，
+    # 已存在的任何目录项（含悬空链接）都按「目标已存在」拒绝
+    if os.path.lexists(dst):
         raise FileExistsError(f"Destination exists: {dst}")
     os.rename(src, dst)
 

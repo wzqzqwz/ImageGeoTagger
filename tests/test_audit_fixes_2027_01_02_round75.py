@@ -535,12 +535,12 @@ def test_version_bumped_and_readme_igtscan_description_consistent():
     with open(os.path.join(ROOT, '__init__.py'), encoding='utf-8') as f:
         init_text = f.read()
     m = re.search(r'__version__\s*=\s*["\']([^"\']+)["\']', init_text)
-    assert m and m.group(1) == '3.1.71'
+    assert m and m.group(1) == '3.1.72'
 
     with open(os.path.join(ROOT, 'ImageGeoTagger.spec'), encoding='utf-8') as f:
         spec_text = f.read()
     m_spec = re.search(r"^_app_version\s*=\s*['\"]([^'\"]+)['\"]", spec_text, re.M)
-    assert m_spec and m_spec.group(1) == '3.1.71'
+    assert m_spec and m_spec.group(1) == '3.1.72'
 
     with open(os.path.join(ROOT, 'README.md'), encoding='utf-8-sig') as f:
         readme = f.read()

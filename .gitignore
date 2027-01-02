@@ -41,5 +41,8 @@ window_config.json
 .workbuddy/
 .workbuddy-ai/
 
+# 本地工具状态（如 gh 设备标识）
+.local/
+
 # Temp archives
 ImageGeoTagger_v*.zip

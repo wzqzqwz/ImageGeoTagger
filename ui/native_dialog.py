@@ -22,6 +22,20 @@ def _tk_fallback(parent=None, initialdir=None, title=None):
     return filedialog.askdirectory(parent=parent, initialdir=initialdir, title=title)
 
 
+def _normalize_extensions(file_extensions):
+    """把后缀列表归一化为不带点的小写后缀（去首尾空白、跳过空项）
+
+    macOS 的 NSOpenPanel（setAllowedFileTypes_）与非 macOS 的 askopenfilename
+    过滤串共用同一规则，避免两分支对带空白的后缀归一化不一致导致过滤失效。
+    """
+    exts = []
+    for e in file_extensions or ():
+        ext = str(e).strip().lstrip('.').lower()
+        if ext:
+            exts.append(ext)
+    return exts
+
+
 def ask_path(parent=None, initialdir=None, title=None, file_extensions=None):
     """弹出系统选择窗口，支持选择文件夹或指定后缀的扫描结果文件。
 
@@ -30,8 +44,7 @@ def ask_path(parent=None, initialdir=None, title=None, file_extensions=None):
     对话框让用户明确选择文件或目录（取消则不弹后续对话框）。
     """
     if sys.platform != 'darwin':
-        exts = [str(e).strip().lstrip('.').lower()
-                for e in (file_extensions or ()) if str(e).strip()]
+        exts = _normalize_extensions(file_extensions)
         if not exts:
             return _tk_fallback(parent=parent, initialdir=initialdir, title=title)
         from tkinter import filedialog
@@ -61,8 +74,7 @@ def ask_path(parent=None, initialdir=None, title=None, file_extensions=None):
         # PyObjC 不可用（如精简环境）时回退 tkinter
         return _tk_fallback(initialdir=initialdir, title=title)
 
-    exts = [str(e).lstrip('.').lower()
-            for e in (file_extensions or ()) if str(e).strip()]
+    exts = _normalize_extensions(file_extensions)
     panel = NSOpenPanel.openPanel()
     panel.setCanChooseDirectories_(True)
     panel.setCanChooseFiles_(bool(exts))

@@ -54,6 +54,19 @@ class _HostOsProxy:
         return getattr(os, name)
 
 
+class _ListdirOsProxy:
+    """仅替换模块内 ``os.listdir``，不 patch 全局 os 模块（避免影响其他测试）。"""
+
+    def __init__(self, names):
+        self._names = list(names)
+
+    def __getattr__(self, name):
+        return getattr(os, name)
+
+    def listdir(self, _path):
+        return list(self._names)
+
+
 # ---------------------------------------------------------------------------
 # A77-1：Windows 宿主导入 POSIX 路径 .igtscan 的路径重定位与 stale 警告
 # ---------------------------------------------------------------------------
@@ -362,7 +375,8 @@ def test_o77_4_listing_has_matches_nfc_query_against_nfd_listdir(monkeypatch):
     nfc_name = unicodedata.normalize('NFC', 'caf\u00e9_照片.jpg')
     assert nfd_name != nfc_name
 
-    monkeypatch.setattr(srs.os, 'listdir', lambda d: [nfd_name])
+    # 只替换扫描服务模块内的 os，不 patch 全局 os.listdir
+    monkeypatch.setattr(srs, 'os', _ListdirOsProxy([nfd_name]))
     cache = {}
     ok, actual = srs._listing_has(cache, '/p', nfc_name)
     assert ok is True

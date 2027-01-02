@@ -13,7 +13,7 @@ from ui import custom_msgbox as messagebox
 from ui.geo_tab import GeoTab
 from ui.date_tab import DateTab
 from utils.i18n import _, get_language, load_lang, get_supported_languages, set_language
-from utils.logging_utils import log_exc
+from utils.logging_utils import log_exc, log_warning
 from utils.platform_utils import _thread_is_alive
 from utils.app_paths import app_data_dir
 from ui.macos_menu import localize_application_menu
@@ -294,9 +294,17 @@ class MainWindow:
             for c, v in self._lang_vars.items():
                 v.set(c == get_language())
             return
-        for c, v in self._lang_vars.items():
-            v.set(c == code)
         set_language(code)
+        # 语言包缺失/损坏时 load_lang 会保留原语言与现有译文（避免界面文案错位）。
+        # 单选勾选必须按实际生效语言回填，否则会出现「菜单勾选了新语言、界面仍
+        # 是旧语言」的状态漂移（再次点击同一项也不会自愈）。
+        actual = get_language()
+        if actual != code:
+            log_warning(
+                f"切换语言未生效: 请求 {code}，实际 {actual}"
+                "（语言包加载失败，保持原语言）")
+        for c, v in self._lang_vars.items():
+            v.set(c == actual)
         self.root.title(_("图像地理位置信息处理工具"))
         self.notebook.tab(0, text=_("地理位置处理"))
         self.notebook.tab(1, text=_("日期处理"))
